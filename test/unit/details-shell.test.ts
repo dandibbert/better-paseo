@@ -174,7 +174,7 @@ import { useLineSelection } from "../../client/ui/line-selection";
 import { MarkdownView } from "../../client/components/markdown/markdown-view";
 import { PreviewLines } from "../../client/ui/preview-lines";
 import { DiffPreview, ToolOutput } from "../../client/components/tool-output";
-import { sidebarSurface } from "../../client/ui/tokens/sidebar-shadow";
+import { sidebarShadow, sidebarSurface } from "../../client/ui/tokens/sidebar-shadow";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const tokens = buildThemeTokens({ surface0: "#fff", surface1: "#eee", surface2: "#ddd", border: "#ccc",
@@ -665,13 +665,40 @@ describe("form", () => {
       expect(byTestId(renderer, "content-a")).not.toBeNull();
     },
   );
-  it("exposes the resize handle on an iPad side panel but not on an iPhone", () => {
-    (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad = true;
+  it.each(["ios", "android"])("resizes the %s tablet side panel and keeps its side shadow", (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad = os === "ios";
     screen.width = 1194;
     screen.height = 834;
     const renderer = render(slot());
     open("a");
-    expect(byTestId(renderer, "details-side-native-edge")).not.toBeNull();
+    const handle = byTestId(renderer, "details-side-native-edge")!.props;
+    expect(byTestId(renderer, "details-side-grabber")).not.toBeNull();
+    expect(flat(byTestId(renderer, "details-side-grabber")!.props.style)).toMatchObject({ opacity: 0.45, backgroundColor: tokens.foregroundMuted });
+    const panelStyle = flat(byTestId(renderer, "details-side")!.props.style);
+    expect(panelStyle).toMatchObject({ backgroundColor: tokens.surface0 });
+    expect(panelStyle.boxShadow).toBeUndefined();
+    expect(panelStyle.borderLeftWidth ?? 0).toBe(0);
+    const rule = byTestId(renderer, "details-side-rule")!;
+    expect(rule.props.pointerEvents).toBe("none");
+    expect(flat(rule.props.style)).toMatchObject({ width: 1 });
+    expect(flat(byTestId(renderer, "details-side-rule-top")!.props.style)).toMatchObject({ height: 44,
+      experimental_backgroundImage: `linear-gradient(to bottom, transparent 0%, ${tokens.v2.border} 100%)` });
+    expect(flat(byTestId(renderer, "details-side-rule-bottom")!.props.style)).toMatchObject({ height: 44,
+      experimental_backgroundImage: `linear-gradient(to bottom, ${tokens.v2.border} 0%, transparent 100%)` });
+    const shadow = byTestId(renderer, "details-side-shadow")!;
+    expect(shadow.props.pointerEvents).toBe("none");
+    expect(flat(shadow.props.style)).toMatchObject({ top: 47, bottom: 0, width: 32, right: Number(panelStyle.width) - 1, overflow: "hidden" });
+    expect(flat(byTestId(renderer, "details-side-shadow-source")!.props.style)).toMatchObject({ top: 20, bottom: 20, left: 31, width: 32, boxShadow: sidebarShadow(tokens.isDark) });
+    const initial = Number(flat(byTestId(renderer, "details-side")!.props.style).width);
+    act(() => {
+      handle.onStartShouldSetPanResponderCapture(event(800, 400));
+      handle.onPanResponderGrant(event(800, 400));
+    });
+    act(() => handle.onPanResponderMove(event(700, 400)));
+    act(() => handle.onPanResponderRelease(event(700, 400)));
+    expect(flat(byTestId(renderer, "details-side")!.props.style).width).toBe(initial + 100);
+    expect(flat(byTestId(renderer, "details-side-shadow")!.props.style).right).toBe(initial + 99);
     act(() => renderer.unmount());
     (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad = false;
     screen.width = 844;
@@ -679,7 +706,19 @@ describe("form", () => {
     const phone = render(slot());
     open("a");
     expect(byTestId(phone, "details-side")).not.toBeNull();
+    expect(flat(byTestId(phone, "details-side")!.props.style)).toMatchObject(sidebarSurface(tokens.surface0, tokens.isDark));
+    expect(byTestId(phone, "details-side-shadow")).toBeNull();
+    expect(byTestId(phone, "details-side-rule")).toBeNull();
     expect(byTestId(phone, "details-side-native-edge")).toBeNull();
+  });
+  it("clips the side shadow in a short iPad window", () => {
+    (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad = true;
+    screen.width = 1194;
+    screen.height = 480;
+    const renderer = render(slot());
+    open("a");
+    expect(flat(byTestId(renderer, "details-side")!.props.style).boxShadow).toBeUndefined();
+    expect(byTestId(renderer, "details-side-shadow")).not.toBeNull();
   });
   it.each([1280, 1400, 1560, 1799, 1800, 1920])("starts in empty space and widens on request at %i px", async (width) => {
     webDesktop();
@@ -750,6 +789,7 @@ describe("form", () => {
     const stage = () => flat(byTestId(renderer, "details-stage")!.props.style);
     const frame = () => flat(byTestId(renderer, "details-floating-frame")!.props.style);
     expect(stage()).toMatchObject({ left: 260, width: 574 });
+    expect(stage().overflow).toBeUndefined();
     expect(frame()).toMatchObject({ left: 16, width: 542 });
     act(() => seen.shell!.toggleFullscreen!());
     expect(stage()).toMatchObject({ left: 260, width: 574 });
@@ -765,7 +805,8 @@ describe("form", () => {
     pane.width = 934;
     await act(async () => renderer.update(element()));
     act(() => { vi.advanceTimersByTime(200); });
-    expect(stage()).toMatchObject({ left: 260, width: 934 });
+    // The side panel slides in from the pane's right edge, never over a pane beside it.
+    expect(stage()).toMatchObject({ left: 260, width: 934, overflow: "hidden" });
     const panel = flat(byTestId(renderer, "details-side")!.props.style);
     expect(Number(panel.width)).toBeLessThanOrEqual(934);
   });
@@ -1170,7 +1211,12 @@ describe("Android bottom inset", () => {
       byTestId(renderer, "details-inset-probe")!.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } });
     });
     const drawer = byTestId(renderer, "details-drawer")!;
-    const pad = drawer.findAll((node) => (node.type as unknown) === "View" && flat(node.props.style).height === 24);
+    // The handle's strip is 24 tall too; the pad is the only other one.
+    // The host sheet's handle: a 30 × 4 bar in a 24 strip, without a border around the drawer.
+    expect(flat(byTestId(renderer, "details-handle-zone")!.props.style)).toMatchObject({ height: 24 });
+    expect(flat(byTestId(renderer, "details-handle")!.findAll((node) => (node.type as unknown) === "View")[0]!.props.style)).toMatchObject({ width: 30, height: 4, borderRadius: 2 });
+    expect(flat(drawer.props.style).borderWidth).toBe(0);
+    const pad = drawer.findAll((node) => (node.type as unknown) === "View" && flat(node.props.style).height === 24 && node.props.testID !== "details-handle-zone");
     expect(pad.length).toBe(1);
   });
 });
@@ -1710,7 +1756,7 @@ describe("content gestures in the drawer", () => {
     const panel = panelOf(renderer);
     const frame = () => renderer.root.findAll((node) => (node.type as unknown) === "View"
       && typeof node.props.onTouchStart === "function" && typeof node.props.onMoveShouldSetResponder === "function")[0]!.props as Handlers;
-    const touch = (pageX: number, pageY: number, timestamp: number) => ({ nativeEvent: { pageX, pageY, timestamp, touches: [{}] } });
+    const touch = (pageX: number, pageY: number, timestamp: number) => ({ nativeEvent: { pageX, pageY, timestamp, touches: [{}] }, stopPropagation: () => {} });
     const highlighted = () => renderer.root.findAll((node) => (node.type as unknown) === "Text"
       && node.props.testID === "markdown-table-cell" && flat(node.props.style).backgroundColor === tokens.textSelection).length;
     web.row = 0;
@@ -2416,9 +2462,10 @@ describe("a pinch in the phone drawer", () => {
     // Line wrap, then the three controls; the copies need at least one 36 button after them.
     layout("details-toolbar-start", 36 + 3 * 36 + 2 * 4);
     layout("details-toolbar-zoom", 3 * 36 + 2 * 4);
-    layout("details-toolbar", 2 * 4 + 36 + 3 * 36 + 2 * 4 + 8 + 36);
+    // The drawer's insets are 7: its icons, not their buttons, sit on the sheet's content line.
+    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 2 * 4 + 8 + 36);
     expect(startLabels()).toEqual(["Decrease text size", "Reset zoom", "Increase text size"]);
-    layout("details-toolbar", 2 * 4 + 36 + 3 * 36 + 2 * 4 + 8 + 35);
+    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 2 * 4 + 8 + 35);
     expect(startLabels()).toEqual(["Text size"]);
     // Folded, the measured group is narrower; the choice does not flip back.
     layout("details-toolbar-zoom", 36);

@@ -6,7 +6,7 @@ import { useRevealedText } from "./ui/use-revealed-text";
 import { ChatComposerContext, type ComposerTimelineItemProps as PluginTimelineItemProps } from "./ui/chat-composer";
 import { NativeFileLinkContext, NativeLinkMenuContext, type NativeFileLinkActions } from "./components/markdown/native-file-links";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useThemeTokens } from "./components/theme-tokens";
+import { radiusV2, useThemeTokens } from "./components/theme-tokens";
 import { ToolCallout } from "./components/tool-callouts";
 import { ReasoningCard } from "./components/reasoning-trace";
 import { createReasoningSegmenter } from "./reasoning/segment";
@@ -22,7 +22,9 @@ import { itemRootFont } from "./components/host-font-escape";
 import { pluginRoot } from "./components/focus-ring";
 import { promptAnchorIds, promptAnchorMarker } from "./components/prompt-anchor";
 import { surfaceProps } from "./components/view-props";
-import { useSelectionActions } from "./components/selection-actions";
+import { selectionMenuTarget, useSelectionActions } from "./components/selection-actions";
+import { ReplyBlockMenu, replyBlockCopy } from "./components/reply-block-menu";
+import { useBlockContextMenu } from "./components/use-block-context-menu";
 import { TurnUsageRow, type TurnUsage } from "./components/user-message";
 import { NoticeCallout } from "./components/notice-callout";
 import { useEnhancerPreferences } from "./preferences";
@@ -37,14 +39,16 @@ import { setPromptUsage, usePromptUsage } from "./state/prompt-usage";
 import { useAgentMessageSender } from "./state/agent-message-senders";
 import { useTimelineLevelPill } from "./timeline-level-control";
 import { useFooterModel } from "./state/footer-model";
+import { useDetectHostTurnFooter, useHostDrawsTurnFooter } from "./state/host-turn-footer";
 import { type AssistantRowData } from "./assistant-transform";
+import { isSystemErrorReply } from "./assistant-text";
 import { HOST_REWIND_MENU } from "./ui/host-rewind";
 import { publishHubSnapshot } from "./hub-activity";
 import { MarkdownView } from "./components/markdown/markdown-view";
 import { lexBlock } from "./components/markdown/lex";
 import { splitLocalImages } from "./components/markdown/render/local-path";
 import { variantMetrics } from "./components/markdown/render/styles";
-import { firstLineCenter, firstLineSource } from "./components/markdown/render/first-line";
+import { firstLinePosition, firstLineSource } from "./components/markdown/render/first-line";
 import { hairline } from "./ui/tokens/platform";
 import { useZoomedTokens } from "./ui/text-zoom";
 import { TimelineTailHub } from "./components/hub-live";
@@ -550,6 +554,8 @@ function LiveAssistantRendererBody(props: PluginTimelineItemProps<LiveAssistantP
 
 // The reply's right gutter, which the translate button sits in.
 const REPLY_TRANSLATE_GUTTER = 32;
+// How far the right-click menu's tint reaches past the block's text.
+const BLOCK_MENU_HIGHLIGHT_OUTSET = 4;
 
 function isImageOnlyReply(text: string, codexDirectives: boolean): boolean {
   if (!text.includes("![")) return false;
@@ -578,7 +584,7 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
   const ruleHeight = Number(hairline(tokens.platform).height ?? 1);
   const source = firstLineSource(text, codexDirectives);
   const monoLineHeight = tokens.typography.mono.lineHeight;
-  const center = useMemo(() => firstLineCenter(source, { metrics, ruleHeight, monoLineHeight, first: firstBlock, codexDirectives }),
+  const { center, leadingRuleOffset } = useMemo(() => firstLinePosition(source, { metrics, ruleHeight, monoLineHeight, first: firstBlock, codexDirectives }),
     [source, metrics, ruleHeight, monoLineHeight, firstBlock, codexDirectives]);
   const top = gap + center - REPLY_TRANSLATE_GUTTER / 2;
   const enabled = (settings.status !== "ready" || settings.values.enabled) && !isImageOnlyReply(originalText, codexDirectives);
@@ -586,13 +592,27 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
   const replyPending = useReplyTranslationPending(replyKey) || (whole?.active && whole.view?.status === "running");
   const loading = replyPending || (state.active && state.view && ["running", "settings-loading"].includes(state.view.status));
   const gutter = enabled ? REPLY_TRANSLATE_GUTTER : 0;
+  // Web: a right click opens Copy, Quote and Translate for this block, the
+  // last sharing the translate button's state.
+  const rootRef = useRef<View>(null);
+  const [menu, closeMenu] = useBlockContextMenu(rootRef, (point) => {
+    const selection = selectionMenuTarget(point);
+    return selection || replyBlockCopy(text, codexDirectives).text.trim() ? { selection } : null;
+  });
+  const menuTarget = menu ? menu.data.selection ? "selection" : "block" : null;
   // The slot is positioned in the content's own box, so a status notice above
   // the content does not shift it, and that box spans the gutter so the slot
   // lands beside the text instead of over its last column.
-  return <View onPointerEnter={hoverProps.onHoverIn} onPointerLeave={hoverProps.onHoverOut} style={{ position: "relative" }}>
+  return <View ref={rootRef} onPointerEnter={hoverProps.onHoverIn} onPointerLeave={hoverProps.onHoverOut} style={{ position: "relative" }}>
     <View style={{ paddingRight: gutter }}><InlineTranslationNotice state={state} theme={theme} /></View>
     <View style={{ position: "relative", paddingRight: gutter }}>
+      {/* The block the open menu acts on, tinted as a double-tapped block is on a phone. */}
+      {menuTarget === "block" ? <View pointerEvents="none" testID="reply-block-menu-highlight"
+        style={{ position: "absolute", left: -BLOCK_MENU_HIGHLIGHT_OUTSET, right: gutter - BLOCK_MENU_HIGHLIGHT_OUTSET, top: gap + leadingRuleOffset - BLOCK_MENU_HIGHLIGHT_OUTSET, bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+          borderRadius: radiusV2.block, backgroundColor: tokens.textSelection }} /> : null}
       <View style={loading ? { opacity: 0.55 } : undefined}>{children}</View>
+      {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} markdown={text} codexDirectives={codexDirectives}
+        translation={enabled ? state : null} element={rootRef.current as unknown as Element | null} tokens={tokens} onClose={closeMenu} /> : null}
       {enabled ? <View testID="reply-translation-slot" style={{ position: "absolute", right: 0, top, opacity: hovered || input.touch || state.active ? 1 : 0 }} pointerEvents={hovered || input.touch || state.active ? "auto" : "none"}>
         <InlineTranslateButton state={state} theme={theme} testID="reply-translate" timeline alignRight />
       </View> : null}
@@ -683,6 +703,7 @@ function LiveAssistantMessageRenderer({
   // files any unclaimed `custom` message under this item kind. They are not
   // the model's words, so they are drawn as a card, not as prose.
   const envelope = useMemo(() => parseSystemEnvelope(item.data.text), [item.data.text]);
+  const warningReply = !envelope && isSystemErrorReply(messageText);
   const reveal = ASSISTANT_REVEAL[layout.platform === "web" ? "web" : "native"];
   // Where the reply is not paced, it bypasses the reveal hook: that hook shows
   // a longer text one commit late (it settles in a passive effect), and Paseo's
@@ -713,13 +734,29 @@ function LiveAssistantMessageRenderer({
     return registerAssistantReply(paseo, agentId, replyAt, messageText);
   }, [registersReply, paseo, agentId, replyAt, messageText]);
 
+  // Above a 0.17.5+ host's turn footer the reply's own footer comes last.
+  const hostFooter = useHostDrawsTurnFooter();
+  const compensated = preferences.compactReplySpacing && !streaming && rowBelow;
+  const footer = (
+    <TurnFooter
+      agentId={agentId}
+      text={messageText}
+      at={timestamp}
+      theme={theme}
+      tokens={tokens}
+      compact={layout.compact}
+      streaming={streaming}
+      takenBack={compensated ? ROW_GAP_COMPENSATION : 0}
+    />
+  );
+
   return (
     <View
       ref={rootRef}
       {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)}
       {...probe.viewProps}
       style={
-        preferences.compactReplySpacing && !streaming && rowBelow ? rowGapStyles.compensated : undefined
+        compensated ? rowGapStyles.compensated : undefined
       }
     >
       {probe.node}
@@ -734,8 +771,8 @@ function LiveAssistantMessageRenderer({
             listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}
             tokens={tokens}
             variant={preferences.markdownVariant}
+            tone={warningReply ? "warning" : "default"}
             compact={layout.compact}
-            streaming={streaming}
             onRevealPath={handleRevealPath}
             probeId={`assistant:${timestamp.getTime()}`}
           /></InlineReplyBlock> : null}
@@ -748,20 +785,13 @@ function LiveAssistantMessageRenderer({
       ) : null}
       {/* A streaming row only observes completion usage; the visible footer
           still belongs exclusively to the final reply of a completed turn. */}
-      {!envelope && !hasNativeFooter ? (
-        <TurnFooter
-          agentId={agentId}
-          text={messageText}
-          at={timestamp}
-          theme={theme}
-          tokens={tokens}
-          compact={layout.compact}
-          streaming={streaming}
-        />
-      ) : null}
+      {!envelope && !hasNativeFooter && !hostFooter ? footer : null}
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
       <TimelineTail agentId={agentId} tokens={tokens} compact={layout.compact} isTail={isTail} at={timestamp.getTime()} kind="reply"
         drawWork={turnRunning} />
+      {/* Above the host's own footer the row comes last, so taking back the
+          host's room pulls that footer up to it and over nothing else. */}
+      {!envelope && !hasNativeFooter && hostFooter ? footer : null}
     </View>
   );
 }
@@ -815,7 +845,10 @@ const ReplyTurnWork = memo(function ReplyTurnWork({ agentId, at, text, handover,
   const running = useTurnWork(paseo, agentId, handover ? LIVE_ANCHOR : null, ownsAnyReply, null, false);
   const pending = !settled.work && running.work && running.work.running && at >= running.work.since ? running.work : null;
   const work = settled.work ?? pending;
-  return work ? <TurnWorkCard agentId={agentId} at={at} work={work} store={settled.store} tokens={tokens} compact={compact} /> : null;
+  const hostDrawsFooter = useHostDrawsTurnFooter();
+  const hasNativeFooter = useHasNativeTurnFooter();
+  const flushBottom = hostDrawsFooter || hasNativeFooter;
+  return work ? <TurnWorkCard agentId={agentId} at={at} work={work} store={settled.store} tokens={tokens} compact={compact} flushBottom={flushBottom} /> : null;
 });
 
 /**
@@ -891,6 +924,7 @@ const TurnFooter = memo(function TurnFooter({
   tokens,
   compact,
   streaming,
+  takenBack,
 }: {
   agentId: string;
   text: string;
@@ -899,16 +933,39 @@ const TurnFooter = memo(function TurnFooter({
   tokens: ReturnType<typeof useThemeTokens>;
   compact: boolean;
   streaming: boolean;
+  /**
+   * What the reply already takes back from the host's gap below it for a row
+   * next (`compactReplySpacing`). With the host's footer in between, that row
+   * is not next: the footer pulls up only the rest.
+   */
+  takenBack: number;
 }) {
   const running = useAgent(agentId, (agent) => agent.status === "running");
   const paseo = usePaseo();
   const timing = useTurnFooter(paseo, agentId, at.getTime(), text, running, streaming);
   if (!timing) return null;
   return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
-    compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage} telemetry={timing.telemetry} />;
+    compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage} telemetry={timing.telemetry} hostFooterBelow={timing.endsTurn} takenBack={takenBack} />;
 });
 
-function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, telemetry }: {
+/**
+ * The room Paseo 0.17.5+ leaves between a plugin reply and the turn footer it
+ * draws below: the footer row's top margin (`turnFooterRow` in
+ * `agent-stream/turn-footer.tsx`). Measured on the desktop app, the same for
+ * the newest turn (the list's footer) and a turn in history (the row's own).
+ */
+const HOST_FOOTER_SPACE = 20;
+const HOST_FOOTER_BELOW = new Map<number, { spaceAbove: number }>();
+/** One object per amount, so the footer's styles keep their identity. */
+function hostFooterSpace(takenBack: number): { spaceAbove: number } {
+  let space = HOST_FOOTER_BELOW.get(takenBack);
+  if (!space) HOST_FOOTER_BELOW.set(takenBack, space = { spaceAbove: HOST_FOOTER_SPACE - takenBack });
+  return space;
+}
+/** The host's footer hangs under a later row of the turn: nothing to take back. */
+const HOST_FOOTER_ELSEWHERE = { spaceAbove: 0 };
+
+function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, telemetry, hostFooterBelow, takenBack }: {
   agentId: string;
   /** The reply row's timestamp, which its split rows share. */
   replyAt: number;
@@ -921,8 +978,17 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   startedAt: number | null;
   usage?: TurnUsage;
   telemetry?: import("./state/turn-duration").TurnTelemetry;
+  /**
+   * The reply is its turn's last item in the agent's timeline, so the host
+   * hangs its turn footer right under it. Read from the timeline, not from
+   * what is drawn: a prompt or row the plugin does not draw leaves no trace.
+   */
+  hostFooterBelow: boolean;
+  takenBack: number;
 }) {
   const agentName = useAgent(agentId, (agent) => agent.provider);
+  const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
+  const hostDraws = useDetectHostTurnFooter(workspaceId);
   const modelId = useAgent(agentId, (agent) => agent.model);
   const thinkingOptionId = useAgent(agentId, (agent) => agent.thinkingOptionId);
   const cwd = useAgent(agentId, (agent) => agent.cwd);
@@ -931,7 +997,8 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   const translation = useMemo(() => ({ agentId, theme, replyKey: replyTranslationKey(agentId, replyAt) }), [agentId, theme, replyAt]);
   return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
     thinkingLabel={model.thinkingLabel}
-    durationMs={durationMs} startedAt={startedAt} usage={usage} telemetry={telemetry} tokens={tokens} compact={compact} />;
+    durationMs={durationMs} startedAt={startedAt} usage={usage} telemetry={telemetry} tokens={tokens} compact={compact}
+    hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} />;
 }
 
 /**

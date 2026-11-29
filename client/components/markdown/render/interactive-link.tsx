@@ -5,7 +5,9 @@ import type { NativeFileLinkSource } from "../native-file-links";
 import type { RenderContext } from "./context";
 
 type InlineLinkTextProps = Pick<TextProps,
-  "accessibilityRole" | "accessibilityLabel" | "accessibilityHint" | "selectable" | "style">;
+  "accessibilityRole" | "accessibilityLabel" | "accessibilityHint" | "selectable" | "style" | "onPressIn" | "onPressOut"> & {
+  dataSet?: Record<string, string | undefined>;
+};
 
 /**
  * A link stays inline with the surrounding selectable prose. In particular,

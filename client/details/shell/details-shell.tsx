@@ -499,7 +499,8 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
       leaving={leaving}
       onExited={onExited}
       wide={fullscreen}
-      resizable={pointer && Platform.OS === "web" || Platform.OS === "ios" && Platform.isPad}
+      resizable={pointer && Platform.OS === "web" || Platform.OS === "ios" && Platform.isPad
+        || Platform.OS === "android" && Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter}
       onResizeStart={() => { if (fullscreen) detailsApi.setFullscreen(agentId, false); }}
       onWidthChange={(width) => timelineSpace.current?.setWidth(width)}
       onOutside={close}
@@ -528,8 +529,11 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     children: content,
   });
 
+  // The side panel slides in from its pane's right edge: clip the stage to the
+  // pane so the panel never draws over a split pane beside it.
   const stage = (
-    <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill, { left: layout.left, width: layout.stage.width, opacity: formFade }] as never}>
+    <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill,
+      { left: layout.left, width: layout.stage.width, opacity: formFade }, form === "side" ? styles.clip : null] as never}>
       {frame}
     </Animated.View>
   );
@@ -573,6 +577,7 @@ function WebLayer({ layerRef, catches, children }: {
 
 const styles = StyleSheet.create({
   paneProbe: { width: "100%", height: 0 },
+  clip: { overflow: "hidden" },
   content: { flexGrow: 1, flexShrink: 1, minHeight: 0 },
   swipeHint: { position: "absolute", top: 0, bottom: 0, justifyContent: "center" },
   swipePrevious: { left: 8 },

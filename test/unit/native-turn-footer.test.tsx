@@ -42,12 +42,16 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
+  const Modal = Object.assign(
+    ({ open, children }: { open?: boolean; children?: React.ReactNode }) => (open === false ? null : React.createElement(rn.View, null, children)),
+    { Content: ({ children }: { children?: React.ReactNode }) => React.createElement(rn.View, null, children) },
+  );
   return {
     Icon: (props: Record<string, unknown>) => React.createElement("Icon", props),
     TextInput: rn.TextInput,
     ScrollView: rn.ScrollView,
     FlatList: rn.ScrollView,
-    Modal: rn.View,
+    Modal,
     copyText: runtime.copyText,
     useToast: () => ({ show() {}, error() {} }),
   };
@@ -69,7 +73,7 @@ vi.mock("../../client/components/markdown/markdown-view", async () => {
 import contribute from "../../index.client";
 import { LiveAssistantRenderer, type LiveAssistantPayload } from "../../client/live-renderers";
 import { AssistantFooter } from "../../client/components/turn-footer";
-import { FooterDetails } from "../../client/components/footer-details";
+import { TurnDetailsSheet } from "../../client/components/turn-details-sheet";
 import { NativeTurnFooterItem } from "../../client/components/native-turn-footer";
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import {
@@ -327,7 +331,7 @@ describe("native turn footer slot integration", () => {
     act(() => {
       extras.props.onLongPress();
     });
-    const details = renderer!.root.findByType(FooterDetails);
+    const details = renderer!.root.findByType(TurnDetailsSheet);
     expect(details.props.startedAt).toBe(1_000);
     expect(details.props.completedAt).toBe(52_000);
     expect(details.props.durationMs).toBe(51_000);
@@ -394,7 +398,7 @@ describe("native turn footer slot integration", () => {
     act(() => {
       extras.props.onLongPress();
     });
-    const details = renderer!.root.findByType(FooterDetails);
+    const details = renderer!.root.findByType(TurnDetailsSheet);
     expect(details.props.startedAt).toBe(1_000);
     expect(details.props.durationMs).toBe(51_000);
     expect(details.props.usage).toEqual({ inputTokens: 3_000, outputTokens: 200 });

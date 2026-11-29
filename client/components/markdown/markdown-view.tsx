@@ -9,14 +9,15 @@ import { createBlockCache, splitBlocks, type BlockCache } from "./blocks";
 import { blockKind, lexBlock, warmLexer } from "./lex";
 import { repairTail } from "./repair";
 import type { RenderContext } from "./render/context";
+import { useLinkServices } from "../use-link-card";
 import { MdBlock } from "./render/md-block";
-import { buildStyles, variantMetrics, type MarkdownVariant } from "./render/styles";
+import { buildStyles, variantMetrics, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 import { TextZoomContext, useZoomedTokens } from "../../ui/text-zoom";
-import { dismissBlockSelection } from "./render/block-selection";
 import { NativeFileLinkContext, NativeLinkMenuContext } from "./native-file-links";
+import { markdownTapProps, tableTapProps } from "./render/selection-taps";
 import { SelectionTranslationContext, bindSelectionScopeElement, selectionScopeDataSet } from "../../translation/selection";
 
-export { MARKDOWN_VARIANTS, type MarkdownVariant } from "./render/styles";
+export { MARKDOWN_VARIANTS, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 
 /**
  * True inside native details panels and the web drawer: block prose (a view given `size`)
@@ -49,6 +50,8 @@ export interface MarkdownViewProps {
   compact?: boolean;
   /** One step quieter: muted text a size down (a thought, not the answer). */
   quiet?: boolean;
+  /** Warning displays system/API error replies in a tinted card. */
+  tone?: MarkdownTextTone;
   /** Whether native double-tap block selection is enabled. */
   blockSelection?: boolean;
   /**
@@ -99,6 +102,7 @@ export function MarkdownView({
   collapseCode = false,
   compact = false,
   quiet = false,
+  tone = "default",
   blockSelection = true,
   size,
   onRevealPath,
@@ -152,10 +156,12 @@ export function MarkdownView({
   const metrics = timelineProse
     ? variantMetrics(variant, tokens.typography.content.size, compact)
     : variantMetrics(variant, scaledSize ?? tokens.typography.content.size, compact, quiet);
-  const styles = useMemo(() => buildStyles(tokens, variant, metrics, quiet), [tokens, variant, metrics, quiet]);
+  const styles = useMemo(() => buildStyles(tokens, variant, metrics, quiet, tone), [tokens, variant, metrics, quiet, tone]);
   // iOS only: elsewhere prose is the same `Text` either way, and the context
   // must stay put when the reply settles so finished blocks are not redrawn.
   const plainProse = Platform.OS === "ios" && (streaming || renderText !== undefined);
+  // Read once per reply and handed to its links: a link holds no hooks of its own.
+  const links = useLinkServices(tokens);
   const context = useMemo<RenderContext>(
     () => ({
       styles,
@@ -170,8 +176,9 @@ export function MarkdownView({
       onOpenFileLink: openNativeFileLink ?? undefined,
       onShowLinkMenu: showNativeLinkMenu ?? undefined,
       renderText,
+      links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, openNativeFileLink, showNativeLinkMenu, renderText],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, openNativeFileLink, showNativeLinkMenu, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it
@@ -220,7 +227,7 @@ export function MarkdownView({
     // reply is a code surface the host's UI font rule must skip.
     <View
       ref={web && scope ? bindScope : undefined}
-      onTouchStart={blockSelection ? dismissBlockSelection : undefined}
+      {...(web ? null : blockSelection ? markdownTapProps : tableTapProps)}
       {...(scopeData ? surfaceProps(surface, { dataSet: scopeData } as never) : surface)}
       style={[styles.root, !firstBlock && { paddingTop: listContinuation ? metrics.itemGap : metrics.blockGap }]}
     >
