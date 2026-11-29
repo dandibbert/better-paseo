@@ -13,6 +13,7 @@ import { buttonHue } from "../cards/action-style";
 import { usePressCue } from "../cards/action-pressable";
 import { TaskCardView, taskTokens, type CardCallbacks } from "../cards";
 import { useTodoSummary } from "../data/todo-summary";
+import { searchTimelineEligible } from "../data/search-first-prompts";
 import { SpinnerRing } from "../cards/status-icon";
 import { tipProps } from "../cards/card-hints";
 import type { LaneId, TaskCard } from "../model";
@@ -266,7 +267,7 @@ export function LoadMoreRow(props: {
           gap: 5,
         })}
       >
-        {props.loading ? <Icon name="LoaderCircle" size={12} color={colors.foregroundMuted} /> : null}
+        {props.loading ? <SpinnerRing size={12} color={colors.foregroundMuted} testID="tasks-load-more-spinner" /> : null}
         <Text style={{ fontSize: props.large ? F.base : F.sm, fontWeight: "500", color: props.loading ? colors.foregroundMuted : colors.foreground }}>
           {props.loading ? props.strings.loading : props.strings.loadMore}
         </Text>
@@ -429,7 +430,6 @@ export interface CardCellProps {
 export function CardCell(props: CardCellProps) {
   const { card, board } = props;
   const query = board.params.query.trim();
-  const parent = card.subagent && card.parent ? board.cardById(card.parent.id) : undefined;
   return (
     <CardCellView
       card={card}
@@ -447,7 +447,7 @@ export function CardCell(props: CardCellProps) {
       todoOn={board.visible && !card.subagent && !card.closed && board.fields.plan}
       query={query}
       searchStatus={board.searchStatus}
-      searchPromptUnavailable={Boolean(card.closed || card.subagent && (!card.parent || !parent || parent.closed))}
+      searchPromptUnavailable={!searchTimelineEligible(card, board.cardById)}
       requestIcon={board.requestIcon}
       fields={board.fields}
       titleLines={board.titleLines === "all" ? null : Number(board.titleLines)}
@@ -508,7 +508,7 @@ const noSubscription = () => () => {};
 
 const CardCellView = memo(function CardCellView(props: CardCellViewProps) {
   const { card, register, query, searchStatus } = props;
-  const todo = useTodoSummary(props.paseo, card.id, props.todoOn, !props.copy);
+  const todo = useTodoSummary(props.paseo, card.id, props.todoOn, !props.copy, card.autoReadTimeline === true);
   const searchPrompt = useSyncExternalStore(
     query ? searchStatus.subscribe : noSubscription,
     () => query ? searchStatus.prompt(card) : undefined,

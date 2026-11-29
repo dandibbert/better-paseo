@@ -14,7 +14,7 @@ import { HAIRLINE } from "./board-style";
 import type { TasksSettings } from "../../../shared/tasks-settings";
 import { SearchCoverageProvider } from "./search-loading";
 import { DesktopBoard } from "./desktop-board";
-import { MenuBoundsContext } from "./menu";
+import { MenuBoundsContext } from "../../ui/menu/cascade-menu";
 import { carriedSettings } from "./carry";
 import { tasksSettingsOpener, useTasksEnabledStore, useTasksSettings } from "./enabled";
 import { boardIsCompact } from "./navigation";

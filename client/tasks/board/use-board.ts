@@ -769,7 +769,16 @@ export function holdRevealingTitles(last: Record<LaneId, LaneModel>, next: Recor
     if (held.length === 0) continue;
     const ids = new Set(held.map((card) => card.id));
     const cards = next[lane].cards.filter((card) => !ids.has(card.id));
-    for (const card of held) cards.splice(Math.min(last[lane].cards.indexOf(card), cards.length), 0, card);
+    for (const card of held) {
+      const updated = current.get(card.id)!;
+      // Keep the old row identity and sort keys through a rename-only update.
+      // Update autoReadTimeline, closed, status, and availability for reads and operation guards.
+      // Other same-lane fields can lag until the reveal ends.
+      const pinned = card.autoReadTimeline === updated.autoReadTimeline && card.closed === updated.closed &&
+        card.status === updated.status && card.availability === updated.availability
+        ? card : { ...card, autoReadTimeline: updated.autoReadTimeline, closed: updated.closed, status: updated.status, availability: updated.availability };
+      cards.splice(Math.min(last[lane].cards.indexOf(card), cards.length), 0, pinned);
+    }
     out = { ...out, [lane]: { ...next[lane], cards } };
   }
   return out;

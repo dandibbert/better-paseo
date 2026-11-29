@@ -1,5 +1,5 @@
 import React from "react";
-import { StyleSheet } from "react-native";
+import { Dimensions, StyleSheet } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import type { PaseoAgent, PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
@@ -142,6 +142,7 @@ vi.mock("../../client/timeline-tail", () => ({ useTextItemTailKey: () => ({ key:
 vi.mock("../../client/timeline-order", () => ({
   useHasEntryAfter: () => false,
   useNextEntryIsRow: () => false,
+ 
   useTimelineEntry() {},
   useTimelineToolGroup: () => ({ position: "solo", inGroup: false }),
 }));
@@ -237,7 +238,7 @@ function doneState(translation: string, extra: Record<string, unknown> = {}) {
 
 const translator = () => ({ call: mocks.rpc as never });
 
-it.each(["web", "ios", "android"] as const)("%s inline translation spinner follows the toolbar icon size", async (platform) => {
+it.each(["web", "ios", "android"] as const)("%s inline translation spinner matches the drawn size of the toolbar icons", async (platform) => {
   (globalThis as { __rnMockOS?: string }).__rnMockOS = platform;
   for (const iconSize of [13, 21]) {
     const draw = (loading: boolean) => React.createElement(ToolbarMetricsContext.Provider, {
@@ -252,8 +253,10 @@ it.each(["web", "ios", "android"] as const)("%s inline translation spinner follo
     expect(translate.props.size).toBe(iconSize);
     await act(async () => { renderer!.update(draw(true)); });
     const mark = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "running-mark");
-    expect(mark.props.style.width).toBe(iconSize);
-    expect(mark.props.style.height).toBe(iconSize);
+    // The ring spans a Lucide glyph's 20/24 live area; Android snaps it to whole device pixels.
+    const slack = platform === "android" ? 0.5 / Dimensions.get("window").scale + 1e-9 : 1e-9;
+    expect(Math.abs(mark.props.style.width - iconSize * 20 / 24)).toBeLessThanOrEqual(slack);
+    expect(mark.props.style.height).toBe(mark.props.style.width);
     await act(async () => { renderer!.unmount(); });
     renderer = undefined;
   }
@@ -600,6 +603,42 @@ const markdownRoots = () => renderer!.root.findAll((node) =>
   String(node.type) === "View" && Boolean(node.props.dataSet?.bcselection));
 
 describe("timeline translation", () => {
+  it.each([
+    { label: "plain paragraph", text: "Reply body" },
+    { label: "one opening rule", text: "---\n\nReply body" },
+    { label: "two opening rules", text: "---\n\n***\n\nReply body" },
+    { label: "continued block", text: "---\n\nReply body", blockIndex: 1 },
+  ])("centers the right-click highlight on a $label without moving the text", async ({ text, blockIndex }) => {
+    const listeners = new Map<string, (event: MouseEvent) => void>();
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(LiveAssistantRenderer, assistantProps({ text, phase: "complete", blockIndex }) as never),
+        {
+          createNodeMock: (node) => (node.props as { testID?: string }).testID ? {} : {
+            addEventListener: (name: string, listener: (event: MouseEvent) => void) => listeners.set(name, listener),
+            removeEventListener: (name: string) => listeners.delete(name),
+          },
+        },
+      );
+    });
+    const paragraph = firstTextBlock(markdownRoots()[0]!)!;
+    const before = measureHostTree(renderer!.root, { width: 640 }).get(paragraph)!;
+    vi.stubGlobal("window", { getSelection: () => null });
+    try {
+      await act(async () => {
+        listeners.get("contextmenu")!({ clientX: 20, clientY: before.top, preventDefault() {}, stopPropagation() {} } as MouseEvent);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const highlight = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "reply-block-menu-highlight");
+    const frames = measureHostTree(renderer!.root, { width: 640 });
+    const after = frames.get(paragraph)!;
+    const tint = frames.get(highlight)!;
+    expect(after).toEqual(before);
+    expect(tint.top + tint.height / 2).toBeCloseTo(after.top + after.height / 2);
+  });
+
   // Laid out with Yoga from the rendered styles, so the button is checked
   // against where the text actually lands, not against the offset formula.
   const alignment = () => {
@@ -1175,7 +1214,7 @@ describe.each(["ios", "android"] as const)("%s double-tapped block menu", (platf
     const modelRow = renderer!.root.findByProps({ testID: "translation-model" }).parent!;
     expect(modelRow.findAll((node) => String(node.type) === "Icon" && node.props.name === "Plug")).toHaveLength(1);
     const header = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "translation-header");
-    expect(StyleSheet.flatten(header.props.style)).toMatchObject({ minHeight: 36, alignItems: "center", marginHorizontal: -4 });
+    expect(StyleSheet.flatten(header.props.style)).toMatchObject({ minHeight: 36, alignItems: "center", marginHorizontal: -6 });
     const footer = renderer!.root.findByProps({ testID: "translation-footer" });
     expect(footer.findAll((node) => node.props.testID === "translation-language").length).toBeGreaterThan(0);
     expect(footer.findAll((node) => node.props.testID === "translation-model").length).toBeGreaterThan(0);
@@ -1192,8 +1231,9 @@ describe.each(["ios", "android"] as const)("%s double-tapped block menu", (platf
     const scroll = body.find((node) => String(node.type) === "ScrollView" && node.props.testID === "selection-translation-body");
     const panel = body.find((node) => String(node.type) === "View" && node.props.testID === "selection-translation-panel");
     const frames = measureHostTree(panel, { width: 390 });
-    expect(frames.get(header)).toMatchObject({ left: 4, width: 382 });
-    expect(frames.get(scroll)).toMatchObject({ left: 8, width: 374 });
+    // Text on the sheet's 16 content line; the header's 28 buttons start 10 in, their 16 icons on the line.
+    expect(frames.get(header)).toMatchObject({ left: 10, width: 370 });
+    expect(frames.get(scroll)).toMatchObject({ left: 16, width: 358 });
     expect(frames.get(scroll)!.top).toBeCloseTo(frames.get(divider)!.top + frames.get(divider)!.height);
     expect(scroll.props.style.flat()).toEqual(expect.arrayContaining([expect.objectContaining({ overflow: "hidden" })]));
     expect(scroll.props.contentContainerStyle).toMatchObject({ paddingTop: 6 });
@@ -1203,7 +1243,8 @@ describe.each(["ios", "android"] as const)("%s double-tapped block menu", (platf
     expect(body.findAll((node) => node.props.testID === "markdown-block-selection")).toHaveLength(0);
     const translatedMarkdown = body.findByType(MarkdownView);
     const markdownRoot = translatedMarkdown.find((node) => String(node.type) === "View");
-    expect(markdownRoot.props.onTouchStart).toBeUndefined();
+    // A touch in the translation keeps the block it translates selected.
+    act(() => markdownRoot.props.onTouchStart({ nativeEvent: { timestamp: 0, pageX: 0, pageY: 0, touches: [{}] } }));
     expect(renderer!.root.findAll((node) => String(node.type) === "View" && node.props.testID === "markdown-block-highlight")).toHaveLength(1);
 
     // Closing the popup ends the selection with it.

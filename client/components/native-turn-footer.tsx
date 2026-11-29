@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useAgent, usePaseo } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { resolveLanguage } from "../i18n/settings-strings";
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { useEnhancerPreferences } from "../preferences";
@@ -15,12 +15,13 @@ import { replyTranslationKey } from "../translation/reply-pending";
 import { WholeReplyTranslateButton } from "../translation/reply-whole";
 import { useTranslationSettingsState } from "../translation/settings-store";
 import { DISCLOSURE_HEADER } from "../ui/disclosure-header";
-import { useScrollDismiss } from "../ui/scroll-anchor";
-import { CenteredToolbarDetails, ToolbarItem, TooltipSideContext } from "../ui/toolbar-button";
+import { ToolbarItem, TooltipSideContext } from "../ui/toolbar-button";
+import { SHEET_SURFACE_INSET } from "../ui/tokens/sheet";
 import { TYPE } from "../ui/tokens/typography";
 import { useCopy } from "../ui/use-copy";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { FooterDetails, useFooterDetailsWidth } from "./footer-details";
+import { TurnDetailsSheet } from "./turn-details-sheet";
 import { ProviderLogo } from "./provider-logo";
 import { unselectable } from "./selection";
 import { radiusV2, space, useThemeTokens } from "./theme-tokens";
@@ -194,10 +195,9 @@ export function NativeTurnFooterItem({
   const modelCopy = useCopy();
   const capabilities = useInputCapabilities(compact);
   const footerRef = useRef<View>(null);
-  const [pressedAnchor, setPressedAnchor] = useState<RefObject<View | null> | null>(null);
-  const showDetails = useCallback((anchor: RefObject<View | null>) => setPressedAnchor(anchor), []);
-  const closeDetails = useCallback(() => setPressedAnchor(null), []);
-  useScrollDismiss(pressedAnchor !== null, closeDetails);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const showDetails = useCallback(() => setDetailsOpen(true), []);
+  const closeDetails = useCallback(() => setDetailsOpen(false), []);
   const longPress = capabilities.touch ? showDetails : undefined;
   const detailsWidth = useFooterDetailsWidth();
   const copyModel = useCallback(() => {
@@ -318,7 +318,7 @@ export function NativeTurnFooterItem({
         testID="native-footer-extras"
         accessible={false}
         focusable={false}
-        onLongPress={longPress ? () => longPress(footerRef) : undefined}
+        onLongPress={longPress}
         style={styles.container}
       >
         {reply && canTranslate ? (
@@ -373,10 +373,23 @@ export function NativeTurnFooterItem({
           </ToolbarItem>
         ) : null}
       </Pressable>
-      {pressedAnchor ? (
-        <CenteredToolbarDetails close={closeDetails} width={detailsWidth} tokens={tokens}>
-          {details}
-        </CenteredToolbarDetails>
+      {detailsOpen ? (
+        <Modal title={toolbarLabel("Turn details", language)} open onOpenChange={(open) => { if (!open) closeDetails(); }}>
+          <Modal.Content contentContainerStyle={{ paddingHorizontal: SHEET_SURFACE_INSET }}>
+            <TurnDetailsSheet
+              agentName={agentName}
+              modelId={modelId}
+              modelName={resolvedModel.modelName}
+              thinkingLabel={resolvedModel.thinkingLabel}
+              startedAt={mergedStartedAt}
+              completedAt={mergedCompletedAt}
+              durationMs={mergedDurationMs}
+              usage={mergedUsage}
+              telemetry={mergedTelemetry}
+              tokens={tokens}
+            />
+          </Modal.Content>
+        </Modal>
       ) : null}
     </TooltipSideContext.Provider>
   );
