@@ -8161,4 +8161,67 @@ describe("Tasks data store, archived lane", () => {
       mounted.unmount();
     }
   });
+
+  it("does not surface transient transport disconnects as board errors while still recovering", async () => {
+    const fake = createFakePaseo({
+      agents: [
+        activeAgent("live", { status: "idle", requiresAttention: true, updatedAt: recentIso(2_000) }),
+      ],
+      workspaces: [workspace()],
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const mounted = await mountArchived(fake, true);
+    try {
+      expect(mounted.current.error).toBeNull();
+      await act(async () => {
+        fake.failAgentResubscribeWhere(
+          (options) => options.filter?.requiresAttention === true,
+          "Transport closed (code 1005)",
+        );
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.error).toBeNull();
+      await advanceRecovery(1, LIST_RECOVERY_DELAYS_MS[0]! + 10);
+      await advanceRecovery(3, 10);
+      expect(mounted.current.error).toBeNull();
+      await act(async () => {
+        fake.upsertAgent(activeAgent("fresh", { status: "idle", requiresAttention: true, updatedAt: recentIso(0) }));
+        for (let index = 0; index < 16; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("fresh")?.lane).toBe("review");
+    } finally {
+      vi.useRealTimers();
+      mounted.unmount();
+    }
+  });
+
+  it("silences DAEMON_CONNECTION_LOST page failures while preserving non-transport errors", async () => {
+    const fake = createFakePaseo({
+      agents: Array.from({ length: 205 }, (_, index) => activeAgent(`a-${index}`, { status: "running", updatedAt: recentIso(index * 1_000) })),
+      workspaces: [workspace()],
+    });
+    const transportError = Object.assign(new Error("Transport closed (code 1005)"), {
+      name: "DaemonConnectionError",
+      code: "DAEMON_CONNECTION_LOST",
+    });
+    const agents = fake.paseo.agents as { list: (options: PaseoAgentListOptions) => Promise<unknown> };
+    const originalList = agents.list.bind(agents);
+    let failOnce = true;
+    agents.list = async (options) => {
+      if (failOnce && options.page?.cursor !== undefined) {
+        failOnce = false;
+        throw transportError;
+      }
+      return originalList(options);
+    };
+    const mounted = await mountTasks(fake);
+    try {
+      expect(mounted.current.error).toBeNull();
+      fake.failNextAgentList((options) => options.page?.cursor !== undefined, "server internal error");
+      await act(async () => { await mounted.current.refresh(); });
+      expect(mounted.current.error).toBe("server internal error");
+    } finally {
+      mounted.unmount();
+    }
+  });
 });

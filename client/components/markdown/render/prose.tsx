@@ -174,8 +174,8 @@ function IOSProseWithPaths({ component: Component, nativeProps, source, context,
       return;
     }
     const absolutePath = link.kind === "file" ? resolveLocalLink(link.target, paths.cwd) : formatPath(link.target, paths).absolutePath;
-    // A file link (not a path in code) opens a text file in the details panel.
-    if (link.kind === "file" && preview?.(absolutePath)) return;
+    // A text file, linked or in code, opens in the details panel.
+    if (preview?.(absolutePath)) return;
     const reveal = context.onRevealPath ?? paths.reveal;
     if ((capabilities.touch && !capabilities.hover) || !reveal) {
       void copy(absolutePath, { feedback: "toast", label: "Copy path" });

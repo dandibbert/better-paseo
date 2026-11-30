@@ -4,9 +4,15 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { dropGoogleFavicon, faviconLoaded, faviconSource, settleFavicon, useFaviconSites, type FaviconLookup } from "./favicon-cache";
 
+const LINK_PLACEHOLDER_ICON = {
+  svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 13a5 5 0 0 0 7.1.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7m2.7 5.9a5 5 0 0 0-7.1-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/>
+  </svg>`,
+};
+
 /**
  * A site's favicon set in a line of prose, before a link's label (web and
- * Android, where a `Text` lays out a view inline). The globe stands in while
+ * Android, where a `Text` lays out a view inline). The link icon stands in while
  * it loads and stays when there is none; what a host's favicon did once
  * (`favicon-cache.ts`) every later link draws at once, asking nothing again.
  *
@@ -37,8 +43,8 @@ export const InlineFavicon = memo(function InlineFavicon({ site: host, size, tok
         // the middle of the line as the web rule does.
         : { transform: [{ translateY: Math.round(size * 0.2) }] }]}>
       {loaded && uri !== null ? null : (
-        <View testID="inline-favicon-globe" style={[styles.globe, frame]}>
-          <Icon name="Globe" size={size} color={tokens.foregroundMuted} />
+        <View testID="inline-favicon-placeholder" style={[styles.placeholder, frame]}>
+          <Icon icon={LINK_PLACEHOLDER_ICON} size={size} color={tokens.link} />
         </View>
       )}
       {uri === null ? null : (
@@ -56,5 +62,5 @@ export const INLINE_FAVICON_GAP = 5;
 
 const styles = StyleSheet.create({
   inlineWeb: { verticalAlign: "middle", position: "relative", top: -1 } as object,
-  globe: { position: "absolute", left: 0, top: 0, alignItems: "center", justifyContent: "center" },
+  placeholder: { position: "absolute", left: 0, top: 0, alignItems: "center", justifyContent: "center" },
 });

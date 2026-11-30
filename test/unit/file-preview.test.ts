@@ -202,6 +202,24 @@ describe("file links in a reply", () => {
     expect(entry.copies().find((item) => item.id === "path")?.text).toBe("/home/alice/notes/plan.md");
   });
 
+  it("opens a text file named in inline code, as a link does", async () => {
+    updateEnhancerPreferences({ blockDetails: true });
+    platform.__rnMockOS = "web";
+    const tree = React.createElement(PathContext.Provider, { value: { roots: [], mode: "relative", cwd: "/repo", reveal } },
+      React.createElement(BlockPlacementContext.Provider, { value: { agentId: "file-agent", at: 5, kind: "activity" } },
+        React.createElement(MarkdownView, { text: "改了 `claude-code/settings.json:12` 和 `docs/shot.png`", tokens, variant: "document", onRevealPath: reveal })));
+    act(() => { renderer = TestRenderer.create(tree); });
+    await pressLink("/repo/claude-code/settings.json");
+    expect(state.read).toHaveBeenCalledWith({ cwd: "/repo", path: "/repo/claude-code/settings.json" });
+    expect(readDetails("file-agent").openId).toBe("file-agent:file:/repo/claude-code/settings.json");
+    expect(reveal).not.toHaveBeenCalled();
+    expect(state.copy).not.toHaveBeenCalled();
+    // An image keeps the path press.
+    await pressLink("/repo/docs/shot.png");
+    expect(state.read).toHaveBeenCalledTimes(1);
+    expect([...reveal.mock.calls, ...state.copy.mock.calls].map((call) => call[0])).toEqual(["/repo/docs/shot.png"]);
+  });
+
   it("keeps the path press for files the panel does not show and when block details are off", async () => {
     updateEnhancerPreferences({ blockDetails: true });
     render("[report](/tmp/report.pdf)");

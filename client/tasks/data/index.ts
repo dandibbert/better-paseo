@@ -218,6 +218,28 @@ function isBackgroundWorkspacesGate(caught: unknown): boolean {
   return (caught instanceof Error ? caught.message : String(caught)) === BACKGROUND_WORKSPACES_GATE;
 }
 
+/**
+ * Transient transport disconnect while the daemon client reconnects: the
+ * host already shows connection state, and the board's subscriptions and
+ * retries recover automatically once the socket is back.
+ */
+function isTransientConnectionLoss(caught: unknown): boolean {
+  if (caught && typeof caught === "object") {
+    const record = caught as { code?: unknown; name?: unknown };
+    if (record.code === "DAEMON_CONNECTION_LOST" || record.name === "DaemonConnectionError") {
+      return record.code !== "DAEMON_REQUEST_TIMEOUT";
+    }
+  }
+  const message = caught instanceof Error ? caught.message : String(caught);
+  return (
+    /^Transport closed(?:\s*\(code \d+\))?$/.test(message) ||
+    /^Transport not connected(?:\s*\([^)]+\))?$/.test(message) ||
+    message === "Connection lost" ||
+    message === "Connection lost before message could be sent" ||
+    message === "Daemon client closed" ||
+    message === "Subscription released"
+  );
+}
 function withoutBackground<T extends { includeBackground?: boolean }>(filter: T): Omit<T, "includeBackground"> {
   const { includeBackground: _includeBackground, ...rest } = filter;
   return rest;
@@ -2412,8 +2434,8 @@ function createStore(api: PaseoApi, localServerExtras = true): TaskStore {
   }
 
   function subscriptionError(caught: unknown) {
-    // The gate is handled where the list is opened. Reporting it here toasts on every retry.
-    if (isBackgroundWorkspacesGate(caught)) return;
+    // The gate and transient socket disconnects are recovered automatically; reporting them toasts on every reconnect.
+    if (isBackgroundWorkspacesGate(caught) || isTransientConnectionLoss(caught)) return;
     error = caught instanceof Error ? caught.message : String(caught);
     notify();
   }
@@ -2527,6 +2549,7 @@ function createStore(api: PaseoApi, localServerExtras = true): TaskStore {
 
   /** A list whose later pages could not be read: the board says so until a later snapshot of it reads them all. */
   function pageError(key: string, caught: unknown) {
+    if (isTransientConnectionLoss(caught)) return;
     if (key !== historyScanKey && isBackgroundWorkspacesGate(caught)) return;
     const message = caught instanceof Error ? caught.message : String(caught);
     pageErrors.set(key, message);
@@ -4386,8 +4409,8 @@ function createStore(api: PaseoApi, localServerExtras = true): TaskStore {
     }).catch((caught: unknown) => {
       // A page of the old first page's chain failing says nothing about the list now.
       if (!isCurrent(run) || doneSnapshots !== snapshotAsked) return;
-      // The client's hello flag went away for a moment: the page is asked again on the next scroll, no notice.
-      if (isBackgroundWorkspacesGate(caught)) return;
+      // The client's hello flag or socket went away for a moment: the page is asked again on the next scroll, no notice.
+      if (isBackgroundWorkspacesGate(caught) || isTransientConnectionLoss(caught)) return;
       if (!current) { subscriptionError(caught); return; }
       if (!current()) return;
       historyError = caught instanceof Error ? caught.message : String(caught);

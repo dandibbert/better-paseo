@@ -1,5 +1,6 @@
 import { useHomeDirectory } from "../../state/home-directory";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { Platform } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { usePaseo, useSettings } from "@getpaseo/plugin/client";
 import { useTitleUpdateControl } from "../actions/title-update";
@@ -131,9 +132,10 @@ export interface BoardController {
   highlight(agentId: string): void;
   toastMessage(message: string): void;
   /**
-   * On a phone the board's own messages (a stop that failed, an answer that
-   * did not send, a card hidden by the filters) show at the board's bottom,
-   * not in the host's toast, which covers the header and its task count.
+   * On touch (phone and tablet) the board's own messages (a stop that failed,
+   * an answer that did not send, a card hidden by the filters) show at the
+   * board's bottom, not in the host's toast, which covers the header and its
+   * task count.
    */
   notice: BoardNotice | null;
   dismissNotice(): void;
@@ -246,10 +248,11 @@ export function useBoard(
     setNotice(null);
   }, []);
   useEffect(() => dismissNotice, [dismissNotice]);
+  const useBoardNotice = compact || Platform.OS !== "web";
   const toast = useMemo(() => {
-    if (!compact) return hostToast;
+    if (!useBoardNotice) return hostToast;
     const post = (message: string, tone: BoardNotice["tone"]) => {
-      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+      clearTimeout(noticeTimer.current ?? undefined);
       setNotice((was) => ({ id: (was?.id ?? 0) + 1, message, tone }));
       noticeTimer.current = setTimeout(() => {
         noticeTimer.current = null;
@@ -257,7 +260,7 @@ export function useBoard(
       }, NOTICE_MS);
     };
     return { show: (message: string) => post(message, "info"), error: (message: string) => post(message, "error") };
-  }, [compact, hostToast]);
+  }, [useBoardNotice, hostToast]);
   const settingsState = useSettings(TASKS_SETTINGS);
   // Until the read lands, the settings this host carried across a reconnect.
   const sharedSettings = settingsState.status === "ready" ? settingsState.values : (carriedSettings(hostId) ?? DEFAULT_TASKS_SETTINGS);

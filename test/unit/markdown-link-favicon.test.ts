@@ -60,6 +60,12 @@ describe("prose web links", () => {
         .toEqual({ uri: "https://linear.app/favicon.ico" });
       expect(favicons(mail!)).toHaveLength(0);
       expect(favicons(file!)).toHaveLength(0);
+      const placeholder = web!.findAllByType("Icon" as React.ElementType);
+      expect(placeholder.map(({ props }) => props)).toEqual([expect.objectContaining({
+        color: tokens.link,
+        size: 14,
+        icon: { svg: expect.stringContaining('stroke-width="2.5"') },
+      })]);
       // The favicon comes first, then the label, in the link blue without an underline.
       expect(flat(web!.props.style)).toMatchObject({ color: tokens.link });
       expect(flat(web!.props.style).textDecorationLine).toBeUndefined();
@@ -137,25 +143,25 @@ describe("favicon cache", () => {
   const hostNodes = (renderer: ReturnType<typeof TestRenderer.create>, id: string) =>
     renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === id);
 
-  it("asks a failed host no more: later links show the globe without an image", async () => {
+  it("asks a failed host no more: later links show the link placeholder without an image", async () => {
     os.__rnMockOS = "web";
     const first = await render("[a](https://gone.example.com/a)");
     await act(async () => { hostNodes(first, "inline-favicon-image")[0]!.props.onError(); });
     expect(hostNodes(first, "inline-favicon-image")).toHaveLength(0);
-    expect(hostNodes(first, "inline-favicon-globe")).toHaveLength(1);
+    expect(hostNodes(first, "inline-favicon-placeholder")).toHaveLength(1);
     const later = await render("[b](https://gone.example.com/b) [c](https://gone.example.com/c)");
     expect(hostNodes(later, "inline-favicon-image")).toHaveLength(0);
-    expect(hostNodes(later, "inline-favicon-globe")).toHaveLength(2);
+    expect(hostNodes(later, "inline-favicon-placeholder")).toHaveLength(2);
     await act(async () => { first.unmount(); later.unmount(); });
   });
 
-  it("draws a loaded host's favicon at once, with no globe in front of it", async () => {
+  it("draws a loaded host's favicon at once, without the link placeholder", async () => {
     os.__rnMockOS = "android";
     const first = await render("[a](https://linear.app/a)");
-    expect(hostNodes(first, "inline-favicon-globe")).toHaveLength(1);
+    expect(hostNodes(first, "inline-favicon-placeholder")).toHaveLength(1);
     await act(async () => { hostNodes(first, "inline-favicon-image")[0]!.props.onLoad(); });
     const later = await render("[b](https://linear.app/b)");
-    expect(hostNodes(later, "inline-favicon-globe")).toHaveLength(0);
+    expect(hostNodes(later, "inline-favicon-placeholder")).toHaveLength(0);
     expect(flat(hostNodes(later, "inline-favicon-image")[0]!.props.style).opacity).toBe(1);
     await act(async () => { first.unmount(); later.unmount(); });
   });

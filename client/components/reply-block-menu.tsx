@@ -42,10 +42,11 @@ export function replyBlockMenu(input: {
   language: SettingsLanguagePreference;
   /** The live selection under the click, if any. */
   selection: SelectionMenuTarget | null;
+  /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+  plainText?: string;
   /** The Markdown the block shows, original or translated. */
   markdown: string;
   codexDirectives: boolean;
-  /** The block's translate button; null where it is not offered. */
   translation: InlineTranslationState | null;
   /** The menu's icon colour, for the translate marks. */
   iconColor: string;
@@ -65,7 +66,7 @@ export function replyBlockMenu(input: {
       } }] : []),
     ], selection.translate ? [{ key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate selected"), onSelect: selection.translate }] : []);
   }
-  const copy = replyBlockCopy(input.markdown, input.codexDirectives);
+  const copy = input.plainText !== undefined ? { text: input.plainText } : replyBlockCopy(input.markdown, input.codexDirectives);
   if (!copy.text.trim()) return [];
   const state = input.translation;
   const translate: MenuItem[] = [];
@@ -93,6 +94,8 @@ export function replyBlockMenu(input: {
 export function ReplyBlockMenu(props: {
   point: { x: number; y: number };
   selection: SelectionMenuTarget | null;
+  /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+  plainText?: string;
   markdown: string;
   codexDirectives: boolean;
   translation: InlineTranslationState | null;
@@ -106,7 +109,7 @@ export function ReplyBlockMenu(props: {
   const { language } = useEnhancerPreferences();
   const theme = props.tokens.hostTheme;
   const sections = replyBlockMenu({
-    language, selection: props.selection, markdown: props.markdown, codexDirectives: props.codexDirectives, translation: props.translation,
+    language, selection: props.selection, plainText: props.plainText, markdown: props.markdown, codexDirectives: props.codexDirectives, translation: props.translation,
     iconColor: theme.colors.foregroundMuted,
     actions: {
       copy: (text) => { void copy(text, { feedback: "toast", label: "Copy" }); },

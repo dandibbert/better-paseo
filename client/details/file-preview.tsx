@@ -78,7 +78,8 @@ function openFilePreview({ agentId, at, path, title, context, reveal }: PreviewT
 }
 
 /**
- * A press on a file link in a reply: text files open in the details panel.
+ * A press on a file link, or a path in inline code, in a reply: text files
+ * open in the details panel.
  * Null where there is no panel (block details off, or outside a timeline
  * row); the caller then keeps the path press.
  */
@@ -92,7 +93,9 @@ export function useFilePreview(context: RenderContext): ((absolutePath: string) 
   if (!placement || !blockDetails) return null;
   const reveal = context.onRevealPath ?? paths.reveal;
   const cwd = paths.cwd ?? "";
-  return (absolutePath) => {
+  return (target) => {
+    // `index.ts:12` names the file; the panel shows it whole.
+    const absolutePath = target.replace(/(?::\d+){1,2}$/, "");
     if (!previewsAsText(absolutePath)) return false;
     // Unresolved until the agent's directory is known: the daemon would read it from its own.
     if (!cwd && !/^(?:~(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/])/.test(absolutePath)) return false;

@@ -244,7 +244,7 @@ function liveNumber(value: unknown): unknown {
   return typeof value === "object" && value !== null && "__value" in value ? (value as { __value: number }).__value : value;
 }
 
-function layOut(width: number) {
+function layOut(width: number, height = 800) {
   const laidOut = new Set<unknown>();
   for (let pass = 0; pass < 4; pass++) {
     const views = renderer!.root.findAll(
@@ -257,7 +257,7 @@ function layOut(width: number) {
         laidOut.add(view.props.onLayout);
         const measured = view.props.testID === "desktop-toolbar-end"
           ? measureHostTree(hostsById("desktop-toolbar")[0]!, { width }).get(view)!.width : width;
-        view.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: measured, height: 800 } } });
+        view.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: measured, height } } });
       }
     });
   }
@@ -564,9 +564,12 @@ describe("a real ExitPlanMode request on the board", () => {
       const reject = mounted.answers.find((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityLabel === "Reject");
       await act(async () => { reject.props.onPress(); await Promise.resolve(); await Promise.resolve(); });
       expect(respond).toHaveBeenCalledExactlyOnceWith({ requestId: mounted.plan.permission!.requestId, response: { behavior: "deny", selectedActionId: "reject", message: "Denied by user" } });
-      // A phone says it in the board's own notice, not the host toast over its header.
+      // Touch boards (phone and tablet) show messages in the board's bottom notice, not the host toast over the header.
       if (surface.startsWith("phone")) expect(textOf(hostsById("phone-board-notice")[0]!)).toBe(BOARD_STRINGS.en.answerFailed("daemon offline"));
-      else expect(host.toast).toHaveBeenLastCalledWith(BOARD_STRINGS.en.answerFailed("daemon offline"));
+      else if (surface.startsWith("tablet")) {
+        expect(host.toast).not.toHaveBeenCalled();
+        expect(textOf(hostsById("tablet-board-notice")[0]!)).toBe(BOARD_STRINGS.en.answerFailed("daemon offline"));
+      } else expect(host.toast).toHaveBeenLastCalledWith(BOARD_STRINGS.en.answerFailed("daemon offline"));
     } finally {
       mounted.restore();
     }
@@ -3263,11 +3266,15 @@ describe("Tasks board, desktop", () => {
       const label = () => toggle().props.accessibilityLabel;
       const room = () => laneEnd(renderer!.root.findAll((node) => typeof node.props.renderItem === "function" && node.props.contentContainerStyle !== undefined)[0]!);
       const last = () => timings.sheet().at(-1)!;
-      // The height it shows: laid out at its full 792, it stands this far down.
-      const height = () => 792 - (timings.sheetValue() as unknown as { __value: number }).__value;
+      const full = os === "ios" ? 788 : os === "android" ? 764 : 792;
+      const half = os === "ios" ? 462 : os === "android" ? 448 : 464;
+      const bottomGap = 792 - full;
+      const hidden = full - half;
+      // The height it shows: laid out at its full height, it stands this far down.
+      const height = () => full - (timings.sheetValue() as unknown as { __value: number }).__value;
       // The sheet stands at its height from the start and slides in; the lanes make room once it is in.
       expect(timings.sheet()).toHaveLength(0);
-      expect(height()).toBe(464);
+      expect(height()).toBe(half);
       // The slide starts two frames on, once the details are mounted: a native run started beside that mount lost its start behind it.
       expect(timings.slide()).toHaveLength(0);
       act(() => { vi.advanceTimersByTime(16); });
@@ -3277,11 +3284,11 @@ describe("Tasks board, desktop", () => {
       expect(timings.slide().at(-1)).toMatchObject({ to: 0, duration: 240, native: os !== "web" });
       expect(room()).toBe(8);
       timings.finish(timings.slide().at(-1)!);
-      expect(room()).toBe(8 + 464);
+      expect(room()).toBe(8 + half + bottomGap);
 
       // Growing, the scrollers take the room below the board first; the sheet moves (on the native driver) two frames on.
       const sheetRoom = () => StyleSheet.flatten(hostsById("sheet-scroll-room")[0]!.props.style).marginBottom;
-      expect(sheetRoom()).toBe(328);
+      expect(sheetRoom()).toBe(hidden);
       act(() => toggle().props.onPress());
       expect(timings.sheet()).toHaveLength(0);
       expect(sheetRoom()).toBe(0);
@@ -3289,33 +3296,33 @@ describe("Tasks board, desktop", () => {
       // A second tap before the sheet is there turns it back; the stopped run tells the board nothing.
       const up = last();
       expect(up).toMatchObject({ to: 0, duration: 240, native: os !== "web" });
-      expect([label(), room()]).toEqual(["Expand details", 8 + 464]);
+      expect([label(), room()]).toEqual(["Expand details", 8 + half + bottomGap]);
       act(() => toggle().props.onPress());
       expect(up.over).toBe(true);
-      expect(last()).toMatchObject({ to: 328, duration: 240 });
-      expect([label(), room(), sheetRoom()]).toEqual(["Expand details", 8 + 464, 0]);
+      expect(last()).toMatchObject({ to: hidden, duration: 240 });
+      expect([label(), room(), sheetRoom()]).toEqual(["Expand details", 8 + half + bottomGap, 0]);
       timings.finish(last());
       // Shrunk, they give the room up again once it is there.
-      expect([label(), room(), sheetRoom()]).toEqual(["Expand details", 8 + 464, 328]);
+      expect([label(), room(), sheetRoom()]).toEqual(["Expand details", 8 + half + bottomGap, hidden]);
 
       // Three taps, the handle's among them, count from where each switch is heading; a turn before the frames starts no run.
       act(() => toggle().props.onPress());
       act(() => handle().props.onPress());
       act(() => toggle().props.onPress());
       mountFrames();
-      expect(timings.sheet().slice(-2).map((run) => [run.to, run.over])).toEqual([[328, true], [0, false]]);
+      expect(timings.sheet().slice(-2).map((run) => [run.to, run.over])).toEqual([[hidden, true], [0, false]]);
       expect(label()).toBe("Expand details");
       const runs = timings.sheet().length;
       timings.finish(last());
-      expect([label(), room(), height()]).toEqual(["Collapse details", 8 + 792, 792]);
+      expect([label(), room(), height()]).toEqual(["Collapse details", 8 + full + bottomGap, full]);
       // The board catching up starts no second run to where the sheet already is.
       expect(timings.sheet()).toHaveLength(runs);
 
       // A drag catches a switch where it is, and a short one leaves the height the board knows.
       act(() => toggle().props.onPress());
       const down = last();
-      expect(down).toMatchObject({ to: 328, duration: 240 });
-      act(() => timings.sheetValue().setValue(792 - 600));
+      expect(down).toMatchObject({ to: hidden, duration: 240 });
+      act(() => timings.sheetValue().setValue(full - 600));
       const strip = handle().parent!.parent!;
       act(() => {
         strip.props.onStartShouldSetPanResponderCapture({ nativeEvent: { pageY: 300 } });
@@ -3327,7 +3334,7 @@ describe("Tasks board, desktop", () => {
       act(() => strip.props.onPanResponderRelease({ nativeEvent: { pageY: 310 } }, { dy: 10, vy: 0 }));
       expect(last()).toMatchObject({ to: 0, duration: 200 });
       timings.finish(last());
-      expect([label(), room()]).toEqual(["Collapse details", 8 + 792]);
+      expect([label(), room()]).toEqual(["Collapse details", 8 + full + bottomGap]);
 
       // A long drag down goes to half: the sheet gets there before the lanes change.
       act(() => {
@@ -3335,10 +3342,10 @@ describe("Tasks board, desktop", () => {
         strip.props.onPanResponderGrant({ nativeEvent: { pageY: 300 } }, { dy: 0, vy: 0 });
         strip.props.onPanResponderRelease({ nativeEvent: { pageY: 400 } }, { dy: 100, vy: 0 });
       });
-      expect(last()).toMatchObject({ to: 328, duration: 240 });
-      expect([label(), room()]).toEqual(["Collapse details", 8 + 792]);
+      expect(last()).toMatchObject({ to: hidden, duration: 240 });
+      expect([label(), room()]).toEqual(["Collapse details", 8 + full + bottomGap]);
       timings.finish(last());
-      expect([label(), room()]).toEqual(["Expand details", 8 + 464]);
+      expect([label(), room()]).toEqual(["Expand details", 8 + half + bottomGap]);
       act(() => { vi.advanceTimersByTime(300); });
 
       // Closed while a switch moves: the switch never reaches the board, and the sheet opens at half again.
@@ -3348,15 +3355,15 @@ describe("Tasks board, desktop", () => {
       act(() => hostsById("detail-bar-close")[0]!.props.onPress());
       expect(lost.over).toBe(true);
       // It slides out at the height it stands at, and the lanes keep their room until it is out.
-      expect(timings.slide().at(-1)).toMatchObject({ to: 464, duration: 200 });
+      expect(timings.slide().at(-1)).toMatchObject({ to: half, duration: 200 });
       expect(hostsById("board-sheet")).toHaveLength(1);
-      expect(room()).toBe(8 + 464);
+      expect(room()).toBe(8 + half + bottomGap);
       const closing = timings.slide().at(-1)!;
       open();
       expect(closing.over).toBe(true);
       expect(timings.slide().at(-1)).toMatchObject({ to: 0, duration: 240 });
-      expect(height()).toBe(464);
-      expect([label(), room()]).toEqual(["Expand details", 8 + 464]);
+      expect(height()).toBe(half);
+      expect([label(), room()]).toEqual(["Expand details", 8 + half + bottomGap]);
       timings.finish(timings.slide().at(-1)!);
       act(() => hostsById("detail-bar-close")[0]!.props.onPress());
       timings.finish(timings.slide().at(-1)!);
@@ -3373,14 +3380,14 @@ describe("Tasks board, desktop", () => {
       });
       act(() => handle().parent!.parent!.props.onPanResponderMove({ nativeEvent: { pageY: 400 } }, { dy: 100, vy: 0 }));
       act(() => handle().parent!.parent!.props.onPanResponderRelease({ nativeEvent: { pageY: 400 } }, { dy: 100, vy: 0 }));
-      expect(timings.slide().at(-1)).toMatchObject({ to: 364, duration: 200, native: os !== "web" });
-      expect([hostsById("board-sheet").length, room()]).toEqual([1, 8 + 464]);
+      expect(timings.slide().at(-1)).toMatchObject({ to: half - 100, duration: 200, native: os !== "web" });
+      expect([hostsById("board-sheet").length, room()]).toEqual([1, 8 + half + bottomGap]);
       timings.finish(timings.slide().at(-1)!);
       expect([hostsById("board-sheet").length, room()]).toEqual([0, 8]);
       // It opens again at its full half height.
       act(() => { vi.advanceTimersByTime(300); });
       open();
-      expect(height()).toBe(464);
+      expect(height()).toBe(half);
       mountFrames();
       expect(timings.slide().at(-1)).toMatchObject({ to: 0, duration: 240 });
 
@@ -3392,10 +3399,51 @@ describe("Tasks board, desktop", () => {
       open();
       act(() => hostsById("detail-bar-close")[0]!.props.onPress());
       mountFrames();
-      expect(timings.slide().slice(slides + 1).map((run) => run.to)).toEqual([464]);
+      expect(timings.slide().slice(slides + 1).map((run) => run.to)).toEqual([half]);
       timings.finish(timings.slide().at(-1)!);
       expect(hostsById("board-sheet")).toHaveLength(0);
     } finally {
+      timings.restore();
+    }
+  });
+
+  it.each([["ios", 34], ["android", 48]])("on a short %s tablet board uses the safe inset and opens task details above the overview", async (os, inset) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    const { TurboModuleRegistry } = await import("react-native");
+    const safeArea = vi.spyOn(TurboModuleRegistry, "get").mockImplementation(((name: string) =>
+      name === "RNCSafeAreaContext" ? { getConstants: () => ({ initialWindowMetrics: { insets: { bottom: inset } } }) } : null) as typeof TurboModuleRegistry.get);
+    const timings = holdTimings();
+    try {
+      act(() => { renderer = TestRenderer.create(screen(false)); });
+      const area = 496;
+      layOut(678, area);
+      if (os === "ios") {
+        const probe = hostsById("board-inset-probe")[0]!;
+        act(() => probe.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 678, height: area - inset } } }));
+      }
+      toggleSidebarControl();
+      mountFrames();
+      timings.finish(timings.slide().at(-1)!);
+      const style = (id: string) => StyleSheet.flatten(hostsById(id)[0]!.props.style);
+      const usable = area - inset - 4;
+      const full = usable - 8;
+      const height = () => style("board-sheet-body").height - (timings.sheetValue() as unknown as { __value: number }).__value;
+      expect(style("board-sheet-clip")).toMatchObject({ left: 8, right: 8, bottom: inset + 4 });
+      expect(height()).toBe(Math.round(usable * 0.58));
+      expect(style("sidebar-stats")).toMatchObject({ borderRadius: 0, borderBottomWidth: StyleSheet.hairlineWidth });
+      expect(style("sidebar-groups")).toMatchObject({ borderRadius: 0, borderWidth: 0 });
+
+      const card = cards().find((node) => node.props.card.id === "sample-running")!;
+      act(() => card.props.onSelect(card.props.card));
+      expect(height()).toBe(Math.round(usable * 0.72));
+      expect(hostsById("detail-tab-messages")[0]!.props.accessibilityState.selected).toBe(true);
+      expect(hostsById("detail-tab-short-scroll")[0]!.props.stickyHeaderIndices).toEqual([1]);
+      act(() => hostsById("detail-sheet-toggle")[0]!.props.onPress());
+      mountFrames();
+      timings.finish(timings.sheet().at(-1)!);
+      expect(height()).toBe(full);
+    } finally {
+      safeArea.mockRestore();
       timings.restore();
     }
   });
@@ -3487,16 +3535,16 @@ describe("Tasks board, desktop", () => {
       // The foot moves up by what the sheet's shift moves it down (the mock's multiply hands back the value).
       expect((StyleSheet.flatten(foot[0]!.props.style).transform as { translateY: unknown }[])[0]!.translateY).toBe(timings.sheetValue());
       expect(foot[0]!.findAll((node) => typeof node.type === "string" && node.props.testID === "detail-bar-close")).toHaveLength(1);
-      // Inside a tablet's card the foot paints the card's bottom edge; on the web its bar sits on the sheet.
+      // The foot paints the sheet surface through the small internal pad.
       const painted = foot[0]!.findAll((node) => typeof node.type === "string" && node.props.pointerEvents === "none" && StyleSheet.flatten(node.props.style)?.position === "absolute");
-      expect(painted.map((node) => StyleSheet.flatten(node.props.style).borderBottomLeftRadius ?? null)).toEqual(os === "web" ? [null] : [null, 12]);
-      expect(StyleSheet.flatten(painted[0]!.props.style).bottom).toBe(os === "web" ? -4 : -(StyleSheet.hairlineWidth + (os === "android" ? 24 : 4)));
+      expect(painted.map((node) => StyleSheet.flatten(node.props.style).borderBottomLeftRadius ?? null)).toEqual([null]);
+      expect(StyleSheet.flatten(painted[0]!.props.style).bottom).toBe(-4);
       const room = hostsById("sheet-scroll-room");
       expect(room).toHaveLength(1);
-      expect(StyleSheet.flatten(room[0]!.props.style).marginBottom).toBe(328);
+      expect(StyleSheet.flatten(room[0]!.props.style).marginBottom).toBe(os === "ios" ? 326 : os === "android" ? 316 : 328);
       expect(room[0]!.findAll((node) => typeof node.type === "string" && node.props.testID === (os === "web" ? "details-sidebar-scroll" : "detail-tab-short-scroll"))).toHaveLength(1);
       // The sheet is laid out at its full height whatever it shows.
-      expect(StyleSheet.flatten(hostsById("board-sheet-body")[0]!.props.style).height).toBe(792);
+      expect(StyleSheet.flatten(hostsById("board-sheet-body")[0]!.props.style).height).toBe(os === "ios" ? 788 : os === "android" ? 764 : 792);
     } finally {
       timings.restore();
     }
@@ -3589,7 +3637,7 @@ describe("Tasks board, desktop", () => {
       timings.finish(timings.slide().at(-1)!);
       toggleSidebarControl();
       expect(hostsById("board-sheet")[0]!.props.pointerEvents).toBe("none");
-      expect(timings.slide().at(-1)).toMatchObject({ to: 464, duration: 200 });
+      expect(timings.slide().at(-1)).toMatchObject({ to: os === "ios" ? 462 : 448, duration: 200 });
       timings.finish(timings.slide().at(-1)!);
       expect(hostsById("board-sheet")).toHaveLength(0);
     } finally {

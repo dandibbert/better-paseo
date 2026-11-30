@@ -12,6 +12,7 @@ import { liftStyle, liftedButtonOutline, scaleStyle, surfaceLift, type LiftSize,
 import { buttonHue } from "../cards/action-style";
 import { usePressCue } from "../cards/action-pressable";
 import { TaskCardView, taskTokens, type CardCallbacks } from "../cards";
+import { panelChrome } from "../cards/panel";
 import { useTodoSummary } from "../data/todo-summary";
 import { searchTimelineEligible } from "../data/search-first-prompts";
 import { SpinnerRing } from "../cards/status-icon";
@@ -21,6 +22,7 @@ import { GLYPH_LINE, HAIRLINE, MOTION } from "./board-style";
 import { filterSummary, readFilterOptions } from "./filter-options";
 import type { BoardStrings } from "./strings";
 import type { BoardController } from "./use-board";
+import type { BoardNotice } from "./use-board";
 import { useCardMotion } from "./lane-motion";
 import { useFlash } from "./breathing";
 import { useNewCardOutline } from "./new-cards";
@@ -1059,5 +1061,44 @@ export function ArchiveAllButton(props: BatchLaneActionProps) {
       label={props.compact ? props.strings.archiveAll : props.strings.archiveAllShort}
       tip={props.strings.archiveAllTip(props.count)}
     />
+  );
+}
+
+/**
+ * Bottom notice bar for touch boards (phone and tablet): keeps messages clear
+ * of the top toolbar and its centered task count where the host's toast sits.
+ */
+export function BoardNoticeBanner(props: { notice: BoardNotice | null; theme: PluginTheme; onDismiss(): void; testID?: string; bottom?: number }) {
+  const { notice, theme } = props;
+  if (!notice) return null;
+  const colors = theme.colors;
+  return (
+    <View pointerEvents="box-none" style={{ position: "absolute", left: 12, right: 12, bottom: props.bottom ?? 16, alignItems: "center", zIndex: 30 }}>
+      <Pressable
+        key={notice.id}
+        accessibilityRole="alert"
+        accessibilityLiveRegion="polite"
+        onPress={props.onDismiss}
+        testID={props.testID ?? "phone-board-notice"}
+        style={{
+          ...panelChrome(theme),
+          elevation: 6,
+          maxWidth: 480,
+          minHeight: 44,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <Icon
+          name={notice.tone === "error" ? "CircleAlert" : "Info"}
+          size={16}
+          color={notice.tone === "error" ? taskTokens(theme).danger : colors.foregroundMuted}
+        />
+        <Text style={{ flexShrink: 1, fontSize: F.base, lineHeight: HOST_LINE.base, color: colors.foreground }}>{notice.message}</Text>
+      </Pressable>
+    </View>
   );
 }

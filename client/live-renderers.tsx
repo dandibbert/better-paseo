@@ -509,11 +509,11 @@ function LiveTodoRendererBody({
       {/* The panel's anchor: the checklist's header, or the row it folds to, in the same place. */}
       <View ref={panel.anchorRef} pointerEvents="none" style={[todoStyles.anchor, { height: rowHeight }]} />
       {role === "full" ? (
-        <TaskList data={taskListData} tokens={tokens} compact={layout.compact} panel={panel} />
+        <TaskList data={taskListData} tokens={tokens} compact={layout.compact} panel={panel} translationAgentId={agentId} />
       ) : (
-        <TaskActivityRow activities={activities} data={taskListData} tokens={tokens} compact={layout.compact} />
+        <TaskActivityRow activities={activities} data={taskListData} tokens={tokens} compact={layout.compact} translationAgentId={agentId} />
       )}
-      <TaskListPanel panel={panel} data={panelData} tokens={tokens} compact={layout.compact} />
+      <TaskListPanel panel={panel} data={panelData} tokens={tokens} compact={layout.compact} translationAgentId={agentId} />
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
       <TimelineTail agentId={agentId} tokens={tokens} compact={layout.compact} isTail={isTail} at={timestamp.getTime()} kind="tool" />
     </View>
@@ -1037,7 +1037,7 @@ function LiveNoticeRendererBody({
     <View ref={rootRef} {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)} {...probe.viewProps}>
       {probe.node}
       <PreferenceSyncSlot />
-      <NoticeCallout data={noticeData} tokens={tokens} at={timestamp} compact={layout.compact} />
+      <NoticeCallout data={noticeData} tokens={tokens} at={timestamp} compact={layout.compact} translationAgentId={agentId} />
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
     </View>
   );
@@ -1242,18 +1242,26 @@ export function LiveTodoRenderer(props: PluginTimelineItemProps<LiveTodoPayload>
   </BlockPlacement>;
 }
 
+function AgentPaths({ agentId, children }: { agentId: string; children: React.ReactNode }) {
+  return <PathContext.Provider value={usePathContextValue(agentId)}>{children}</PathContext.Provider>;
+}
+
 export function LiveAssistantRenderer(props: PluginTimelineItemProps<LiveAssistantPayload>) {
   const held = useHeldRow({ compact: props.layout.compact });
   if (held) return held;
   // This field is an optional host extension. Older Paseo clients do not
   // provide it; on those clients the existing reveal/copy behavior remains.
   const fileLinks = (props as typeof props & { fileLinks?: NativeFileLinkActions }).fileLinks;
+  // The agent's directory, so a relative path in the reply (a link, or inline
+  // code) resolves to the file it names and can open in the details panel.
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="activity">
-    <NativeFileLinkContext.Provider value={fileLinks?.open ?? null}>
-      <NativeLinkMenuContext.Provider value={fileLinks?.showMenu ?? null}>
-        <ChatComposerContext.Provider value={props.composer}><AssistantMemo {...props} /></ChatComposerContext.Provider>
-      </NativeLinkMenuContext.Provider>
-    </NativeFileLinkContext.Provider>
+    <AgentPaths agentId={props.agentId}>
+      <NativeFileLinkContext.Provider value={fileLinks?.open ?? null}>
+        <NativeLinkMenuContext.Provider value={fileLinks?.showMenu ?? null}>
+          <ChatComposerContext.Provider value={props.composer}><AssistantMemo {...props} /></ChatComposerContext.Provider>
+        </NativeLinkMenuContext.Provider>
+      </NativeFileLinkContext.Provider>
+    </AgentPaths>
   </BlockPlacement>;
 }
 

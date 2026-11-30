@@ -123,7 +123,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const host = useHostList(agentId, anchor);
   // "Open in panel" asks for the side: make room in the timeline as work details do.
   const reserveTimeline = entry.reserveTimeline === true || docked;
-  const layout = useDetailsLayout(pointer, host, reserveTimeline);
+  const layout = useDetailsLayout(pointer, host, reserveTimeline, paneRef);
   const [insets, insetProbe] = useSafeInsets();
   const lockList = useListScrollLock();
   const revealPath = useRpc(revealPathRpc);
@@ -216,7 +216,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const previousShadow = useRef(new Animated.Value(0)).current;
   const nextShadow = useRef(new Animated.Value(0)).current;
   const panelWidth = form === "side" ? sideWidth(layout.stage, fullscreen)
-    : form === "floating" ? floatingWidth(layout.stage.width)
+    : form === "floating" ? floatingWidth(layout.stage.width, layout.stage.gutter)
       : layout.stage.width;
   const timelineSpace = useRef<ReturnType<typeof bindTimelineSpace> | null>(null);
   useLayoutEffect(() => {
@@ -486,6 +486,8 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     </TranslationSettingsParentCloseContext.Provider>
   );
 
+  const phoneDrawer = Platform.OS !== "web" && form === "drawer";
+  const panelStage = phoneDrawer ? { ...layout.stage, width: window.width } : layout.stage;
   const ready = layout.ready && (shownPanel.current || form === layout.form);
   if (ready && insets !== null) shownPanel.current = true;
   const frame = insets === null || !ready ? null : form === "side" ? (
@@ -512,7 +514,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     blockId: entry.id,
     body: bodyScroll,
     tokens,
-    stage: layout.stage,
+    stage: panelStage,
     insets,
     detent,
     reduced,
@@ -533,19 +535,19 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   // pane so the panel never draws over a split pane beside it.
   const stage = (
     <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill,
-      { left: layout.left, width: layout.stage.width, opacity: formFade }, form === "side" ? styles.clip : null] as never}>
+      { left: phoneDrawer ? 0 : layout.left, width: panelStage.width, opacity: formFade }, form === "side" ? styles.clip : null] as never}>
       {frame}
     </Animated.View>
   );
   if (Platform.OS === "web") {
     return <>
-      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} style={styles.paneProbe} />
+      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} collapsable={false} style={styles.paneProbe} />
       <WebLayer layerRef={layerRef} catches={form === "drawer"}>{stage}</WebLayer>
     </>;
   }
   return (
     <>
-      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} style={styles.paneProbe} />
+      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} collapsable={false} style={styles.paneProbe} />
       <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={close}>
         <View ref={layerRef} testID="details-layer" pointerEvents="box-none" style={StyleSheet.absoluteFill}>
           {insetProbe}

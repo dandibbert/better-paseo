@@ -395,10 +395,14 @@ describe("iOS Markdown prose", () => {
     await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
       { value: { roots: [], mode: "relative", cwd: "/project" } },
       React.createElement(BlockPlacementContext.Provider, { value: { agentId: "ios-file", at: 1, kind: "activity" } },
-        React.createElement(MarkdownProse, { context, tokens: inline("[plan](notes/plan.md) [shot](shot.pdf)") }))));
+        React.createElement(MarkdownProse, { context, tokens: inline("[plan](notes/plan.md) [shot](shot.pdf) `claude-code/settings.json:3`") }))));
     });
     await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://0" } }));
     expect(readDetails("ios-file").openId).toBe("ios-file:file:/project/notes/plan.md");
+    expect(copy).not.toHaveBeenCalled();
+    // A path in inline code opens the same way, without its line number.
+    await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://2" } }));
+    expect(readDetails("ios-file").openId).toBe("ios-file:file:/project/claude-code/settings.json");
     expect(copy).not.toHaveBeenCalled();
     await act(async () => native(renderer)[0]!.props.onLinkPress({ nativeEvent: { url: "bc-prose://1" } }));
     expect(copy).toHaveBeenCalledWith("/project/shot.pdf", expect.objectContaining({ label: "Copy path" }));

@@ -2,10 +2,9 @@
  * What the bottom drawer and the floating bottom panel share (design 4c):
  * two detents, a handle, the drag and the open and close motion.
  *
- * At fit the panel is as tall as its content up to a cap (0.58 of the
- * available height for the drawer, 0.5 for the floating panel), and lays
+ * At fit the panel is as tall as its content up to a cap, and lays
  * itself out: a `maxHeight` of that cap, so a running block that grows grows
- * the panel up to it. The full detent (available - 8, or - 24 floating) is
+ * the panel up to it. The full detent is
  * always offered: three long unwrapped lines want the room as much as a long
  * output does. At full, and while a finger or a settle moves it, the height
  * is set. The panel opens off-screen, so its first layout (the measure) is
@@ -19,7 +18,7 @@ import type { Detent } from "../contracts";
 import { detentHeights, releaseDetent, settleMs } from "../detent-model";
 import { toolbarLabel } from "../../i18n/toolbar-strings";
 import { useEnhancerPreferences } from "../../preferences";
-import { DETAILS_MOTION, animate, animateLayout, panelShadow } from "./motion";
+import { DETAILS_MOTION, animate, animateLayout } from "./motion";
 import { OVERDRAG, panelResponder, type DragTarget } from "./gestures";
 import { detailsPalette } from "./scrim";
 import type { Insets } from "./safe-area";
@@ -27,31 +26,26 @@ import type { BodyWatch } from "./body-handover";
 import { keepOffWindowDrag } from "./web-layer";
 import { DESKTOP_OVERLAY } from "../../ui/tokens/motion";
 import { edgeShadow, edgeTone } from "../../ui/edge";
-import { SHEET_CORNER, SHEET_HANDLE } from "../../ui/tokens/sheet";
+import { SHEET_CORNER, SHEET_HANDLE, TABLET_SHEET, panelShadow } from "../../ui/tokens/sheet";
 
 /** The handle's strip: the host sheet's 30 × 4 bar, centred in a row a finger can take. */
 export const HANDLE = SHEET_HANDLE.strip;
 export const CORNER = SHEET_CORNER;
-/** The floating panel's gap above the bottom safe area. */
-export const FLOATING_GAP = 12;
-/** The floating panel's fit cap and full gap (design table 5.2); the drawer's come from the detent model. */
-const FLOATING = { fit: 0.5, fullGap: 24 } as const;
+const WEB_FLOATING = { fit: 0.5, topGap: 24, bottomGap: 12 } as const;
 
 export type BottomForm = "drawer" | "floating";
 
-/**
- * The fit and full heights in whole points: the drawer's from the detent
- * model (0.58, available - 8), the floating panel's 0.5 and available - 24.
- */
-export function panelHeights(form: BottomForm, content: number, available: number): { fit: number; full: number } {
+/** The fit and full heights in whole points. */
+export function panelHeights(form: BottomForm, content: number, available: number, maxHeight = Infinity): { fit: number; full: number } {
   if (form === "drawer") {
     const { fit, full } = detentHeights(content, available);
     return { fit: Math.round(fit), full: Math.max(0, Math.round(full)) };
   }
-  const cap = Math.round(available * FLOATING.fit);
+  const { fit, topGap } = Platform.OS === "web" ? WEB_FLOATING : TABLET_SHEET;
+  const cap = Math.min(Math.round(available * fit), maxHeight);
   return {
     fit: Math.round(Math.min(content, cap)),
-    full: Math.max(0, Math.round(available - FLOATING.fullGap)),
+    full: Math.min(Math.max(0, Math.round(available - topGap)), maxHeight),
   };
 }
 
@@ -70,7 +64,7 @@ export interface BottomPanelProps {
   /** The body's reports (native), for the new content's height. */
   body: BodyWatch;
   tokens: ExtendedThemeTokens;
-  stage: { width: number; height: number };
+  stage: { width: number; height: number; gutter?: number; viewportTop?: number };
   insets: Insets;
   detent: Detent;
   reduced: boolean;
@@ -100,21 +94,27 @@ export interface BottomPanelProps {
   bottomPad: number;
   /** Height the detents divide. */
   available: number;
+  /** The floating panel's hard ceiling under the native timeline viewport top. */
+  maxHeight?: number;
   children: ReactNode;
 }
 
 /** The height the detents divide: under the top safe area, and for the floating panel above its bottom gap. */
 export function availableHeight(form: BottomForm, stageHeight: number, insets: Insets): number {
   if (form === "drawer") return Math.max(0, stageHeight - insets.top);
-  return Math.max(0, stageHeight - insets.top - FLOATING_GAP - insets.bottom);
+  return Math.max(0, stageHeight - insets.top - floatingBottom(insets));
+}
+
+export function floatingBottom(insets: Insets): number {
+  return insets.bottom + (Platform.OS === "web" ? WEB_FLOATING.bottomGap : TABLET_SHEET.bottomGap);
 }
 
 export function BottomPanel(props: BottomPanelProps) {
-  const { tokens, detent, reduced, available } = props;
+  const { tokens, detent, reduced, available, maxHeight } = props;
   const language = useEnhancerPreferences().language;
   const latest = useRef(props);
   latest.current = props;
-  const cap = panelHeights(props.form, Number.POSITIVE_INFINITY, available).fit;
+  const cap = panelHeights(props.form, Number.POSITIVE_INFINITY, available, maxHeight).fit;
   const capRef = useRef(cap);
   capRef.current = cap;
   // The panel's own height at fit, as last laid out; null before the first layout.
@@ -124,8 +124,8 @@ export function BottomPanel(props: BottomPanelProps) {
   // A height within a point of the cap is the cap: the content passes it.
   const capped = measured !== null && measured >= cap - 1;
   const heights = useMemo(
-    () => panelHeights(props.form, capped ? Number.POSITIVE_INFINITY : measured ?? 0, available),
-    [props.form, capped, measured, available],
+    () => panelHeights(props.form, capped ? Number.POSITIVE_INFINITY : measured ?? 0, available, maxHeight),
+    [props.form, capped, measured, available, maxHeight],
   );
   const heightsRef = useRef(heights);
   heightsRef.current = heights;
@@ -364,7 +364,7 @@ export function BottomPanel(props: BottomPanelProps) {
         const { fit, full } = heightsRef.current;
         const want = visible - travel;
         if (want > full) {
-          setHeight(full + (want - full) * OVERDRAG);
+          setHeight(Math.min(full + (want - full) * OVERDRAG, latest.current.maxHeight ?? Infinity));
           setTranslate(0);
         } else if (want >= fit) {
           setHeight(want);
@@ -473,7 +473,7 @@ export function BottomPanel(props: BottomPanelProps) {
               borderWidth: 0,
               boxShadow: edgeShadow(edgeTone(palette.border, tokens.foreground, tokens.isDark)),
             },
-            fixed ? { height } : { maxHeight: cap },
+            fixed ? { height, maxHeight } : { maxHeight: cap },
           ] as never}
         >
           <View testID="details-handle-zone" {...handlePan.panHandlers} style={[styles.handle, Platform.OS === "web" && styles.grab]}>

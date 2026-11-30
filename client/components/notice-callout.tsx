@@ -1,17 +1,36 @@
-import React, { useMemo, useState } from "react";
-import { Pressable, View, Text, StyleSheet } from "react-native";
+import React, { useCallback, useContext, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, View, Text, StyleSheet } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { radiusV2, space } from "./theme-tokens";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { renderTerminalOutput } from "./syntax-highlight";
 import { selectableSurface, unselectable } from "./selection";
-import { selectionCodeText, selectionSurface } from "./selection-actions";
+import { selectionCodeText, selectionMenuTarget, selectionSurface } from "./selection-actions";
+import { surfaceProps } from "./view-props";
 import { DISCLOSURE_HEADER } from "../ui/disclosure-header";
+import { useContainerButton } from "../ui/container-button";
 import { FadeIn } from "../ui/fade-in";
+import { useHover } from "../ui/use-hover";
+import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { formatStamp } from "../ui/time";
 import type { NoticeCalloutData } from "../../shared/contracts";
 import { selectionColorProps } from "./text-selection";
-
+import { ReplyBlockMenu } from "./reply-block-menu";
+import { useBlockContextMenu } from "./use-block-context-menu";
+import {
+  InlineTranslation,
+  InlineTranslateButtonWithTokens,
+  InlineTranslationNoticeWithTokens,
+  type InlineTranslationState,
+} from "../translation/inline";
+import {
+  SelectionTranslationContext,
+  bindSelectionScopeElement,
+  selectionScopeDataSet,
+  selectionViewLoading,
+} from "../translation/selection";
+import { useTranslationSettingsState } from "../translation/settings-store";
+import { SelectionTranslationScope } from "../translation/ui";
 interface NoticeCalloutProps {
   data: NoticeCalloutData;
   tokens: ExtendedThemeTokens;
@@ -19,6 +38,8 @@ interface NoticeCalloutProps {
   at?: Date;
   /** `layout.compact`: 32pt rows. */
   compact?: boolean;
+  /** Conversation owning this notice, enabling inline translation. */
+  translationAgentId?: string;
 }
 
 /** One level, resolved to its mark and its rule. */
@@ -69,18 +90,83 @@ const TECHNICAL =
  *
  * Four views (five with a time): the row, the slot, the icon, the message.
  */
-export function NoticeCallout({ data, tokens, at, compact = false }: NoticeCalloutProps): React.ReactElement {
+const NOTICE_TRANSLATE_GUTTER = 32;
+const BLOCK_MENU_HIGHLIGHT_OUTSET = 4;
+
+export function NoticeCallout(props: NoticeCalloutProps): React.ReactElement {
+  const message = props.data.message.trim();
+  if (!props.translationAgentId || !message) return <NoticeCalloutContent {...props} message={message} />;
+  return (
+    <SelectionTranslationScope agentId={props.translationAgentId} kind="tool_output" streaming={false}>
+      <InlineTranslation agentId={props.translationAgentId} kind="tool_output" text={message} streaming={false}>
+        {(inline) => <NoticeCalloutContent {...props} message={message} inline={inline} />}
+      </InlineTranslation>
+    </SelectionTranslationScope>
+  );
+}
+
+function NoticeCalloutContent({
+  data,
+  tokens,
+  at,
+  compact = false,
+  message,
+  inline,
+}: NoticeCalloutProps & { message: string; inline?: InlineTranslationState }): React.ReactElement {
   const look = levelLook(data, tokens);
-  const message = data.message.trim();
+  const translated = inline?.active && inline.view?.status === "done" ? inline.view.result.translation.trim() : null;
+  const loading = Boolean(inline?.active && selectionViewLoading(inline.view));
+  const shown = translated ?? message;
   const job = /^Background job ([^\s()]+) \(([\s\S]+)$/.exec(message);
   const asData = Boolean(job) || message.includes("\n") || message.length > INLINE_LIMIT || TECHNICAL.test(message);
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<View | null>(null);
+  const rowRef = useRef<View | null>(null);
+  const button = useContainerButton(true, rowRef);
+  const capabilities = useInputCapabilities(compact);
+  const { hovered, hoverProps } = useHover();
+  const settings = useTranslationSettingsState();
+  const translateEnabled = Boolean(inline) && (settings.status !== "ready" || settings.values.enabled);
+  const gutter = translateEnabled ? NOTICE_TRANSLATE_GUTTER : 0;
+  const showTranslateSlot = hovered || capabilities.touch || Boolean(inline?.active);
   const height = compact ? tokens.typography.block.rowHeight.compact : tokens.typography.block.rowHeight.desktop;
   const block = tokens.typography.block;
+  const slotTop = Math.round((height - NOTICE_TRANSLATE_GUTTER) / 2);
+
+  // Web: bind selection translation scope to the notice container so selected
+  // text inside it offers Translate in both the selection bar and context menu.
+  const scope = useContext(SelectionTranslationContext);
+  const web = Platform.OS === "web";
+  const scopeData = web ? selectionScopeDataSet(scope) : null;
+  const bindRoot = useCallback(
+    (node: View | null) => {
+      rootRef.current = node;
+      if (!web || !scope) return;
+      if (node) bindSelectionScopeElement(node, scope);
+      return () => {
+        if (node) bindSelectionScopeElement(node, null);
+      };
+    },
+    [scope, web],
+  );
+
+  // Web: right-click menu aligned with reply blocks (Copy, Quote, Translate).
+  const [menu, closeMenu] = useBlockContextMenu(rootRef, (point) => {
+    const selection = selectionMenuTarget(point);
+    return selection || shown.trim() ? { selection } : null;
+  });
+  const menuTarget = menu ? (menu.data.selection ? "selection" : "block") : null;
 
   const styles = useMemo(
     () =>
       StyleSheet.create({
+        container: {
+          position: "relative",
+        },
+        contentBox: {
+          position: "relative",
+          paddingRight: gutter,
+        },
         row: {
           minHeight: height,
           flexDirection: "row",
@@ -148,6 +234,10 @@ export function NoticeCallout({ data, tokens, at, compact = false }: NoticeCallo
           color: tokens.foregroundMuted,
           ...unselectable,
         },
+        noticeWrap: {
+          paddingRight: gutter,
+          marginLeft: DISCLOSURE_HEADER.textColumn - 6,
+        },
         dataBlock: {
           marginLeft: DISCLOSURE_HEADER.textColumn,
           marginBottom: space.xs,
@@ -162,41 +252,65 @@ export function NoticeCallout({ data, tokens, at, compact = false }: NoticeCallo
           lineHeight: tokens.typography.mono.lineHeight,
           color: tokens.foregroundMuted,
         },
+        proseTranslation: {
+          fontFamily: tokens.fontUi,
+          fontSize: block.label.size,
+          lineHeight: block.label.lineHeight,
+          color: tokens.foreground,
+        },
       }),
-    [tokens, height, open],
+    [tokens, height, open, gutter],
   );
 
-  return (
+  const rootDataProps = scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : selectionSurface;
+
+  const content = (
     <>
+      {menuTarget === "block" ? (
+        <View
+          pointerEvents="none"
+          testID="notice-block-menu-highlight"
+          style={{
+            position: "absolute",
+            left: -DISCLOSURE_HEADER.bleed,
+            right: gutter - DISCLOSURE_HEADER.bleed,
+            top: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+            bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+            borderRadius: radiusV2.block,
+            backgroundColor: tokens.textSelection,
+          }}
+        />
+      ) : null}
       <Pressable
-        {...selectionSurface}
-        accessibilityRole="button"
-        accessibilityLabel={`${look.label}: ${message}`}
+        ref={button.ref}
+        accessibilityRole={button.accessibilityRole}
+        accessibilityLabel={`${look.label}: ${shown}`}
         accessibilityState={{ expanded: open }}
         aria-expanded={open}
         onPress={() => setOpen((value) => !value)}
         style={({ pressed }) => [
           styles.row,
           look.rule ? [styles.ruled, { borderLeftColor: look.rule }] : null,
+          hovered && menuTarget !== "block" && { backgroundColor: tokens.row.hover },
           pressed && { backgroundColor: tokens.v2.surface2 },
         ]}
       >
         <View style={styles.slot}>
           <Icon name={look.icon} size={DISCLOSURE_HEADER.icon} color={look.mark} />
         </View>
-        {job ? (
+        {job && !translated ? (
           <>
-            <Text numberOfLines={1} style={styles.jobLabel}>Background job</Text>
-            <Text numberOfLines={1} style={styles.jobId}>{job[1]}</Text>
-            <Text numberOfLines={1} style={styles.jobCommand}>{compact ? "" : job[2]}</Text>
+            <Text numberOfLines={1} style={[styles.jobLabel, loading && { opacity: 0.55 }]}>Background job</Text>
+            <Text numberOfLines={1} style={[styles.jobId, loading && { opacity: 0.55 }]}>{job[1]}</Text>
+            <Text numberOfLines={1} style={[styles.jobCommand, loading && { opacity: 0.55 }]}>{compact ? "" : job[2]}</Text>
           </>
         ) : (
           <Text
             selectable={open} {...selectionColorProps()}
             numberOfLines={open && !asData ? undefined : 1}
-            style={[styles.message, { fontWeight: look.weight }]}
+            style={[styles.message, { fontWeight: look.weight }, loading && { opacity: 0.55 }]}
           >
-            {message}
+            {shown}
           </Text>
         )}
         {at ? <Text style={styles.time}>{formatStamp(at)}</Text> : null}
@@ -204,11 +318,68 @@ export function NoticeCallout({ data, tokens, at, compact = false }: NoticeCallo
       </Pressable>
       {asData && open ? (
         <FadeIn style={styles.dataBlock}>
-          <Text selectable {...selectionColorProps()} {...selectionCodeText} style={styles.dataText}>
-            {renderTerminalOutput(message, tokens)}
-          </Text>
+          {translated ? (
+            <Text selectable {...selectionColorProps()} style={styles.proseTranslation}>
+              {shown}
+            </Text>
+          ) : (
+            <Text selectable {...selectionColorProps()} {...selectionCodeText} style={[styles.dataText, loading && { opacity: 0.55 }]}>
+              {renderTerminalOutput(message, tokens)}
+            </Text>
+          )}
         </FadeIn>
       ) : null}
+      {menu ? (
+        <ReplyBlockMenu
+          point={menu.point}
+          selection={menu.data.selection}
+          plainText={shown}
+          markdown={shown}
+          codexDirectives={false}
+          translation={translateEnabled && inline ? inline : null}
+          element={rootRef.current as unknown as Element | null}
+          tokens={tokens}
+          onClose={closeMenu}
+        />
+      ) : null}
+      {translateEnabled && inline ? (
+        <View
+          testID="notice-translation-slot"
+          pointerEvents={showTranslateSlot ? "auto" : "none"}
+          style={{ position: "absolute", right: 0, top: slotTop, opacity: showTranslateSlot ? 1 : 0 }}
+        >
+          <InlineTranslateButtonWithTokens state={inline} tokens={tokens} testID="notice-translate" timeline alignRight />
+        </View>
+      ) : null}
     </>
+  );
+
+  if (!inline) {
+    return (
+      <View
+        ref={bindRoot}
+        {...(rootDataProps as object)}
+        onPointerEnter={hoverProps.onHoverIn}
+        onPointerLeave={hoverProps.onHoverOut}
+        style={styles.contentBox}
+      >
+        {content}
+      </View>
+    );
+  }
+
+  return (
+    <View
+      ref={bindRoot}
+      {...(rootDataProps as object)}
+      onPointerEnter={hoverProps.onHoverIn}
+      onPointerLeave={hoverProps.onHoverOut}
+      style={styles.container}
+    >
+      <View style={styles.noticeWrap}>
+        <InlineTranslationNoticeWithTokens state={inline} tokens={tokens} />
+      </View>
+      <View style={styles.contentBox}>{content}</View>
+    </View>
   );
 }
