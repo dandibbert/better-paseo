@@ -2,6 +2,7 @@ import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { SessionTokens } from "../../shared/tasks-rpc";
+import { createAntigravityDbReader, type AntigravityDbReader } from "../antigravity-db";
 
 /**
  * The tokens an agent's whole session has used, read from the provider's own
@@ -11,6 +12,8 @@ import type { SessionTokens } from "../../shared/tasks-rpc";
  * - Claude: every assistant message's usage in `<config>/projects/<cwd>/<session>.jsonl`
  *   and its subagents' files, each message once (its lines repeat the usage).
  * - Codex: the last `token_count` event's `total_token_usage` in its rollout.
+ * - Antigravity: read-only SQLite summary of `conversations/<session>.db`
+ *   under the CLI/desktop data directories.
  *
  * Files are read once and then only what was appended since.
  */
@@ -24,7 +27,7 @@ export interface SessionAgent {
 }
 
 /** A session ID safe to put in a file name. */
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Bytes read per step, so a large first read never holds a whole file. */
 const CHUNK = 4 * 1024 * 1024;
 const NEWLINE = 0x0a;
@@ -137,10 +140,27 @@ async function names(dir: string): Promise<string[]> {
   }
 }
 
-export function createSessionTokenReader(options: { claudeDir?: string; codexDir?: string; now?: () => number } = {}) {
+export function createSessionTokenReader(options: {
+  claudeDir?: string;
+  codexDir?: string;
+  antigravityDir?: string;
+  antigravityDirs?: readonly string[];
+  antigravityReader?: AntigravityDbReader;
+  now?: () => number;
+} = {}) {
   const now = options.now ?? Date.now;
   const claudeDir = options.claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
   const codexDir = options.codexDir ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  const antigravityReader =
+    options.antigravityReader ??
+    createAntigravityDbReader({
+      ...(options.antigravityDirs
+        ? { dirs: options.antigravityDirs }
+        : options.antigravityDir
+          ? { dirs: [options.antigravityDir] }
+          : {}),
+      now,
+    });
   const claudeTails = new Map<string, Tail<ClaudeMessages>>();
   const codexTails = new Map<string, Tail<CodexTotal>>();
   /** Session files found, by provider and session ID. */
@@ -247,6 +267,9 @@ export function createSessionTokenReader(options: { claudeDir?: string; codexDir
       try {
         if (agent.provider === "claude") return await claude(agent, sessionId);
         if (agent.provider === "codex") return await codex(agent, sessionId);
+        if (agent.provider === "antigravity" || agent.provider === "antigravity-t3") {
+          return await antigravityReader.readSessionTokens(sessionId);
+        }
       } catch {
         // An unreadable file reads as no figure.
       }

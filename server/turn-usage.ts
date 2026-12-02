@@ -9,6 +9,7 @@ import { sessionSpend } from "./session-spend";
 import { onHookEvent } from "./hooks";
 import { canAutoReadTimeline } from "../shared/auto-read-timeline";
 import { isClaudeErrorReply } from "../shared/error-reply";
+import { createAntigravityDbReader, summarizeAgyTurn, type AntigravityDbReader } from "./antigravity-db";
 import { lastTurnsRpc, recordedTurnSchema, turnUsageRpc, turnUsageSchema, type LastTurn, type RecordedTurn } from "../shared/turn-usage-rpc";
 
 /** A file-name safe agent ID; anything else is neither read nor written. */
@@ -17,6 +18,15 @@ const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const TURNS_KEPT = 500;
 
 const ledgerSchema = z.array(recordedTurnSchema);
+
+function isAntigravityProvider(provider: string | undefined): boolean {
+  return provider === "antigravity" || provider === "antigravity-t3";
+}
+
+function readAgentSessionId(snapshot: unknown): string | undefined {
+  const sessionId = (snapshot as { persistence?: { sessionId?: unknown } | null } | undefined)?.persistence?.sessionId;
+  return typeof sessionId === "string" && sessionId.trim().length > 0 ? sessionId.trim() : undefined;
+}
 
 export function turnUsageDir(): string {
   return join(pluginDataDir(), "turn-usage");
@@ -53,8 +63,9 @@ export function createTurnUsageLedger(dir: string) {
         const turns = await load(agentId);
         // A completion without usage leaves the agent's previous figure in
         // place. The same figure again is that stale reading, not this turn's.
+        // Turns backed by a scoped per-turn breakdown already reflect only this turn.
         let entry = turn;
-        if (turn.usage) {
+        if (turn.usage && !turn.breakdown) {
           const counted = turns.findLast((recorded) => recorded.usage);
           if (counted && JSON.stringify(counted.usage) === JSON.stringify(turn.usage)) {
             const { usage: _stale, ...timing } = turn;
@@ -108,8 +119,11 @@ export function registerTurnUsageServer(
   server: PluginServerContext,
   ledger = createTurnUsageLedger(turnUsageDir()),
   now = () => Date.now(),
+  agyReader: AntigravityDbReader = createAntigravityDbReader({ now }),
 ): void {
   const starts = new Map<string, number>();
+  /** Last recorded end per agent, used to bound Antigravity SQLite windows when a start was missed. */
+  const lastEnded = new Map<string, number>();
   /** Each agent's turn end still being recorded, so `turns.last` answers with it. */
   const ending = new Map<string, Promise<void>>();
   const key = (agentId: string, turnId: string) => `${agentId}\n${turnId}`;
@@ -129,6 +143,8 @@ export function registerTurnUsageServer(
     const endedAt = now();
     const startedAt = starts.get(key(agent.id, turnId));
     starts.delete(key(agent.id, turnId));
+    const previousEnd = lastEnded.get(agent.id);
+    if (previousEnd === undefined || endedAt > previousEnd) lastEnded.set(agent.id, endedAt);
     const done = (async () => {
       let items: readonly TurnItem[] = timeline ?? [];
       if (agent.provider === "claude" && outcome.kind === "completed" && items.length === 0) {
@@ -141,24 +157,46 @@ export function registerTurnUsageServer(
       const error = turnError(agent.provider, outcome, items);
       let usage: RecordedTurn["usage"];
       let model: string | undefined;
-      if (outcome.kind === "completed") {
+      let breakdown: RecordedTurn["breakdown"];
+      const isAgy = isAntigravityProvider(agent.provider);
+      const shouldRefresh = outcome.kind === "completed" || (isAgy && outcome.kind === "failed");
+      if (shouldRefresh) {
         try {
           const snapshot = (await paseo?.agents.ref(agent.id).refresh())?.agent;
-          if (typeof snapshot?.model === "string" && snapshot.model.trim()) model = snapshot.model;
-          const parsed = turnUsageSchema.safeParse(snapshot?.lastUsage);
-          if (parsed.success && Object.keys(parsed.data).length) usage = parsed.data;
+          if (outcome.kind === "completed") {
+            if (typeof snapshot?.model === "string" && snapshot.model.trim()) model = snapshot.model;
+            const parsed = turnUsageSchema.safeParse(snapshot?.lastUsage);
+            if (parsed.success && Object.keys(parsed.data).length) usage = parsed.data;
+          }
+          if (isAgy) {
+            const sessionId = readAgentSessionId(snapshot);
+            if (sessionId) {
+              const summary = await agyReader.readTurnSummary(sessionId, {
+                startedAt: startedAt !== undefined && startedAt <= endedAt ? startedAt : undefined,
+                endedAt,
+                afterTimestampMs: previousEnd !== undefined && previousEnd < endedAt ? previousEnd : undefined,
+              });
+              if (summary) {
+                breakdown = summary.breakdown;
+                if (!model && summary.model) model = summary.model;
+                if (!usage && outcome.kind === "completed" && summary.usage) usage = summary.usage;
+              }
+            }
+          }
         } catch {
           // A missed reading costs one turn's figures, never its timing.
         }
       }
-      const timing = {
+      const timing: RecordedTurn = {
         turnId,
         ...(model ? { model } : {}),
         ...(startedAt !== undefined && startedAt <= endedAt ? { startedAt } : {}),
         endedAt,
+        ...(usage ? { usage } : {}),
+        ...(breakdown ? { breakdown } : {}),
         ...(error !== undefined ? { error } : {}),
       };
-      try { await ledger.record(agent.id, usage ? { ...timing, usage } : timing); }
+      try { await ledger.record(agent.id, timing); }
       catch { /* A full disk costs the record, never the turn. */ }
     })();
     ending.set(agent.id, done);
@@ -166,9 +204,45 @@ export function registerTurnUsageServer(
     return done;
   });
 
-  server.handle(turnUsageRpc, async ({ agentId, since }) => ({
-    turns: (await ledger.read(agentId)).filter((turn) => since === undefined || turn.endedAt >= since),
-  }));
+  server.handle(turnUsageRpc, async ({ agentId, since }, { paseo }) => {
+    const allTurns = await ledger.read(agentId);
+    const filtered = allTurns.filter((turn) => since === undefined || turn.endedAt >= since);
+    if (filtered.some((turn) => !turn.breakdown)) {
+      try {
+        const snapshot = (await paseo?.agents.ref(agentId).refresh())?.agent;
+        const sessionId = isAntigravityProvider(snapshot?.provider) ? readAgentSessionId(snapshot) : undefined;
+        if (sessionId) {
+          const session = await agyReader.readSession(sessionId);
+          if (session) {
+            let previousEnd: number | undefined;
+            const enriched = new Map<string, RecordedTurn>();
+            for (const turn of allTurns) {
+              if (!turn.breakdown) {
+                const summary = summarizeAgyTurn(session, {
+                  startedAt: turn.startedAt,
+                  endedAt: turn.endedAt,
+                  afterTimestampMs: previousEnd !== undefined && previousEnd < turn.endedAt ? previousEnd : undefined,
+                });
+                if (summary) {
+                  enriched.set(turn.turnId, {
+                    ...turn,
+                    ...(turn.model ? {} : summary.model ? { model: summary.model } : {}),
+                    ...(turn.usage ? {} : summary.usage ? { usage: summary.usage } : {}),
+                    breakdown: summary.breakdown,
+                  });
+                }
+              }
+              previousEnd = turn.endedAt;
+            }
+            return { turns: filtered.map((turn) => enriched.get(turn.turnId) ?? turn) };
+          }
+        }
+      } catch {
+        // Backfill is best-effort; never fail turns.usage.
+      }
+    }
+    return { turns: filtered };
+  });
 
   server.handle(sessionSpendRpc, async ({ agentId }, { paseo }) => {
     const turns = await ledger.read(agentId);

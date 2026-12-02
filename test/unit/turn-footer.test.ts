@@ -936,4 +936,89 @@ describe("compact footer on one line", () => {
     expect(fitOneLine({ copy: 52, clock: 54 }, 114, 8)).toEqual({ model: true, clock: true });
     expect(fitOneLine({ copy: 52, model: 300, clock: 54, duration: 46 }, 200, 8)).toEqual({ model: false, clock: false });
   });
+
+  it.each(["en", "zh"] as const)("renders Antigravity cache hit rate, breakdown metrics, and collapsible request list in %s", (language) => {
+    updateEnhancerPreferences({ language });
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(AssistantFooter, {
+        text,
+        at,
+        tokens,
+        agentName: "antigravity",
+        modelId: "claude-opus-4.6",
+        modelName: "Claude Opus 4.6 (Thinking)",
+        startedAt: 1000,
+        durationMs: 30_000,
+        usage: { inputTokens: 2_000, cachedInputTokens: 18_000, outputTokens: 400 },
+        telemetry: {
+          ttftMs: 12_000,
+          outputTps: 66.7,
+          apiTurnCount: 2,
+          generationDurationMs: 6_000,
+          breakdown: {
+            schemaVersion: 1,
+            ttftMs: 12_000,
+            streamingMs: 6_000,
+            outputTps: 66.7,
+            tpsMode: "stream",
+            apiTurnCount: 2,
+            retryCount: 1,
+            compactionCount: 1,
+            thinkingTokens: 150,
+            requests: [
+              {
+                model: "Orchestrator (Neon)",
+                role: "planner",
+                inputTokens: 1_000,
+                cachedInputTokens: 9_000,
+                outputTokens: 200,
+                ttftMs: 8_000,
+                streamingMs: 3_000,
+                tps: 66.7,
+                tpsMode: "stream",
+                retries: 1,
+                status: "success",
+              },
+              {
+                model: "Claude Opus 4.6 (Thinking)",
+                kind: "compaction",
+                role: "compaction",
+                inputTokens: 1_000,
+                cachedInputTokens: 9_000,
+                outputTokens: 200,
+                durationMs: 2_500,
+                tps: 80,
+                tpsMode: "whole",
+                status: "success",
+              },
+            ],
+          },
+        },
+      }));
+    });
+    try {
+      const toolbar = renderer.root.findAllByType("Pressable" as never).find((node) => node.props.testID === "footer-toolbar")!;
+      act(() => { toolbar.props.onLongPress(); });
+      // Antigravity separates uncached input (2,000) and cached input (18,000) => 90.0% hit!
+      const cachedRow = renderer.root.findAllByType("View" as never).find((node) => node.props.testID === "footer-detail-Cached")!;
+      const cachedText = cachedRow.findAllByType("Text" as never).map((node) => [node.props.children].flat().filter((p) => typeof p === "string").join("")).join(" ");
+      expect(cachedText).toContain(language === "zh" ? "命中 90.0%" : "90.0% hit");
+      expect(renderer.root.findAllByProps({ testID: "footer-detail-Thinking tokens" }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ testID: "footer-detail-Retries" }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ testID: "footer-detail-Compactions" }).length).toBeGreaterThan(0);
+
+      // Request breakdown starts collapsed and expands on press.
+      const viewsByTestId = (id: string) =>
+        renderer.root.findAllByType("View" as never).filter((node) => node.props.testID === id);
+      expect(viewsByTestId("turn-request-breakdown-list")).toHaveLength(0);
+      const toggle = renderer.root.findAllByType("Pressable" as never).find((node) => node.props.testID === "turn-request-breakdown-toggle")!;
+      act(() => { toggle.props.onPress(); });
+      expect(viewsByTestId("turn-request-breakdown-list")).toHaveLength(1);
+      expect(viewsByTestId("turn-request-item-0")).toHaveLength(1);
+      expect(viewsByTestId("turn-request-item-1")).toHaveLength(1);
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
 });

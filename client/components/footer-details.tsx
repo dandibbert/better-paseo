@@ -13,6 +13,7 @@ import { TYPE } from "../ui/tokens/typography";
 import { unselectable } from "./selection";
 import type { TurnUsage } from "./user-message";
 import type { TurnTelemetry } from "../state/turn-duration";
+import { TurnRequestBreakdown } from "./turn-request-breakdown";
 
 export interface FooterDetailsProps {
   agentName?: string | null;
@@ -48,6 +49,7 @@ export function useFooterDetailsWidth(): number {
  */
 export function FooterDetails({ agentName, modelId, modelName, thinkingLabel, startedAt, completedAt, durationMs, usage, telemetry, tokens }: FooterDetailsProps) {
   const { language } = useEnhancerPreferences();
+  const locale = resolveLanguage(language) === "zh" ? "zh-CN" : "en-US";
   const rows: Array<{ label: string; icon: string; provider?: string | null; value: string; copyText?: string; copyLabel?: string }> = [];
   if (modelName) rows.push({ label: "Model name", icon: "Copy", provider: agentName, value: modelName, copyText: modelId ?? undefined, copyLabel: "Copy model name" });
   if (thinkingLabel) rows.push({ label: "Thinking level", icon: "Brain", value: thinkingLabel, copyLabel: "Copy thinking level" });
@@ -60,7 +62,11 @@ export function FooterDetails({ agentName, modelId, modelName, thinkingLabel, st
     ["Output", "LogOut", usage?.outputTokens],
   ] as const) {
     if (typeof count !== "number" || !Number.isFinite(count) || count < 0) continue;
-    rows.push({ label, icon, value: count.toLocaleString(resolveLanguage(language) === "zh" ? "zh-CN" : "en-US") });
+    rows.push({ label, icon, value: count.toLocaleString(locale) });
+  }
+  const breakdown = telemetry?.breakdown;
+  if (typeof breakdown?.thinkingTokens === "number" && Number.isFinite(breakdown.thinkingTokens) && breakdown.thinkingTokens > 0) {
+    rows.push({ label: "Thinking tokens", icon: "Brain", value: breakdown.thinkingTokens.toLocaleString(locale) });
   }
   for (const [label, icon, value, unit] of [
     ["TPS", "Gauge", telemetry?.outputTps, " t/s"],
@@ -74,7 +80,13 @@ export function FooterDetails({ agentName, modelId, modelName, thinkingLabel, st
     ["Cache write", "Database", telemetry?.usage?.cacheCreationInputTokens, ""],
   ] as const) {
     if (typeof value === "number" && Number.isFinite(value) && value >= 0)
-      rows.push({ label, icon, value: `${value.toLocaleString(resolveLanguage(language) === "zh" ? "zh-CN" : "en-US", { maximumFractionDigits: 1 })}${unit}` });
+      rows.push({ label, icon, value: `${value.toLocaleString(locale, { maximumFractionDigits: 1 })}${unit}` });
+  }
+  if (typeof breakdown?.retryCount === "number" && Number.isFinite(breakdown.retryCount) && breakdown.retryCount > 0) {
+    rows.push({ label: "Retries", icon: "RefreshCw", value: breakdown.retryCount.toLocaleString(locale) });
+  }
+  if (typeof breakdown?.compactionCount === "number" && Number.isFinite(breakdown.compactionCount) && breakdown.compactionCount > 0) {
+    rows.push({ label: "Compactions", icon: "Minimize2", value: breakdown.compactionCount.toLocaleString(locale) });
   }
   if (typeof telemetry?.usage?.totalCostUsd === "number" && Number.isFinite(telemetry.usage.totalCostUsd) && telemetry.usage.totalCostUsd >= 0)
     rows.push({ label: "Reported cost", icon: "DollarSign", value: `${telemetry.usage.totalCostUsd.toFixed(4)}` });
@@ -110,6 +122,7 @@ export function FooterDetails({ agentName, modelId, modelName, thinkingLabel, st
           </View>
         ))}
       </View>
+      {breakdown?.requests?.length ? <TurnRequestBreakdown breakdown={breakdown} tokens={tokens} /> : null}
     </View>
   );
 }

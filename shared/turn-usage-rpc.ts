@@ -26,6 +26,40 @@ export const turnUsageSchema = turnTokensSchema.extend({
   contextWindowUsedTokens: z.number().optional(),
 });
 
+export const turnRequestRecordSchema = z.object({
+  model: z.string().optional(),
+  role: z.enum(["planner", "execution", "compaction", "checkpoint"]).optional(),
+  kind: z.enum(["generation", "compaction", "checkpoint"]).optional(),
+  /** Uncached input tokens for this request (excludes cachedInputTokens). */
+  inputTokens: z.number().optional(),
+  cachedInputTokens: z.number().optional(),
+  cacheCreationInputTokens: z.number().optional(),
+  outputTokens: z.number().optional(),
+  thinkingTokens: z.number().optional(),
+  ttftMs: z.number().optional(),
+  streamingMs: z.number().optional(),
+  durationMs: z.number().optional(),
+  tps: z.number().optional(),
+  tpsMode: z.enum(["stream", "whole"]).optional(),
+  retries: z.number().optional(),
+  status: z.enum(["success", "error", "recorded"]).optional(),
+});
+export type TurnRequestRecord = z.output<typeof turnRequestRecordSchema>;
+
+export const turnBreakdownSchema = z.object({
+  schemaVersion: z.number().optional(),
+  ttftMs: z.number().optional(),
+  streamingMs: z.number().optional(),
+  outputTps: z.number().optional(),
+  tpsMode: z.enum(["stream", "whole"]).optional(),
+  apiTurnCount: z.number().optional(),
+  retryCount: z.number().optional(),
+  compactionCount: z.number().optional(),
+  thinkingTokens: z.number().optional(),
+  requests: z.array(turnRequestRecordSchema).optional(),
+});
+export type TurnBreakdown = z.output<typeof turnBreakdownSchema>;
+
 export const recordedTurnSchema = z.object({
   turnId: z.string(),
   model: z.string().optional(),
@@ -35,6 +69,8 @@ export const recordedTurnSchema = z.object({
   endedAt: z.number(),
   /** Absent when the turn reported no new figure. */
   usage: turnUsageSchema.optional(),
+  /** Provider-recorded per-request telemetry for this turn, when available. */
+  breakdown: turnBreakdownSchema.optional(),
   /**
    * Why the turn stopped short: the daemon's failure, or the provider's own
    * error that the daemon passed off as the turn's reply (Claude's "You've
