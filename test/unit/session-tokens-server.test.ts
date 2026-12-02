@@ -97,4 +97,25 @@ describe("session tokens", () => {
     clock += 30_000;
     expect(await tokens.read(claudeAgent())).toEqual({ total: 7, cached: 0 });
   });
+
+  it("reads Antigravity and antigravity-t3 session totals through the Antigravity reader", async () => {
+    const readSessionTokens = async (sessionId: string) =>
+      sessionId === SESSION ? { total: 42_000, cached: 30_000 } : null;
+    const tokens = createSessionTokenReader({
+      claudeDir,
+      codexDir,
+      antigravityReader: {
+        readSession: async () => null,
+        readSessionTokens,
+        readTurnSummary: async () => null,
+      },
+      now: () => clock,
+    });
+    expect(
+      await tokens.read({ provider: "antigravity", cwd: "/x", createdAt: "2026-10-22T13:00:00Z", persistence: { sessionId: SESSION } }),
+    ).toEqual({ total: 42_000, cached: 30_000 });
+    expect(
+      await tokens.read({ provider: "antigravity-t3", cwd: "/x", createdAt: "2026-10-22T13:00:00Z", persistence: { sessionId: SESSION } }),
+    ).toEqual({ total: 42_000, cached: 30_000 });
+  });
 });

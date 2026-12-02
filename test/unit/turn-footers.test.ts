@@ -559,4 +559,41 @@ describe("running work handed from row to row", () => {
     unsubscribeSecond();
     second();
   });
+
+  it("enriches footer telemetry from recorded breakdown without overwriting host-reported metrics", async () => {
+    const recorded: RecordedTurn[] = [
+      {
+        turnId: "one",
+        endedAt: 3100,
+        usage: { inputTokens: 100, cachedInputTokens: 900, outputTokens: 50 },
+        breakdown: {
+          schemaVersion: 1,
+          ttftMs: 1_400,
+          streamingMs: 2_000,
+          outputTps: 25,
+          tpsMode: "stream",
+          apiTurnCount: 2,
+          retryCount: 1,
+          requests: [
+            { model: "Claude Opus 4.6 (Thinking)", inputTokens: 100, cachedInputTokens: 900, outputTokens: 50, ttftMs: 1_400, streamingMs: 2_000, tps: 25, tpsMode: "stream", retries: 1, status: "success" },
+          ],
+        },
+      },
+    ];
+    const { store } = setup(turns(), async () => recorded);
+    store.setRunning(false);
+    const stop = store.retain(3000, "first");
+    try {
+      await store.refresh();
+      expect(store.get(3000, "first")?.telemetry).toMatchObject({
+        ttftMs: 1_400,
+        outputTps: 25,
+        apiTurnCount: 2,
+        generationDurationMs: 2_000,
+        breakdown: { retryCount: 1 },
+      });
+    } finally {
+      stop();
+    }
+  });
 });

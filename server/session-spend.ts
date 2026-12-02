@@ -49,20 +49,42 @@ async function loadCatalog(): Promise<ModelRates[]> {
 }
 
 function normalizeModel(value: string): string {
-  return value.toLowerCase().replace(/^models\//, "").replace(/:[a-z0-9_-]+$/, "");
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, "")
+    .replace(/\s*\((?:low|medium|high|xhigh|extra\s+high|max|minimal|thinking)\)\s*$/i, "")
+    .replace(/:[a-z0-9_-]+$/, "")
+    .replace(/\s+/g, "-");
+}
+
+function modelVariants(model: string): string[] {
+  const id = normalizeModel(model);
+  const base = id.split("/").at(-1)!;
+  const set = new Set<string>([id, base]);
+  // Antigravity labels use dots ("claude-opus-4.6") while models.dev may use dashes ("claude-opus-4-6") or vice versa.
+  const claudeDashed = base.replace(/^(claude-(?:opus|sonnet|haiku)-\d+)\.(\d+)/, "$1-$2");
+  const claudeDotted = base.replace(/^(claude-(?:opus|sonnet|haiku)-\d+)-(\d+)/, "$1.$2");
+  set.add(claudeDashed);
+  set.add(claudeDotted);
+  return [...set];
 }
 
 /** Exact model matching only; if multiple providers disagree, refuse to guess. */
 export function findRates(models: readonly ModelRates[], model: string, provider?: string): Rates | null {
-  const id = normalizeModel(model);
-  const variants = [id, id.split("/").at(-1)!];
+  const variants = modelVariants(model);
   const matches = models.filter((entry) => variants.includes(entry.id) || variants.includes(`${entry.provider}/${entry.id}`));
   if (!matches.length) return null;
   const canonicalProvider: Record<string, string> = {
     codex: "openai", omp: "openai", claude: "anthropic", grok: "xai", gemini: "google",
     cursor: "cursor", opencode: "opencode",
   };
-  const source = provider ? (canonicalProvider[provider.toLowerCase()] ?? provider.toLowerCase()) : null;
+  const providerKey = provider?.toLowerCase();
+  let source = providerKey ? (canonicalProvider[providerKey] ?? providerKey) : null;
+  if (source === "antigravity" || source === "antigravity-t3") {
+    const first = variants[0] ?? "";
+    source = first.includes("claude") ? "anthropic" : first.includes("gemini") ? "google" : first.includes("gpt") ? "openai" : null;
+  }
   const preferred = source ? matches.filter((entry) => entry.provider === source) : [];
   const candidates = preferred.length ? preferred : matches;
   const unique = new Map(candidates.map((entry) => [JSON.stringify(entry.cost), entry.cost]));

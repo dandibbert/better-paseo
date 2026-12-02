@@ -10,6 +10,7 @@ import { useCopy } from "../ui/use-copy";
 import { formatFullStamp, formatDuration } from "../ui/time";
 import { unselectable } from "./selection";
 import { SHEET_SURFACE_PADDING } from "../ui/tokens/sheet";
+import { TurnRequestBreakdown } from "./turn-request-breakdown";
 
 interface SheetRow {
   label: string;
@@ -50,14 +51,25 @@ export function TurnDetailsSheet({ agentName, modelId, modelName, thinkingLabel,
   const cached = usage?.cachedInputTokens;
   if (valid(input)) usageRows.push({ label: "Input", icon: "LogIn", value: count(input), copyText: String(input), copyLabel: "Copy input tokens" });
   if (valid(cached)) {
+    // Antigravity counts cached input separately from uncached input; Codex includes cached inside input.
+    const separateCache = agentName === "antigravity" || agentName === "antigravity-t3";
+    const denom = separateCache
+      ? (valid(input) ? input : 0) + cached
+      : valid(input) && input > 0 && cached <= input
+        ? input
+        : null;
     // Floored, so a near miss never reads as a full hit.
-    const rate = valid(input) && input > 0 && cached <= input ? (Math.floor((cached / input) * 1000) / 10).toFixed(1) : null;
+    const rate = denom !== null && denom > 0 ? (Math.floor((cached / denom) * 1000) / 10).toFixed(1) : null;
     usageRows.push({ label: "Cached", icon: "Database", value: count(cached), copyText: String(cached), copyLabel: "Copy cached tokens",
       extra: rate === null ? undefined : lang === "zh" ? `命中 ${rate}%` : `${rate}% hit` });
   }
   if (valid(usage?.outputTokens)) usageRows.push({ label: "Output", icon: "LogOut", value: count(usage.outputTokens), copyText: String(usage.outputTokens), copyLabel: "Copy output tokens" });
   if (valid(telemetry?.usage?.cacheCreationInputTokens)) {
     usageRows.push({ label: "Cache write", icon: "Database", value: count(telemetry.usage.cacheCreationInputTokens) });
+  }
+  const breakdown = telemetry?.breakdown;
+  if (valid(breakdown?.thinkingTokens) && breakdown.thinkingTokens > 0) {
+    usageRows.push({ label: "Thinking tokens", icon: "Brain", value: count(breakdown.thinkingTokens) });
   }
   const telemetryRows: SheetRow[] = [];
   for (const [label, icon, value, unit] of [
@@ -73,6 +85,12 @@ export function TurnDetailsSheet({ agentName, modelId, modelName, thinkingLabel,
     if (valid(value)) {
       telemetryRows.push({ label, icon, value: `${value.toLocaleString(locale, { maximumFractionDigits: 1 })}${unit}` });
     }
+  }
+  if (valid(breakdown?.retryCount) && breakdown.retryCount > 0) {
+    telemetryRows.push({ label: "Retries", icon: "RefreshCw", value: count(breakdown.retryCount) });
+  }
+  if (valid(breakdown?.compactionCount) && breakdown.compactionCount > 0) {
+    telemetryRows.push({ label: "Compactions", icon: "Minimize2", value: count(breakdown.compactionCount) });
   }
   if (valid(telemetry?.usage?.totalCostUsd)) {
     telemetryRows.push({ label: "Reported cost", icon: "DollarSign", value: `${telemetry.usage.totalCostUsd.toFixed(4)}` });
@@ -94,6 +112,7 @@ export function TurnDetailsSheet({ agentName, modelId, modelName, thinkingLabel,
           </View>
         </View>
       ))}
+      {breakdown?.requests?.length ? <TurnRequestBreakdown breakdown={breakdown} tokens={tokens} sheet /> : null}
       {groups.some(([, rows]) => rows.some((row) => row.copyLabel)) ? (
         <Text style={[styles.hint, unselectable, muted]}>{toolbarLabel("Tap a row to copy its value", language)}</Text>
       ) : null}

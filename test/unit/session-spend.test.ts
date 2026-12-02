@@ -30,4 +30,15 @@ describe("session API-equivalent pricing", () => {
       usd: 1.2, source: "reported", pricedTurns: 2, totalTurns: 2, priceSource: null,
     });
   });
+
+  it("matches Antigravity display model labels without double-counting cached input", () => {
+    const models = [
+      { id: "claude-opus-4-6", provider: "anthropic", cost: rates },
+      { id: "gemini-3.1-pro", provider: "google", cost: { input: 1.25, output: 10, cache_read: 0.3 } },
+    ];
+    expect(findRates(models, "Claude Opus 4.6 (Thinking)", "antigravity")).toEqual(rates);
+    expect(findRates(models, "Gemini 3.1 Pro (High)", "antigravity-t3")).toEqual({ input: 1.25, output: 10, cache_read: 0.3 });
+    expect(estimateTurn({ inputTokens: 1_000, cachedInputTokens: 9_000, outputTokens: 200 }, rates, "antigravity"))
+      .toBeCloseTo((1_000 * 2 + 9_000 * 0.5 + 200 * 8) / 1_000_000);
+  });
 });

@@ -1,4 +1,5 @@
 import type { PaseoAgent, PaseoAgentTimelineHandle } from "@getpaseo/client";
+import type { TurnBreakdown } from "../../shared/turn-usage-rpc";
 import { isAssistantPlaceholder } from "../assistant-text";
 import { parseSystemEnvelope } from "../system-envelope";
 import { getAgentTimelinePageReader } from "./agent-timeline-page-reader";
@@ -104,6 +105,7 @@ export interface TurnTelemetry {
   model?: string;
   stopReason?: string;
   usage?: { inputTokens?: number; cachedInputTokens?: number; cacheCreationInputTokens?: number; outputTokens?: number; totalCostUsd?: number };
+  breakdown?: TurnBreakdown;
 }
 
 export interface CompletedTurnFooter {

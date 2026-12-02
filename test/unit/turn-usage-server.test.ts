@@ -321,4 +321,114 @@ describe("turn errors", () => {
     expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", startedAt: 900, endedAt: 1000, totalCostUsd: 0.02, error: limit }]);
     expect(server.refetch).toHaveBeenCalledOnce();
   });
+
+  it("records Antigravity SQLite breakdown and lazily backfills earlier turns on turns.usage", async () => {
+    const ledger = createTurnUsageLedger(dir);
+    // Simulate an older turn saved before breakdown support existed.
+    await ledger.record("agy-agent", { turnId: "t-old", startedAt: 1_000, endedAt: 5_000 });
+    let ended: TurnEnded | null = null;
+    let started: TurnStarted | null = null;
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+    const server = {
+      on(name: string, handler: TurnEnded & TurnStarted) {
+        if (name === "agent.turn_ended") ended = handler;
+        if (name === "agent.turn_started") started = handler;
+        return () => {};
+      },
+      handle(contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) {
+        handlers.set(contract.name, handler);
+      },
+    } as unknown as PluginServerContext;
+    let clock = 10_000;
+    const agyReader = {
+      readSessionTokens: async () => null,
+      readSession: async (sessionId: string) =>
+        sessionId === "agy-session-1"
+          ? {
+              schemaVersion: 1,
+              totals: { totalTokens: 1_000, inputTokens: 200, cachedReadTokens: 700, cacheWriteTokens: 0, outputTokens: 100, thinkingTokens: 40 },
+              requests: [
+                {
+                  id: "r-old",
+                  timestampMs: 2_000,
+                  endedAtMs: 4_500,
+                  model: "Gemini 3.1 Pro (High)",
+                  kind: "generation" as const,
+                  inputTokens: 200,
+                  cacheReadTokens: 700,
+                  outputTokens: 100,
+                  ttftMs: 500,
+                  streamingMs: 2_000,
+                  durationMs: 2_500,
+                  tps: 50,
+                  tpsMode: "stream" as const,
+                  status: "success" as const,
+                },
+              ],
+            }
+          : null,
+      readTurnSummary: async () => ({
+        model: "Claude Opus 4.6 (Thinking)",
+        usage: { inputTokens: 300, cachedInputTokens: 2_700, outputTokens: 150 },
+        breakdown: {
+          schemaVersion: 1,
+          ttftMs: 1_200,
+          streamingMs: 3_000,
+          outputTps: 50,
+          tpsMode: "stream" as const,
+          apiTurnCount: 1,
+          retryCount: 1,
+          requests: [
+            {
+              model: "Claude Opus 4.6 (Thinking)",
+              inputTokens: 300,
+              cachedInputTokens: 2_700,
+              outputTokens: 150,
+              ttftMs: 1_200,
+              streamingMs: 3_000,
+              tps: 50,
+              tpsMode: "stream" as const,
+              retries: 1,
+              status: "success" as const,
+            },
+          ],
+        },
+      }),
+    };
+    registerTurnUsageServer(server, ledger, () => clock, agyReader);
+    const paseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: {
+              provider: "antigravity",
+              status: "idle",
+              persistence: { sessionId: "agy-session-1" },
+            },
+          }),
+          timeline: { refetch: async () => ({ entries: [], error: null }) },
+        }),
+      },
+    };
+    started!({ agent: { id: "agy-agent", provider: "antigravity" }, turnId: "t-new" }, { paseo });
+    clock = 15_000;
+    await ended!({ agent: { id: "agy-agent", provider: "antigravity" }, turnId: "t-new", outcome: { kind: "completed" } }, { paseo });
+
+    const response = (await handlers.get("turns.usage")!({ agentId: "agy-agent" }, { paseo })) as { turns: Array<Record<string, unknown>> };
+    expect(response.turns).toHaveLength(2);
+    // Older turn lazily backfilled from SQLite session!
+    expect(response.turns[0]).toMatchObject({
+      turnId: "t-old",
+      model: "Gemini 3.1 Pro (High)",
+      usage: { inputTokens: 200, cachedInputTokens: 700, outputTokens: 100 },
+      breakdown: { ttftMs: 500, outputTps: 50, apiTurnCount: 1 },
+    });
+    // Newer turn recorded breakdown + fallback usage on turn completion!
+    expect(response.turns[1]).toMatchObject({
+      turnId: "t-new",
+      model: "Claude Opus 4.6 (Thinking)",
+      usage: { inputTokens: 300, cachedInputTokens: 2_700, outputTokens: 150 },
+      breakdown: { ttftMs: 1_200, outputTps: 50, apiTurnCount: 1, retryCount: 1 },
+    });
+  });
 });

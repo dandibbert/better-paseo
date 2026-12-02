@@ -2,9 +2,9 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } f
 import type { PaseoApi, PaseoAgentTimelineHandle } from "@getpaseo/client";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import { useRpc } from "@getpaseo/plugin/client";
-import { turnUsageRpc, type RecordedTurn } from "../../shared/turn-usage-rpc";
+import { turnUsageRpc, type RecordedTurn, type TurnBreakdown } from "../../shared/turn-usage-rpc";
 import { createAgentTimelinePageReader, getAgentTimelinePageReader, type AgentTimelinePageReader } from "./agent-timeline-page-reader";
-import { completedTurnFooters, startsTurn, type CompletedTurnFooter, type Entry, type TurnMarks } from "./turn-duration";
+import { completedTurnFooters, startsTurn, type CompletedTurnFooter, type Entry, type TurnMarks, type TurnTelemetry } from "./turn-duration";
 import { hostDropsItem } from "../tools/host-dropped";
 import { getEnhancerPreferences } from "../preferences";
 import { collectTurnWork, liveCallSignature, splitTurns, workSignature, type TurnSpan, type TurnWork } from "./turn-work";
@@ -51,7 +51,7 @@ const RECORD_LATE_MS = 10 * 60_000;
  * the footer has one, must also match.
  */
 function assignRecorded(turns: readonly RecordedTurn[], footers: readonly CompletedTurnFooter[]) {
-  const assigned = new Map<CompletedTurnFooter, { usage?: Usage; gap: number }>();
+  const assigned = new Map<CompletedTurnFooter, { usage?: Usage; breakdown?: TurnBreakdown; gap: number }>();
   for (const turn of turns) {
     let best: CompletedTurnFooter | undefined;
     let bestGap = Infinity;
@@ -61,9 +61,24 @@ function assignRecorded(turns: readonly RecordedTurn[], footers: readonly Comple
       if (Math.abs(gap) < bestGap) { best = footer; bestGap = Math.abs(gap); }
     }
     const previous = best && assigned.get(best);
-    if (best && (!previous || bestGap < previous.gap)) assigned.set(best, { usage: turn.usage, gap: bestGap });
+    if (best && (!previous || bestGap < previous.gap)) {
+      assigned.set(best, { usage: turn.usage, breakdown: turn.breakdown, gap: bestGap });
+    }
   }
   return assigned;
+}
+
+/** Fill missing telemetry metrics from a recorded provider breakdown without overwriting host-reported values. */
+function mergeBreakdownTelemetry(telemetry: TurnTelemetry | undefined, breakdown: TurnBreakdown | undefined): TurnTelemetry | undefined {
+  if (!breakdown) return telemetry;
+  return {
+    ...(breakdown.ttftMs !== undefined ? { ttftMs: breakdown.ttftMs } : {}),
+    ...(breakdown.outputTps !== undefined ? { outputTps: breakdown.outputTps } : {}),
+    ...(breakdown.apiTurnCount !== undefined ? { apiTurnCount: breakdown.apiTurnCount } : {}),
+    ...(breakdown.streamingMs !== undefined ? { generationDurationMs: breakdown.streamingMs } : {}),
+    ...telemetry,
+    breakdown: telemetry?.breakdown ?? breakdown,
+  };
 }
 
 /**
@@ -229,10 +244,14 @@ export function createTurnFooterStore(source: () => Timeline, loadRecorded?: (si
       return completed;
     };
     let completed = build();
-    // Ask only for the loaded turns' span, and again when older pages or new turns lack usage.
+    // Ask only for the loaded turns' span, and again when older pages or new turns lack usage or breakdown.
     const unseen = (footer: CompletedTurnFooter) => footer.turnId ? !usageByTurn.has(footer.turnId) : !footer.usage;
     let since = Infinity;
-    for (const footer of completed) if (unseen(footer)) since = Math.min(since, footer.completedAt - RECORD_EARLY_MS);
+    for (const footer of completed) {
+      if (unseen(footer) || (recordedStale && !footer.telemetry?.breakdown)) {
+        since = Math.min(since, footer.completedAt - RECORD_EARLY_MS);
+      }
+    }
     // History without turn IDs, or a turn without a prompt, needs the record's turn boundaries.
     const firstAt = items.length ? Date.parse(items[0]!.timestamp) : NaN;
     const prompts = new Set<number>();
@@ -250,12 +269,15 @@ export function createTurnFooterStore(source: () => Timeline, loadRecorded?: (si
     }
     const marks = Number.isFinite(firstAt) ? turnMarks(recorded, firstAt - RECORD_EARLY_MS) : undefined;
     if (marks) completed = build(marks);
-    const fallback = since === Infinity ? null : assignRecorded(recorded, completed);
+    const fallback = recorded.length ? assignRecorded(recorded, completed) : null;
     const next: Footers = new Map();
     for (const footer of completed) {
-      const record = unseen(footer) ? fallback?.get(footer)?.usage : undefined;
+      const assigned = fallback?.get(footer);
+      const record = unseen(footer) ? assigned?.usage : undefined;
       if (footer.turnId) footer.usage = usageByTurn.get(footer.turnId) ?? record;
       else footer.usage ??= record;
+      const mergedTelemetry = mergeBreakdownTelemetry(footer.telemetry, assigned?.breakdown);
+      if (mergedTelemetry) footer.telemetry = mergedTelemetry;
       const previous = get(footer.at, footer.text);
       const value = previous?.completedAt === footer.completedAt && previous.startedAt === footer.startedAt &&
         previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
