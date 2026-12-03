@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "playwright-core";
+import { IMAGE_PADDING } from "../../client/ui/element-image";
 import { connect, createPrivateDaemon, installDirectoryPlugin, paseo, paseoBin, type Connection, type PrivateDaemon } from "./helpers/real-daemon";
 import { connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
 import { pluginCopy } from "./helpers/plugin-copy";
@@ -228,5 +229,93 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
 
   it("raises no page errors", () => {
     expect(errors.filter((error) => !/favicon|Failed to load resource/.test(error))).toEqual([]);
+  });
+
+  it("copies the header and nonconsecutive selected rows without selection highlights", async () => {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await scrollTableTo(page, (await place(page))!.scroller + 200);
+    const frame = page.getByTestId("markdown-table-frame").first();
+    const cell = (row: number) => frame.locator(`[data-table-cell-row="${row}"][data-table-cell-column="0"]`);
+    const size = await frame.evaluate((element) => {
+      const rows = Array.from(element.querySelectorAll('[data-table-cell-column="0"]'));
+      const height = [0, 1, 4].reduce((sum, row) => sum + rows[row]!.parentElement!.getBoundingClientRect().height, 0);
+      // The picture is the frame's inside; its border is redrawn as a hairline on the edge.
+      const { borderLeftWidth, borderRightWidth } = getComputedStyle(element);
+      return {
+        width: Math.ceil((element as HTMLElement).offsetWidth - parseFloat(borderLeftWidth) - parseFloat(borderRightWidth)),
+        height: Math.ceil(height),
+        scale: Math.max(2, devicePixelRatio),
+      };
+    });
+    const rowBackground = (row: number) => cell(row).evaluate((node) => getComputedStyle(node.parentElement!).backgroundColor);
+    const rowBackgrounds = [await rowBackground(0), await rowBackground(1), await rowBackground(4)];
+    expect(rowBackgrounds[1]).not.toBe(rowBackgrounds[2]);
+    const original = await cell(1).evaluate((node) => getComputedStyle(node).backgroundColor);
+    await cell(4).dblclick();
+    const modifier = await page.evaluate(() => /Mac/.test(navigator.platform) ? "Meta" : "Control");
+    await cell(1).click({ modifiers: [modifier] });
+    expect(await cell(1).evaluate((node) => getComputedStyle(node).backgroundColor)).not.toBe(original);
+
+    const capture = await page.evaluateHandle(() => {
+      const decode = HTMLImageElement.prototype.decode;
+      const rows: string[][] = [];
+      const rowFills: string[] = [];
+      const cellFills: string[] = [];
+      HTMLImageElement.prototype.decode = function () {
+        const prefix = "data:image/svg+xml;charset=utf-8,";
+        if (this.src.startsWith(prefix)) {
+          const svg = new DOMParser().parseFromString(decodeURIComponent(this.src.slice(prefix.length)), "image/svg+xml");
+          for (const cell of svg.querySelectorAll<HTMLElement>('[data-table-cell-column="0"]')) {
+            const row = cell.parentElement!;
+            rows.push(Array.from(row.children, (child) => child.textContent ?? ""));
+            rowFills.push(row.style.backgroundColor);
+            cellFills.push(cell.style.backgroundColor);
+          }
+        }
+        return decode.call(this);
+      };
+      return { rows, rowFills, cellFills, restore: () => { HTMLImageElement.prototype.decode = decode; } };
+    });
+    try {
+      const imageButton = page.getByTestId("table-selection-menu-row").getByRole("button", { name: "Copy as image" });
+      await imageButton.click();
+      await imageButton.waitFor({ state: "detached" });
+      expect(await capture.evaluate(({ rows, rowFills, cellFills }) => ({ rows, rowFills, cellFills }))).toEqual({
+        rows: [["Name", "Value"], ["row 1", "value 1"], ["row 4", "value 4"]],
+        rowFills: rowBackgrounds, cellFills: [original, "", ""],
+      });
+      const png = await page.evaluate(async ({ padding, scale }) => {
+        const items = await navigator.clipboard.read();
+        const item = items.find((candidate) => candidate.types.includes("image/png"));
+        if (!item) return null;
+        const image = await createImageBitmap(await item.getType("image/png"));
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const alpha = (x: number, y: number) => context.getImageData(Math.round(x), Math.round(y), 1, 1).data[3];
+        const size = {
+          width: image.width, height: image.height,
+          outside: alpha(0, 0),
+          // A task card's resting shadow (0 1px 2px) just under the bottom edge.
+          shadow: alpha(image.width / 2, image.height - padding * scale + 1),
+          inside: alpha((padding + 3) * scale, image.height / 2),
+        };
+        image.close();
+        return size;
+      }, { padding: IMAGE_PADDING, scale: size.scale });
+      expect(png?.outside).toBe(0);
+      expect(png?.inside).toBe(255);
+      expect(png?.shadow).toBeGreaterThan(0);
+      expect(png?.shadow).toBeLessThan(255);
+      expect(png).toMatchObject({
+        width: Math.round((size.width + 2 * IMAGE_PADDING) * size.scale),
+        height: Math.round((size.height + 2 * IMAGE_PADDING) * size.scale),
+      });
+    } finally {
+      await capture.evaluate(({ restore }) => restore());
+      await capture.dispose();
+    }
   });
 });

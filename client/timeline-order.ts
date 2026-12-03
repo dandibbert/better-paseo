@@ -43,7 +43,7 @@ import { hostStacksRows, noteRowGap } from "./host-row-gap";
  * oldest-first on web, and restarts as cells scroll back into the window, so
  * the order comes from where each item is drawn.
  */
-export type TimelineEntryKind = "prompt" | "thought" | "reply" | "notice" | "tool";
+export type TimelineEntryKind = "prompt" | "thought" | "reply" | "notice" | "tool" | "replyBoundary";
 
 /**
  * Order within one millisecond. A prompt opens its turn; a notice has no fixed
@@ -53,6 +53,7 @@ const KIND_ORDER: Record<TimelineEntryKind, number> = {
   prompt: 0,
   thought: 1,
   reply: 2,
+  replyBoundary: 2,
   notice: 2,
   tool: 3,
 };
@@ -67,6 +68,7 @@ interface Entry {
   order: number;
   row: boolean;
   sequence: number;
+  replyBoundary?: boolean;
   /**
    * The item's identity, given once it is complete; a call gives it only if
    * it was complete as its row mounted, since its stamp is its arrival.
@@ -111,6 +113,7 @@ interface ToolRun {
   anythingBelow: boolean;
   /** Whether the first item below the run's last member is a row (`nextEntryIsRow`). */
   rowBelow: boolean;
+  boundaryBelow: boolean;
 }
 
 interface ToolSlot {
@@ -583,6 +586,53 @@ function rowsBelow(ordered: readonly Entry[]): boolean[] {
   return rows;
 }
 
+/** Whether two boxes share more than a point of their horizontal extent. */
+function sharesColumn(a: ViewBox, b: ViewBox): boolean {
+  return Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left) > 1;
+}
+
+/**
+ * Tools immediately above a Codex rule keep the host gap. A completed
+ * call may carry a later timestamp than the reply already drawn below it,
+ * so where both are drawn decides: the item under a row is the first one
+ * further down that shares part of its width. It need not share the row's
+ * edges: with turns collapsed, an expanded turn indents its rows, and the
+ * reply that closes the turn sits in the wider column outside them. Items
+ * in another pane share none of it.
+ */
+function toolsBeforeBoundaries(ordered: readonly Entry[]): Set<Entry> {
+  const tools = new Set<Entry>();
+  if (!ordered.some((entry) => entry.replyBoundary)) return tools;
+  const placed = [];
+  for (let index = 0; index < ordered.length; index++) {
+    const entry = ordered[index]!;
+    if (entry.tool && ordered[index + 1]?.replyBoundary) tools.add(entry);
+    const box = entry.measure?.();
+    if (box && box.height > 0) placed.push({ entry, box });
+  }
+  placed.sort((a, b) => a.box.top - b.box.top);
+  // Rows still waiting for the item under them: one per pane at most, so a short list.
+  // `size` tracks the live part instead of the array's length: shrinking the
+  // length frees the backing store, and this runs on every regroup.
+  const waiting: { entry: Entry; box: ViewBox }[] = [];
+  let size = 0;
+  for (const row of placed) {
+    const { entry, box } = row;
+    if (size > 0) {
+      let kept = 0;
+      for (let index = 0; index < size; index++) {
+        const above = waiting[index]!;
+        if (above.box.top >= box.top || !sharesColumn(above.box, box)) waiting[kept++] = above;
+        else if (entry.replyBoundary) tools.add(above.entry);
+        else tools.delete(above.entry);
+      }
+      size = kept;
+    }
+    if (entry.tool) waiting[size++] = row;
+  }
+  return tools;
+}
+
 interface TieCounts {
   total: number;
   byKey: Map<string, { count: number; last: number }>;
@@ -644,6 +694,7 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
   const groups = groupAdjacentTools(unique);
   const slots = new Map<Entry, ToolSlot>();
   const rowBelow = rowsBelow(ordered);
+  const beforeBoundary = toolsBeforeBoundaries(ordered);
   // Every earlier timestamp has something below it. Count possible ties only at the newest one.
   const newestAt = ordered[ordered.length - 1]?.at;
   const callTies: TieCounts = { total: 0, byKey: new Map(), lastWithoutKey: -1 };
@@ -692,6 +743,7 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
       }
     }
     run.rowBelow = rowBelow[last]!;
+    run.boundaryBelow = run.members.some((entry) => beforeBoundary.has(entry));
     const head = run.members[0]!;
     const previous = timeline.slots.get(head)?.run.calls;
     if (previous && previous.length === run.calls.length && run.calls.every((call, index) => call === previous[index])) {
@@ -704,7 +756,7 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
     if (calls === undefined) continue;
     if (calls !== null) {
       close();
-      run = { calls, members: [], viewers: [], anythingBelow: false, rowBelow: false };
+      run = { calls, members: [], viewers: [], anythingBelow: false, rowBelow: false, boundaryBelow: false };
     }
     slots.set(entry, { run: run!, index: run!.members.length });
     run!.members.push(entry);
@@ -744,7 +796,7 @@ export function registerTimelineEntry(
   measure?: () => ViewBox | null,
   callId?: string,
 ): () => void {
-  const entry: Entry = { at, order: KIND_ORDER[kind], row: isRow(kind), sequence: sequence++, settledKey, callId, measure };
+  const entry: Entry = { at, order: KIND_ORDER[kind], row: isRow(kind), sequence: sequence++, replyBoundary: kind === "replyBoundary", settledKey, callId, measure };
   return addEntry(agentId, entry);
 }
 
@@ -866,6 +918,7 @@ export function useTimelineToolGroup(
   stamp: number = at,
 ): {
   group: readonly ToolCallView[] | null;
+  boundaryBelow: boolean;
   anythingBelow: boolean;
   rowBelow: boolean;
   /** Hidden copies of the call right under this row, and the row's height then (`countCopiesBelow`). */
@@ -926,7 +979,10 @@ export function useTimelineToolGroup(
   // Not mounted yet (the first render): below is whatever sorts after this slot.
   const getBelow = useCallback(() => {
     const slot = slotOf();
-    if (slot) return slot.index === 0 && slot.run.anythingBelow;
+    if (slot) {
+      if (slot.index !== 0 || !slot.run.anythingBelow) return false;
+      return slot.run.boundaryBelow ? "boundary" : true;
+    }
     return !superseded() && hasEntryAfter(agentId, at, "tool", entry.settledKey, entry.callId);
   }, [slotOf, superseded, agentId, at, entry]);
   const getRowBelow = useCallback(() => {
@@ -935,7 +991,7 @@ export function useTimelineToolGroup(
     return !superseded() && nextEntryIsRow(agentId, at, "tool");
   }, [slotOf, superseded, agentId, at]);
   const group = useSyncExternalStore(subscribe, getGroup, getGroup);
-  const anythingBelow = useSyncExternalStore(subscribe, getBelow, getBelow);
+  const below = useSyncExternalStore(subscribe, getBelow, getBelow);
   const rowSnapshot = followRowBelow ? getRowBelow : notFollowed;
   const rowBelow = useSyncExternalStore(subscribe, rowSnapshot, rowSnapshot);
   const getCopies = useCallback(() => {
@@ -947,7 +1003,7 @@ export function useTimelineToolGroup(
   const getCopiesHeight = useCallback(() => entry.copiesBelow?.height ?? 0, [entry]);
   const copiesBelow = useSyncExternalStore(subscribe, getCopies, getCopies);
   const copiesBelowHeight = useSyncExternalStore(subscribe, getCopiesHeight, getCopiesHeight);
-  return { group, anythingBelow, rowBelow, copiesBelow, copiesBelowHeight };
+  return { group, anythingBelow: Boolean(below), boundaryBelow: below === "boundary", rowBelow, copiesBelow, copiesBelowHeight };
 }
 
 interface Position {
@@ -962,6 +1018,7 @@ interface TiesByKind {
 }
 
 interface TimelineLookup {
+  ordered: Entry[];
   positions: Position[];
   newest: Map<number, TiesByKind>;
 }
@@ -1008,8 +1065,35 @@ function timelineLookup(timeline: AgentTimeline): TimelineLookup {
     ties.total++;
     ties.byKey.set(key, (ties.byKey.get(key) ?? 0) + 1);
   }
-  timeline.lookup = { positions, newest };
+  timeline.lookup = { ordered, positions, newest };
   return timeline.lookup;
+}
+
+/** A tool's completion can stamp it after a reply even when the host lays it above. */
+function renderedRowBelow(ordered: readonly Entry[], expected: Position, reply: ViewBox): boolean {
+  const inColumn = (box: ViewBox | null | undefined): box is ViewBox =>
+    box != null && box.height > 0 && Math.abs(box.left - reply.left) <= 1 && Math.abs(box.width - reply.width) <= 1;
+  const first = lowerBound(ordered.length, (i) => compare(ordered[i]!, expected) >= 0);
+  let foundAbove = false;
+  for (let i = first; i < ordered.length && compare(ordered[i]!, expected) === 0; i++) {
+    const box = ordered[i]!.measure?.();
+    if (!inColumn(box)) continue;
+    if (box.top >= reply.top) return true;
+    foundAbove = true;
+  }
+  if (!foundAbove) return true;
+
+  // The timestamp order disagrees with the layout. Read the first visible
+  // neighbour in this column, skipping the reply itself and empty tool copies.
+  let nextTop = Infinity;
+  let row = false;
+  for (const entry of ordered) {
+    const box = entry.measure?.();
+    if (!inColumn(box) || box.top <= reply.top || box.top > nextTop) continue;
+    row = box.top === nextTop ? row && entry.row : entry.row;
+    nextTop = box.top;
+  }
+  return row;
 }
 
 /**
@@ -1019,7 +1103,7 @@ function timelineLookup(timeline: AgentTimeline): TimelineLookup {
  * it (the reply is the newest, or the next row is not mounted) is false: the
  * gap stays.
  */
-export function nextEntryIsRow(agentId: string, at: number, kind: TimelineEntryKind): boolean {
+export function nextEntryIsRow(agentId: string, at: number, kind: TimelineEntryKind, measure?: () => ViewBox | null): boolean {
   const self = { at, order: KIND_ORDER[kind] };
   // A complete item the list unmounted still comes next: judged by the
   // mounted items alone, a reply at the edge of the mounted window flipped
@@ -1027,10 +1111,13 @@ export function nextEntryIsRow(agentId: string, at: number, kind: TimelineEntryK
   // unmounted while the reader scrolled.
   const remembered = nextSettledPlace(agentId, self);
   const timeline = timelines.get(agentId);
-  const positions = timeline ? timelineLookup(timeline).positions : [];
+  const lookup = timeline ? timelineLookup(timeline) : undefined;
+  const positions = lookup?.positions ?? [];
   const mounted = positions[lowerBound(positions.length, (i) => compare(positions[i]!, self) > 0)];
-  if (mounted && (!remembered || compare(mounted, remembered) <= 0)) return mounted.row;
-  return remembered?.row ?? false;
+  const next = mounted && (!remembered || compare(mounted, remembered) <= 0) ? mounted : remembered;
+  if (!next?.row) return false;
+  const reply = measure?.();
+  return !reply || reply.height === 0 || !lookup || renderedRowBelow(lookup.ordered, next, reply);
 }
 
 /**
@@ -1107,8 +1194,11 @@ export function useTimelineEntry(
 }
 
 /** `nextEntryIsRow`, kept current as rows mount and unmount; pinned to false unless `follow`. */
-export function useNextEntryIsRow(agentId: string, at: number, kind: TimelineEntryKind, follow = true): boolean {
-  const getSnapshot = useCallback(() => nextEntryIsRow(agentId, at, kind), [agentId, at, kind]);
+export function useNextEntryIsRow(agentId: string, at: number, kind: TimelineEntryKind, follow = true, view?: RefObject<unknown>): boolean {
+  const getSnapshot = useCallback(
+    () => nextEntryIsRow(agentId, at, kind, view ? () => viewBox(view.current) : undefined),
+    [agentId, at, kind, view],
+  );
   const subscribeAgent = useCallback((listener: () => void) => subscribe(agentId, listener), [agentId]);
   const snapshot = follow ? getSnapshot : notFollowed;
   return useSyncExternalStore(subscribeAgent, snapshot, snapshot);

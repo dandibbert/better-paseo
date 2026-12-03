@@ -103,6 +103,12 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     web = await serveWebHost();
     // The web client connects from its own origin.
     daemon = await createPrivateDaemon({ config: { daemon: { cors: { allowedOrigins: [web.url] } } } });
+    const settings = path.join(daemon.home, "plugin-settings", "better-paseo");
+    fs.mkdirSync(settings, { recursive: true });
+    fs.writeFileSync(path.join(settings, "timeline-translation.json"), JSON.stringify({
+      version: 1,
+      values: { enabled: true, mode: "openai" },
+    }));
     await daemon.start();
     await installDirectoryPlugin(daemon, providerDir, PROVIDER);
     plugin = pluginCopy(process.env.BP_FOOTER_PLUGIN_REF);
@@ -117,7 +123,8 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
       "reply:folded read:a.txt read:b.txt",   // calls the work card folds follow the reply (Grok)
       "reply:kept failcmd",                   // a failed command, which keeps its row, follows the reply
       "reply:runs bg",                        // the agent's own next run opens with a row
-      "reply:newest",                         // the newest turn: the list's own footer
+      "reply:expanded sentprompt boundary:expanded-rule", // a folded turn: its rows indent, its closing rule reply does not
+      "sentprompt boundary:after-tool latefailcmd boundary:`SyncTests`_分割线之间的文字 read:a.txt read:b.txt boundary:newest", // the failed row above the reply carries a later timestamp
     ];
     const agent = await connection.api.agents.create({ config: { provider: `${PROVIDER}/footer` }, cwd, title: "footer layout", prompt: prompts[0]! });
     await settle(agent.id);
@@ -170,6 +177,72 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     // The reply footer, then the failed command's row, then the host footer.
     expect(at.between!.top).toBeGreaterThanOrEqual(at.plugin!.bottom);
     expect(at.host!.top).toBeGreaterThanOrEqual(at.between!.bottom);
+  });
+
+  it("spaces Codex boundaries after tools and between replies", async () => {
+    await page.getByTestId("turn-summary").last().click();
+    await page.getByText("SyncTests", { exact: true }).waitFor({ timeout: 5_000 });
+    const gaps = await page.evaluate(() => {
+      const blocks = [...document.querySelectorAll("[data-bcblock]")];
+      const reply = blocks.find((block) => block.textContent === "SyncTests 分割线之间的文字")!.firstElementChild!;
+      const afterTool = blocks.find((block) => block.textContent === "after-tool")!;
+      const rule = afterTool.previousElementSibling!.firstElementChild!;
+      const roots = [...document.querySelectorAll("[data-bcroot]")];
+      const tool = roots.find((root) => root.textContent?.includes("Sent prompt"))!;
+      const toolGap = rule.getBoundingClientRect().top - tool.getBoundingClientRect().bottom;
+      const next = blocks.find((block) => block.textContent === "newest")!;
+      const above = reply.parentElement!.previousElementSibling!.firstElementChild!.getBoundingClientRect();
+      const below = next.previousElementSibling!.firstElementChild!.getBoundingClientRect();
+      const text = reply.getBoundingClientRect();
+      const lateTool = roots.filter((root) => root.textContent?.includes("exit 1") && (root.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)).at(-1)!;
+      return { lateToolGap: above.top - lateTool.getBoundingClientRect().bottom, toolGap, top: text.top - above.bottom, bottom: below.top - text.bottom };
+    });
+    expect(gaps).toEqual({ lateToolGap: 12, toolGap: 12, top: 12, bottom: 12 });
+  });
+
+  it("reveals a reply's translate control for keyboard and pointer without moving it", async () => {
+    const slot = page.getByTestId("reply-translation-slot").last();
+    const button = slot.getByTestId("reply-translate");
+    await page.mouse.move(0, 0);
+    const previous = await button.boundingBox();
+    expect(previous?.width).toBe(24);
+    expect(await slot.evaluate((element) => getComputedStyle(element).opacity)).toBe("0");
+
+    await page.keyboard.press("Tab");
+    await button.focus();
+    await expect.poll(() => slot.evaluate((element) => getComputedStyle(element).opacity)).toBe("1");
+    expect(await button.boundingBox()).toEqual(previous);
+    expect(await button.evaluate((element) => getComputedStyle(element).borderRadius)).toBe("6px");
+
+    await button.blur();
+    await expect.poll(() => slot.evaluate((element) => getComputedStyle(element).opacity)).toBe("0");
+    await slot.locator("..").hover({ position: { x: 8, y: 8 } });
+    await expect.poll(() => slot.evaluate((element) => getComputedStyle(element).opacity)).toBe("1");
+    await button.hover();
+    expect(await button.boundingBox()).toEqual(previous);
+    await expect.poll(() => button.evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
+  });
+
+  it("spaces a Codex boundary below a row in an expanded turn", async () => {
+    // With turns collapsed, an expanded turn indents its rows; the reply
+    // closing the turn stays in the wider column outside them.
+    const summary = await page.evaluateHandle(() => {
+      const reply = [...document.querySelectorAll("[data-bcblock]")].find((block) => block.textContent === "expanded-rule")!;
+      return [...document.querySelectorAll('[data-testid="turn-summary"]')]
+        .filter((element) => element.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1)!;
+    });
+    await summary.asElement()!.click();
+    await page.getByText("expanded", { exact: true }).waitFor({ timeout: 5_000 });
+    await page.waitForTimeout(500);
+    const gap = await page.evaluate(() => {
+      const block = [...document.querySelectorAll("[data-bcblock]")].find((element) => element.textContent === "expanded-rule")!;
+      const rule = block.previousElementSibling!.firstElementChild!.getBoundingClientRect();
+      const row = [...document.querySelectorAll("[data-bcroot]")]
+        .filter((root) => root.textContent?.includes("Sent prompt") && (root.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING))
+        .at(-1)!.getBoundingClientRect();
+      return { gap: rule.top - row.bottom, indented: row.left > rule.left };
+    });
+    expect(gap).toEqual({ gap: 12, indented: true });
   });
 
   it("raises no page errors", () => {

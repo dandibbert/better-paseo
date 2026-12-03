@@ -9,11 +9,14 @@ import { Icon, ScrollView as SheetScrollView, useToast } from "@getpaseo/plugin/
 import { revealPathRpc } from "../../../shared/file-rpc";
 import { sessionSpendRpc } from "../../../shared/session-spend-rpc";
 import { fileOpenError } from "../../i18n/file-open-error";
+import { PathContext } from "../../ui/path-text";
+import { pathRootsFor } from "../../paths/format-path";
 import { openLink } from "../../components/open-link";
 import { MarkdownView } from "../../components/markdown/markdown-view";
 import { ScrollStickyContext, useScrollSticky, type StickyScroll } from "../../ui/scroll-sticky";
 import { DETAILS_BREAKPOINTS } from "../../details/layout-model";
 import { useSelectionActions } from "../../components/selection-actions";
+import { NoComposerContext } from "../../ui/chat-composer";
 import { SyncedLoader } from "../../ui/synced-loader";
 import { scrollEdgeShadow } from "../../ui/tokens/float";
 import { SelectionTranslationScope } from "../../translation/ui";
@@ -33,7 +36,7 @@ import { useCopy } from "../../ui/use-copy";
 import { formatFullStamp } from "../../ui/time";
 import type { TasksLanguage } from "../i18n";
 import type { SessionTokens } from "../../../shared/tasks-rpc";
-import { opensInPaseo, parentOpensInPaseo, turnRunning, type PermissionKind, type TaskCard, type TaskChild } from "../model";
+import { archivable, opensInPaseo, parentOpensInPaseo, turnRunning, type PermissionKind, type TaskCard, type TaskChild } from "../model";
 import type { PermissionButton, StopPhase } from "../actions";
 import { useTitleUpdateState, type TitleUpdateControl } from "../actions/title-update";
 import type { TodoSummary } from "../data/todo-summary";
@@ -108,7 +111,7 @@ import { taskOperationIssue } from "../availability";
 import { TaskInlineQuestions } from "./question-dialog";
 import type { QuestionDialogState, QuestionDialogStore } from "../actions/question-dialog";
 import { TASK_TOOLBAR_METRICS } from "../toolbar-metrics";
-import { SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
+import { SHEET_DETAIL_CARD_INSET, SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
 
 /**
  * The details as one raised card, after Linear's issue panel
@@ -122,7 +125,7 @@ import { SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
 export const DETAIL_CARD = {
   radius: 12,
   gap: 8,
-  padH: 12,
+  padH: 16,
   padV: 6,
   row: 32,
   listRow: 30,
@@ -140,10 +143,11 @@ export const DETAIL_CARD = {
 
 const TOUCH_CARD = { ...DETAIL_CARD, row: 44, listRow: 44, heading: 44, icon: 18, chip: 24, button: 36, round: 36, touch: true } as const;
 /**
- * The phone sheet's card: touch sizes, padded so its text starts on the sheet's
- * content line. The card itself reaches `SHEET_SURFACE_INSET` from the sheet's side.
+ * The phone sheet's card: touch sizes. The phone board puts the card 12 in
+ * from the sheet's side (`SHEET_DETAIL_CARD_INSET`) and it pads its text 12:
+ * at 8 and 8 it read as cramped against the screen and its own edge (2026-12-02).
  */
-const SHEET_CARD = { ...TOUCH_CARD, padH: SHEET_SURFACE_PADDING } as const;
+const SHEET_CARD = { ...TOUCH_CARD, padH: SHEET_SURFACE_PADDING + 4 } as const;
 
 type Metrics = typeof DETAIL_CARD | typeof TOUCH_CARD | typeof SHEET_CARD;
 
@@ -297,7 +301,33 @@ function createMessageOrder() {
 }
 
 /** The details card: the header and the lead block, then the sections. */
-export function TaskDetailCards(given: TaskDetailCardsProps) {
+export function TaskDetailCards(props: TaskDetailCardsProps) {
+  const cwd = props.card.location.cwd;
+  const home = useHomeDirectory();
+  const mode = useEnhancerPreferences().pathDisplay;
+  const words = cardStrings(props.language).details;
+  // A file link opens in its default app (a folder in Finder) on the daemon's
+  // machine, as the chat's do, instead of copying its path.
+  const revealPath = useRpc(revealPathRpc);
+  const toast = useToast();
+  // Kept the same across renders: a new one would draw the prose again.
+  const reveal = useRef({ revealPath, toast, words, language: props.language, cwd });
+  reveal.current = { revealPath, toast, words, language: props.language, cwd };
+  const onRevealPath = useCallback((path: string, onMissing?: () => void) => {
+    const { revealPath: open, toast: notice, words: text, language, cwd } = reveal.current;
+    const fail = (error: string) => notice.error(text.openLinkError(error));
+    open({ cwd, path, expectedApp: getEnhancerPreferences().fileOpenApp })
+      .then((result) => {
+        if (result.errorKind === "missing" && onMissing) return onMissing();
+        if (result.error) fail(fileOpenError(result, language));
+      })
+      .catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
+  }, []);
+  const paths = useMemo(() => ({ roots: pathRootsFor({ cwd }), cwd, home, mode, reveal: onRevealPath }), [cwd, home, mode, onRevealPath]);
+  return <NoComposerContext.Provider value><PathContext.Provider value={paths}><TaskDetailContent {...props} /></PathContext.Provider></NoComposerContext.Provider>;
+}
+
+function TaskDetailContent(given: TaskDetailCardsProps) {
   // An archived task has no Open, here or on its subtasks: Paseo would show another tab.
   const opened = opensInPaseo(given.card) ? given : { ...given, onOpen: undefined };
   // A person's only message is the first prompt, which its own section shows.
@@ -438,7 +468,7 @@ export function TaskDetailCards(given: TaskDetailCardsProps) {
     const TabPages = props.touch ? React.Fragment : View;
     const tabBar = (
       // Sticky headers replace their direct child's style and call its onLayout: both stay props of the anchor element.
-      <DetailTabBar chrome={chrome} scrollHeader={scrollHeader} tokens={tokens} inset={m === SHEET_CARD ? m.padH : 10} onLayout={props.scrollHeader ? (event) => {
+      <DetailTabBar chrome={chrome} scrollHeader={scrollHeader} tokens={tokens} inset={m === SHEET_CARD ? m.padH : m.padH - 2} onLayout={props.scrollHeader ? (event) => {
         const { y, height } = event.nativeEvent.layout;
         chrome.set({ tabTop: y, tabHeight: height });
       } : undefined}>
@@ -456,7 +486,8 @@ export function TaskDetailCards(given: TaskDetailCardsProps) {
           ))}
       </DetailTabBar>
     );
-    const parked = outsideIndicator(props.sheetToggle != null || props.indicatorOutside === true);
+    // The phone sheet's card stands further in: its indicator takes that whole margin, clear of the card's edge.
+    const parked = outsideIndicator(props.sheetToggle != null || props.indicatorOutside === true, props.indicatorOutside ? SHEET_DETAIL_CARD_INSET : undefined);
     return (
       <View testID={props.testID ?? "detail-cards"} style={[tabletSheet ? { backgroundColor: tokens.card.background } : detailCardFrame(tokens), { flex: 1, minHeight: 0 }]}>
         {props.scrollHeader ? (
@@ -547,7 +578,7 @@ export function TaskDetailCards(given: TaskDetailCardsProps) {
         )}
         {props.actions !== false && !questionInHeader ? (
           <SheetFoot card={tabletSheet ? undefined : { background: tokens.card.background, border: tokens.card.border, radius: DETAIL_CARD.radius }}>
-            <View testID="detail-action-bar-frame" style={{ paddingBottom: tabletSheet && Platform.OS === "android" ? 6 : 10 }}><EdgeActionBar {...props} chrome={chrome} scrollHeader={scrollHeader} onClose={props.onSheetClose} sidebar horizontalInset={tabletSheet ? SHEET_SURFACE_PADDING : undefined} smallTablet={tabletSheet && Platform.OS === "android"} /></View>
+            <View testID="detail-action-bar-frame" style={{ paddingBottom: tabletSheet && Platform.OS === "android" ? 6 : 10 }}><EdgeActionBar {...props} chrome={chrome} scrollHeader={scrollHeader} onClose={props.onSheetClose} sidebar horizontalInset={tabletSheet ? SHEET_SURFACE_PADDING : m === SHEET_CARD ? undefined : m.padH} smallTablet={tabletSheet && Platform.OS === "android"} /></View>
           </SheetFoot>
         ) : null}
       </View>
@@ -610,8 +641,11 @@ function DetailTabBar(props: { chrome: DetailChrome; scrollHeader: boolean; toke
   return (
     // Sticky headers replace their direct child's style; keep the row one level inside.
     <View testID="detail-tab-anchor" style={props.style ?? (tabShadow && !props.scrollHeader ? { position: "relative", zIndex: 1 } : undefined)} onLayout={props.onLayout}>
-      <View accessibilityRole="tablist" testID="detail-tabs" style={{ flexDirection: "row", paddingHorizontal: props.inset, paddingTop: props.scrollHeader ? 8 : 0, paddingBottom: 8, gap: 6, backgroundColor: props.tokens.card.background, boxShadow: tabShadow }}>
-        {props.children}
+      <View testID="detail-tabs" style={{ flexDirection: "row", paddingHorizontal: props.inset, paddingTop: props.scrollHeader ? 8 : 0, paddingBottom: 8, backgroundColor: props.tokens.card.background, boxShadow: tabShadow }}>
+        {/* A segmented track: the picked tab is the one filled, the other is bare text inside the outline. */}
+        <View accessibilityRole="tablist" testID="detail-tab-track" style={{ flex: 1, minWidth: 0, flexDirection: "row", padding: 2, gap: 2, borderRadius: 999, borderWidth: StyleSheet.hairlineWidth, borderColor: props.tokens.card.pillBorder }}>
+          {props.children}
+        </View>
       </View>
     </View>
   );
@@ -697,12 +731,13 @@ function DetailTab(props: { id: "info" | "messages"; selected: boolean; tokens: 
       accessibilityState={{ selected: props.selected }}
       onPress={props.onPress}
       style={({ pressed }) => {
-        const base = props.selected ? props.tokens.surface2 : props.tokens.card.background;
-        return { flex: 1, minWidth: 0, height: taskControlHeight(props.touch ? 30 : 32, scale), borderRadius: 999, borderWidth: StyleSheet.hairlineWidth, borderColor: props.selected ? props.tokens.surface2 : props.tokens.card.pillBorder, backgroundColor: hoverFill(base, props.tokens.foreground, hovered, pressed, props.selected ? base : "transparent"), flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "center" as const, gap: 4, paddingHorizontal: 6 };
+        // The picked tab's fill stands off the card on both themes (surface2 was the dark card itself).
+        const base = props.selected ? props.tokens.card.segmentOn : props.tokens.card.background;
+        return { flex: 1, minWidth: 0, height: taskControlHeight(props.touch ? 30 : 28, scale), borderRadius: 999, backgroundColor: hoverFill(base, props.tokens.foreground, hovered, pressed, props.selected ? base : "transparent"), flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "center" as const, gap: 4, paddingHorizontal: 6 };
       }}
     >
       <Icon name={props.id === "info" ? "Info" : "MessageSquare"} size={props.touch ? 12 : 14} color={color} />
-      <Text numberOfLines={1} style={{ fontSize: props.touch ? F.sm : F.base, fontWeight: "500", color, flexShrink: 1 }}>{props.label}</Text>
+      <Text numberOfLines={1} style={{ fontSize: props.touch ? F.sm : F.base, fontWeight: props.selected ? "600" : "500", color, flexShrink: 1 }}>{props.label}</Text>
     </Pressable>
   );
 }
@@ -1973,22 +2008,7 @@ function TimelineTextBody(props: Inner & {
   const streaming = props.streaming === true;
   const changes = useTextChanges(props.card.id, props.flash === true && !streaming && first?.prompt.state === "ready" ? first.prompt.text : null);
   const flashOpacity = useFlash(changes, 0, 1);
-  // A file link opens in its default app (a folder in Finder) on the daemon's
-  // machine, as the chat's do, instead of copying its path.
-  const revealPath = useRpc(revealPathRpc);
-  const toast = useToast();
-  // Kept the same across renders: a new one would draw the prose again.
-  const reveal = useRef({ revealPath, toast, words, language: props.language, cwd: props.card.location.cwd });
-  reveal.current = { revealPath, toast, words, language: props.language, cwd: props.card.location.cwd };
-  const onRevealPath = useCallback((path: string) => {
-    const { revealPath: open, toast: notice, words: text, language, cwd } = reveal.current;
-    const fail = (error: string) => notice.error(text.openLinkError(error));
-    open({ cwd, path, expectedApp: getEnhancerPreferences().fileOpenApp })
-      .then((result) => {
-        if (result.error) fail(fileOpenError(result, language));
-      })
-      .catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
-  }, []);
+  const { reveal: onRevealPath } = React.useContext(PathContext);
   const renderText = useMemo(() => query ? (text: string) => highlightText(text, query, tokens.isDark) : undefined, [query, tokens.isDark]);
   if (!first) return null;
   const tabletSidebar = props.touch === true && props.tabs === true && Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
@@ -2508,11 +2528,6 @@ export type DetailRead = { pending(agentId: string): boolean; press(card: TaskCa
 /** Mark read takes Stop's place, as on the card: a card in review is never stoppable. */
 function readable(card: TaskCard, stop: string | null, read: DetailRead | null | undefined): DetailRead | null {
   return !stop && card.readable === true ? read ?? null : null;
-}
-
-/** A done task, not archived: Archive is offered for it. */
-function archivable(card: TaskCard): boolean {
-  return card.lane === "done" && !card.archived;
 }
 
 /** A done task of our own, not a provider subagent: Mark unread is offered for it. */

@@ -7,15 +7,19 @@ import type { CompactionTimelineItem, ToolCallTimelineItem } from "@getpaseo/pro
 import { toolErrorText } from "./error-text";
 import { isUndrawnCall } from "./undrawn-call";
 import { timelineQuestionData } from "./user-questions";
-import { agentMessageFromDetail, agentMessageSchema, senderlessAgentMessage } from "./agent-message";
+import { agentMessageFromDetail, agentMessageSchema, agentNoticeMessage, senderlessAgentMessage } from "./agent-message";
 import {
   isNativeGenUiToolName,
   isNativeTerminalControlToolName,
   isNativeUserShellToolCall,
 } from "./native-genui";
-import { showToolAtLevel } from "./timeline-level";
+import { cursorPlanTitle, showToolAtLevel } from "./timeline-level";
 import { standardFoldActive } from "./standard-fold";
+import { leavesToolToOtherPlugins } from "./pass-through";
 import type { EnhancerPreferences } from "../preferences";
+
+export type ToolTimelinePreferences = Pick<EnhancerPreferences,
+  "chatEnabled" | "timelineLevel" | "assistantMarkdown"> & Partial<Pick<EnhancerPreferences, "passThroughTools">>;
 
 type JsonValue = boolean | null | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -69,7 +73,8 @@ export function transformToolCall({ item, phase }: {
   }
   // The host's provenance when it passes it on; otherwise the notification's own status line.
   const provenance = item.name === "agent_message"
-    ? (item as { agentMessage?: unknown }).agentMessage ?? agentMessageFromDetail(item.detail) : undefined;
+    ? (item as { agentMessage?: unknown }).agentMessage ?? agentMessageFromDetail(item.detail)
+    : agentNoticeMessage(item.name, item.detail);
   const message = provenance !== undefined ? agentMessageSchema.safeParse(provenance) : undefined;
   // A provenance that does not parse stays with the host. A plain message
   // with none is claimed; its row reads the sender back.
@@ -86,6 +91,8 @@ export function transformToolCall({ item, phase }: {
   const approved = item.metadata?.approved;
   const metadata = item.metadata;
   const questionData = timelineQuestionData(item);
+  const planTitle = cursorPlanTitle(item);
+  const detail = planTitle && item.detail.type === "plain_text" ? { ...item.detail, label: planTitle } : item.detail;
   return {
     items: [
       {
@@ -93,9 +100,9 @@ export function transformToolCall({ item, phase }: {
         kind: "omp-tool-call",
         version: 1,
         data: {
-          name: item.name,
+          name: detail.type === "unknown" && planTitle ? planTitle : item.name,
           status: item.status,
-          detail: toJsonValue(item.detail),
+          detail: toJsonValue(detail),
           ...(item.callId ? { callId: item.callId } : {}),
           error: toolErrorText(item.error),
           phase,
@@ -115,7 +122,7 @@ export function transformToolCall({ item, phase }: {
  * reply's work card only while the plugin draws that reply (`standardFoldActive`).
  */
 export function transformToolCallAt(input: { item: ToolCallTimelineItem; phase: "streaming" | "complete" },
-  preferences: Pick<EnhancerPreferences, "chatEnabled" | "timelineLevel" | "assistantMarkdown">,
+  preferences: ToolTimelinePreferences,
 ): PluginTimelineTransformResult | undefined {
   if (input.item.type !== "tool_call") return undefined;
   if (
@@ -125,6 +132,8 @@ export function transformToolCallAt(input: { item: ToolCallTimelineItem; phase: 
   ) {
     return undefined;
   }
+  // An empty result still claims the item, so handoff must precede visibility filtering.
+  if (leavesToolToOtherPlugins(input.item, preferences.passThroughTools)) return undefined;
   if (!showToolAtLevel(input.item, preferences.timelineLevel, standardFoldActive(preferences))) return { items: [] };
   return transformToolCall(input);
 }

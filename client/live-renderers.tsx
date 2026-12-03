@@ -1,4 +1,5 @@
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import React, { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTimelineActionVisibility } from "./ui/timeline-actions";
 import { Platform, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from "react-native";
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
@@ -22,7 +23,7 @@ import { itemRootFont } from "./components/host-font-escape";
 import { pluginRoot } from "./components/focus-ring";
 import { promptAnchorIds, promptAnchorMarker } from "./components/prompt-anchor";
 import { surfaceProps } from "./components/view-props";
-import { selectionMenuTarget, useSelectionActions } from "./components/selection-actions";
+import { dataUriFile, pasteImagesIntoComposer, selectionMenuTarget, useSelectionActions } from "./components/selection-actions";
 import { ReplyBlockMenu, replyBlockCopy } from "./components/reply-block-menu";
 import { useBlockContextMenu } from "./components/use-block-context-menu";
 import { TurnUsageRow, type TurnUsage } from "./components/user-message";
@@ -46,9 +47,9 @@ import { HOST_REWIND_MENU } from "./ui/host-rewind";
 import { publishHubSnapshot } from "./hub-activity";
 import { MarkdownView } from "./components/markdown/markdown-view";
 import { lexBlock } from "./components/markdown/lex";
-import { splitLocalImages } from "./components/markdown/render/local-path";
+import { replyImagePaths, splitLocalImages } from "./components/markdown/render/local-path";
 import { variantMetrics } from "./components/markdown/render/styles";
-import { firstLinePosition, firstLineSource } from "./components/markdown/render/first-line";
+import { anchorsReplyTranslation, firstLinePosition, firstLineSource, replyTranslationCard } from "./components/markdown/render/first-line";
 import { hairline } from "./ui/tokens/platform";
 import { useZoomedTokens } from "./ui/text-zoom";
 import { TimelineTailHub } from "./components/hub-live";
@@ -63,13 +64,14 @@ import { DetailsHostSlot } from "./details/shell/details-host-slot";
 import type { TaskListData, TaskItemData, NoticeCalloutData } from "../shared/contracts";
 import { revealPathRpc } from "../shared/file-rpc";
 import { revealWithSetting } from "./i18n/file-open-error";
-import { isImagePath, useImageFile } from "./image-file";
+import { isImagePath, readShownImage, useImageFile } from "./image-file";
+import { imageRpc } from "../shared/image-rpc";
 import { classifyTool } from "./tools/classify";
 import { defaultToolExpanded, toolDisclosureKey } from "./tools/disclosure";
 import { PathContext, usePathContextValue } from "./ui/path-text";
 import { probeCard, textItemKey } from "./debug/perf";
 import { SelectionTranslationScope } from "./translation/ui";
-import { InlineTranslation, InlineTranslateButton, InlineTranslationNotice, type InlineTranslationState } from "./translation/inline";
+import { inlineTranslationLoading, InlineTranslation, InlineTranslateButton, InlineTranslationNotice, type InlineTranslationState } from "./translation/inline";
 import { replyTranslationKey, useReplyTranslationPending } from "./translation/reply-pending";
 import { useWholeReplyTranslation } from "./translation/reply-whole";
 import {
@@ -222,7 +224,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
   const rootRef = useRef<View>(null);
   // Only a stacking host's compensation depends on whether a row comes next.
   const hostStacks = useHostStacksRows();
-  const { group, anythingBelow, rowBelow, copiesBelow, copiesBelowHeight } = useTimelineToolGroup(
+  const { group, anythingBelow, boundaryBelow, rowBelow, copiesBelow, copiesBelowHeight } = useTimelineToolGroup(
     agentId, at, view, data.phase === "complete", rootRef, hostStacks && preferences.compactRowSpacing,
     timestamp.getTime(),
   );
@@ -232,8 +234,8 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
   // arrive absolute (PathText resolves them); errors are shown in a toast.
   const pathCwdRef = useRef<string | undefined>(undefined);
   const handleRevealPath = useCallback(
-    (path: string) => {
-      revealWithSetting(revealPath, toast, pathCwdRef.current ?? "", path);
+    (path: string, onMissing?: () => void) => {
+      revealWithSetting(revealPath, toast, pathCwdRef.current ?? "", path, onMissing);
     },
     [revealPath, toast],
   );
@@ -290,7 +292,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
       {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)}
       {...probe.viewProps}
       style={group === null ? undefined : rowGapStyle(
-        compensatesRow(preferences.compactRowSpacing, anythingBelow, rowBelow, hostStacks),
+        !boundaryBelow && compensatesRow(preferences.compactRowSpacing, anythingBelow, rowBelow, hostStacks),
         hostStacks ? 0 : copiesBelow, copiesBelowHeight,
       )}
     >
@@ -301,6 +303,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
           <PathContext.Provider value={pathContext}>
             <SelectionTranslationScope agentId={agentId} kind="tool_output" streaming={false}>
               <ToolCallout
+                timelineCard
                 data={view}
                 previewKey={`${disclosureKey}:preview`}
                 groupCalls={group.length > 1 ? group : undefined}
@@ -396,6 +399,7 @@ function LiveReasoningRendererBody({
       <PreferenceSyncSlot />
       <SelectionTranslationScope agentId={agentId} kind="reasoning" streaming={streaming}>
         <ReasoningCardMemo
+          timelineCard
           segmentation={segmentation}
           streaming={streaming}
           durationMs={durationMs}
@@ -554,6 +558,8 @@ function LiveAssistantRendererBody(props: PluginTimelineItemProps<LiveAssistantP
 
 // The reply's right gutter, which the translate button sits in.
 const REPLY_TRANSLATE_GUTTER = 32;
+const CODEX_REPLY_BOUNDARY = "\n\n---\n\n";
+const REPLY_BOUNDARY_GAP = 12;
 // How far the right-click menu's tint reaches past the block's text.
 const BLOCK_MENU_HIGHLIGHT_OUTSET = 4;
 
@@ -572,7 +578,8 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
   /** The reply this block belongs to: the footer's whole-message translation dims it too. */
   replyKey: string; theme: PluginTheme; tokens: ReturnType<typeof useThemeTokens>; compact: boolean;
   /** The Markdown the block shows, original or translated: the button centers on its first line. */
-  text: string; originalText: string; firstBlock: boolean; listContinuation?: boolean; codexDirectives: boolean; children: ReactNode;
+  text: string; originalText: string; firstBlock: boolean; listContinuation?: boolean; codexDirectives: boolean;
+  children: (openingRuleMargin: number, replyGutter: number, proseAction?: ReactNode) => ReactNode;
 }) {
   const { hovered, hoverProps } = useHover();
   const input = useInputCapabilities(compact);
@@ -581,41 +588,73 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
   const tokens = useZoomedTokens(given);
   const metrics = variantMetrics(preferences.markdownVariant, tokens.typography.content.size, compact);
   const gap = firstBlock ? 0 : listContinuation ? metrics.itemGap : metrics.blockGap;
+  // Codex prefixes later messages with a rule. The wrapper takes back part of
+  // the host gap before that rule, and Markdown sets the gap after it.
+  const hasReplyBoundary = text.startsWith(CODEX_REPLY_BOUNDARY);
+  const openingRuleMargin = hasReplyBoundary ? REPLY_BOUNDARY_GAP - metrics.blockGap : 0;
   const ruleHeight = Number(hairline(tokens.platform).height ?? 1);
   const source = firstLineSource(text, codexDirectives);
   const monoLineHeight = tokens.typography.mono.lineHeight;
-  const { center, leadingRuleOffset } = useMemo(() => firstLinePosition(source, { metrics, ruleHeight, monoLineHeight, first: firstBlock, codexDirectives }),
-    [source, metrics, ruleHeight, monoLineHeight, firstBlock, codexDirectives]);
+  const { center, leadingRuleOffset, openingCard } = useMemo(() => firstLinePosition(source, { metrics, ruleHeight, openingRuleMargin, monoLineHeight, first: firstBlock, codexDirectives }),
+    [source, metrics, ruleHeight, openingRuleMargin, monoLineHeight, firstBlock, codexDirectives]);
   const top = gap + center - REPLY_TRANSLATE_GUTTER / 2;
-  const enabled = (settings.status !== "ready" || settings.values.enabled) && !isImageOnlyReply(originalText, codexDirectives);
+  const imageOnly = isImageOnlyReply(originalText, codexDirectives);
+  const supportsTranslation = (settings.status !== "ready" || settings.values.enabled) && !imageOnly;
+  const hasSeparateProse = useMemo(() => openingCard !== null && lexBlock(originalText, false, codexDirectives).some(anchorsReplyTranslation),
+  [openingCard, originalText, codexDirectives]);
+  const enabled = supportsTranslation && (openingCard === null || hasSeparateProse);
   const whole = useWholeReplyTranslation(replyKey);
   const replyPending = useReplyTranslationPending(replyKey) || (whole?.active && whole.view?.status === "running");
-  const loading = replyPending || (state.active && state.view && ["running", "settings-loading"].includes(state.view.status));
-  const gutter = enabled ? REPLY_TRANSLATE_GUTTER : 0;
+  const translating = inlineTranslationLoading(state);
+  const loading = replyPending || translating;
+  // A writing card keeps the same document measure when its control moves into the header.
+  const gutter = supportsTranslation && (openingCard !== "card" || hasSeparateProse) ? REPLY_TRANSLATE_GUTTER : 0;
+  const actionInProse = useMemo(() => hasSeparateProse && lexBlock(text, false, codexDirectives).some(anchorsReplyTranslation),
+    [hasSeparateProse, text, codexDirectives]);
+  // A translation can return only cards. Keep its restore action outside those cards.
+  const actionBelow = hasSeparateProse && !actionInProse;
+  const { visible: showTranslateSlot, focusProps } = useTimelineActionVisibility(hovered || input.touch || translating);
   // Web: a right click opens Copy, Quote and Translate for this block, the
-  // last sharing the translate button's state.
+  // last sharing the translate button's state. An image block stays
+  // untinted: the image is its own target.
   const rootRef = useRef<View>(null);
   const [menu, closeMenu] = useBlockContextMenu(rootRef, (point) => {
     const selection = selectionMenuTarget(point);
     return selection || replyBlockCopy(text, codexDirectives).text.trim() ? { selection } : null;
   });
-  const menuTarget = menu ? menu.data.selection ? "selection" : "block" : null;
+  const menuTarget = menu ? menu.data.selection ? "selection" : imageOnly ? "image" : "block" : null;
+  const fullWidthHighlight = menuTarget === "block" && gutter > 0 && lexBlock(text, false, codexDirectives)
+    .some((token) => replyTranslationCard(token) === "card");
+  const imageCwd = useContext(PathContext).cwd ?? null;
+  const loadImage = useRpc(imageRpc);
+  // Quote on an image block attaches the images it shows, as pasting them would.
+  const quoteImages = useMemo(() => imageOnly ? async () => {
+    const paths = replyImagePaths(text, codexDirectives);
+    const files = await Promise.all(paths.map((path) => readShownImage(loadImage, imageCwd, path)
+      .then((file) => file.dataUri ? dataUriFile(file.dataUri, path) : null)));
+    const ready = files.filter((file): file is File => file !== null);
+    return ready.length > 0 && pasteImagesIntoComposer(ready, rootRef.current as unknown as Element | null);
+  } : undefined, [imageOnly, text, codexDirectives, imageCwd, loadImage]);
+  const translateSlot = enabled && (!actionBelow || state.active) ? <View testID="reply-translation-slot" {...focusProps}
+    style={[{ opacity: showTranslateSlot ? 1 : 0 }, actionBelow ? { alignSelf: "flex-end", marginRight: -gutter } : !actionInProse && { position: "absolute", right: 0, top }]}
+    pointerEvents={showTranslateSlot ? "auto" : "none"}>
+    <InlineTranslateButton state={state} theme={theme} testID="reply-translate" timeline alignRight />
+  </View> : null;
   // The slot is positioned in the content's own box, so a status notice above
   // the content does not shift it, and that box spans the gutter so the slot
   // lands beside the text instead of over its last column.
-  return <View ref={rootRef} onPointerEnter={hoverProps.onHoverIn} onPointerLeave={hoverProps.onHoverOut} style={{ position: "relative" }}>
+  return <View ref={rootRef} onPointerEnter={hoverProps.onHoverIn} onPointerLeave={hoverProps.onHoverOut}
+    style={{ position: "relative", marginTop: hasReplyBoundary ? REPLY_BOUNDARY_GAP - HOST_ITEM_GAP : undefined }}>
     <View style={{ paddingRight: gutter }}><InlineTranslationNotice state={state} theme={theme} /></View>
     <View style={{ position: "relative", paddingRight: gutter }}>
       {/* The block the open menu acts on, tinted as a double-tapped block is on a phone. */}
       {menuTarget === "block" ? <View pointerEvents="none" testID="reply-block-menu-highlight"
-        style={{ position: "absolute", left: -BLOCK_MENU_HIGHLIGHT_OUTSET, right: gutter - BLOCK_MENU_HIGHLIGHT_OUTSET, top: gap + leadingRuleOffset - BLOCK_MENU_HIGHLIGHT_OUTSET, bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
-          borderRadius: radiusV2.block, backgroundColor: tokens.textSelection }} /> : null}
-      <View style={loading ? { opacity: 0.55 } : undefined}>{children}</View>
+        style={{ position: "absolute", left: -BLOCK_MENU_HIGHLIGHT_OUTSET, right: (fullWidthHighlight ? 0 : gutter) - BLOCK_MENU_HIGHLIGHT_OUTSET, top: gap + leadingRuleOffset - BLOCK_MENU_HIGHLIGHT_OUTSET, bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+          borderRadius: radiusV2.block, backgroundColor: tokens.blockSelection }} /> : null}
+      <View style={loading ? { opacity: 0.55 } : undefined}>{children(openingRuleMargin, gutter, actionInProse ? translateSlot : undefined)}</View>
       {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} markdown={text} codexDirectives={codexDirectives}
-        translation={enabled ? state : null} element={rootRef.current as unknown as Element | null} tokens={tokens} onClose={closeMenu} /> : null}
-      {enabled ? <View testID="reply-translation-slot" style={{ position: "absolute", right: 0, top, opacity: hovered || input.touch || state.active ? 1 : 0 }} pointerEvents={hovered || input.touch || state.active ? "auto" : "none"}>
-        <InlineTranslateButton state={state} theme={theme} testID="reply-translate" timeline alignRight />
-      </View> : null}
+        quoteImages={quoteImages} translation={enabled ? state : null} element={rootRef.current as unknown as Element | null} tokens={tokens} onClose={closeMenu} /> : null}
+      {actionInProse ? null : translateSlot}
     </View>
   </View>;
 }
@@ -630,14 +669,15 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
   const cwd = useAgent(agentId, (agent) => agent.cwd);
   const provider = useAgent(agentId, (agent) => agent.provider);
   const codex = useCodexProvider(provider);
-  const onRevealPath = useCallback((path: string) => {
-    revealWithSetting(revealPath, toast, cwd ?? "", path);
+  const onRevealPath = useCallback((path: string, onMissing?: () => void) => {
+    revealWithSetting(revealPath, toast, cwd ?? "", path, onMissing);
   }, [cwd, revealPath, toast]);
   const probe = probeCard("assistant", textItemKey("assistant", item.data.text), false);
   const hostSlotKey = useRef(`assistant:${agentId}:${timestamp.getTime()}:${item.data.blockIndex ?? "block"}`).current;
   const whole = useWholeReplyTranslation(replyTranslationKey(agentId, timestamp.getTime()));
   const wholeShown = whole?.active && whole.view?.status === "done";
   const shown = inline.active && inline.view?.status === "done" ? inline.view.result.translation : item.data.text;
+  const imagePaths = useMemo(() => item.data.imagePaths ?? replyImagePaths(shown, codex), [item.data.imagePaths, shown, codex]);
   if (wholeShown) return null;
   const codexDirectives = codex;
   return <View {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)} {...probe.viewProps}
@@ -645,10 +685,10 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
     {probe.node}
     <PreferenceSyncSlot />
     <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={item.data.phase === "streaming"}>
-      <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}><MarkdownView codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant}
-        compact={layout.compact} firstBlock={item.data.blockIndex === 0} onRevealPath={onRevealPath}
-        listContinuation={item.data.listContinuation}
-        probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} /></InlineReplyBlock>
+      <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
+        compact={layout.compact} firstBlock={item.data.blockIndex === 0} openingRuleMargin={openingRuleMargin} onRevealPath={onRevealPath}
+        listContinuation={item.data.listContinuation} imagePaths={imagePaths}
+        probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} />}</InlineReplyBlock>
     </SelectionTranslationScope>
     <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
   </View>;
@@ -696,8 +736,8 @@ function LiveAssistantMessageRenderer({
   // `compactReplySpacing` takes 12 of it back when a row is next, as a tool
   // row does. Above a prompt or another reply the 16 stays.
   const rootRef = useRef<View>(null);
-  useTimelineEntry(agentId, timestamp.getTime(), "reply", streaming ? undefined : `reply:${messageText}`, rootRef);
-  const rowBelow = useNextEntryIsRow(agentId, timestamp.getTime(), "reply");
+  useTimelineEntry(agentId, timestamp.getTime(), messageText.startsWith(CODEX_REPLY_BOUNDARY) ? "replyBoundary" : "reply", streaming ? undefined : `reply:${messageText}`, rootRef);
+  const rowBelow = useNextEntryIsRow(agentId, timestamp.getTime(), "reply", preferences.compactReplySpacing && !streaming, rootRef);
 
   // Job results, IRC relays and reminders arrive as replies because the host
   // files any unclaimed `custom` message under this item kind. They are not
@@ -712,6 +752,9 @@ function LiveAssistantMessageRenderer({
   // scrolled back, and rendered twice per chunk. The hook gets a constant then.
   const pacedText = useRevealedText(reveal ? item.data.text : "", reveal && streaming ? "streaming" : "complete");
   const revealed = reveal ? pacedText : item.data.text;
+  const imageSource = wholeTranslated ?? revealed;
+  const splitImagePaths = wholeTranslated === null ? item.data.imagePaths : undefined;
+  const imagePaths = useMemo(() => splitImagePaths ?? replyImagePaths(imageSource, codexDirectives), [splitImagePaths, imageSource, codexDirectives]);
 
   // A path in the prose reveals like a path in a tool card: one daemon RPC,
   // relative to the agent's directory.
@@ -719,8 +762,8 @@ function LiveAssistantMessageRenderer({
   const toast = useToast();
   const cwd = useAgent(agentId, (agent) => agent.cwd);
   const handleRevealPath = useCallback(
-    (path: string) => {
-      revealWithSetting(revealPath, toast, cwd ?? "", path);
+    (path: string, onMissing?: () => void) => {
+      revealWithSetting(revealPath, toast, cwd ?? "", path, onMissing);
     },
     [cwd, revealPath, toast],
   );
@@ -765,17 +808,21 @@ function LiveAssistantMessageRenderer({
         <SystemCard envelope={envelope} tokens={tokens} compact={layout.compact} />
       ) : (
         <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={streaming}>
-          {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}><MarkdownView codexDirectives={codexDirectives}
+          {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives}
             text={translated ?? revealed}
             firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0}
+            openingRuleMargin={openingRuleMargin}
+            replyGutter={replyGutter}
             listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}
             tokens={tokens}
             variant={preferences.markdownVariant}
             tone={warningReply ? "warning" : "default"}
             compact={layout.compact}
+            streaming={streaming}
             onRevealPath={handleRevealPath}
+            imagePaths={imagePaths}
             probeId={`assistant:${timestamp.getTime()}`}
-          /></InlineReplyBlock> : null}
+          />}</InlineReplyBlock> : null}
         </SelectionTranslationScope>
       )}
       {/* A split reply draws the card on the block that carries the whole text, as its footer does. */}
@@ -1037,7 +1084,7 @@ function LiveNoticeRendererBody({
     <View ref={rootRef} {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)} {...probe.viewProps}>
       {probe.node}
       <PreferenceSyncSlot />
-      <NoticeCallout data={noticeData} tokens={tokens} at={timestamp} compact={layout.compact} translationAgentId={agentId} />
+      <NoticeCallout timelineCard data={noticeData} tokens={tokens} at={timestamp} compact={layout.compact} translationAgentId={agentId} />
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
     </View>
   );

@@ -32,6 +32,7 @@ import { reuseNode, type NodeReuse } from "./reuse";
 import { blockSelectionText } from "./block-selection";
 import { ToolbarCopyButton } from "../../../ui/toolbar-button";
 import { space } from "../../theme-tokens";
+import { MarkdownProseCard } from "./prose-card";
 
 export interface BlockOptions {
   /** The first block of the message: a heading there takes no top margin. */
@@ -42,6 +43,7 @@ export interface BlockOptions {
   inQuote?: boolean;
   /** The open tail's parts as drawn last, for the parts a chunk left alone. */
   reuse?: NodeReuse;
+  openingRuleMargin?: number;
 }
 
 function optionSource(options: BlockOptions): string {
@@ -67,7 +69,8 @@ export function renderBlocks(
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
     const key = `${keyPrefix}.${index}`;
-    const blockOptions = { ...options, first };
+    const openingRuleMargin = out.length === 0 && token.type === "hr" ? options.openingRuleMargin : undefined;
+    const blockOptions = { ...options, first, openingRuleMargin };
     let node: React.ReactNode;
     if (!options.inQuote && !context.literalCodex && isOutputFile(token)) {
       // Output files in a row, blank lines between them, share one frame.
@@ -87,7 +90,7 @@ export function renderBlocks(
       node = reuseNode(
         options.reuse,
         key,
-        `${optionSource(blockOptions)}${token.type}:${token.raw}`,
+        `${optionSource(blockOptions)}${openingRuleMargin ?? 0}:${token.type}:${token.raw}`,
         () => token,
         () => renderBlock(token, context, key, blockOptions),
       );
@@ -127,13 +130,23 @@ function renderBlock(
     const insight = generic as unknown as InsightToken;
     const insightContext = {
       ...context,
+      replyGutter: undefined,
       styles: { ...styles, listBlock: styles.insightList },
     };
+    if (context.replyGutter !== undefined) {
+      return <MarkdownProseCard key={key} title="Insight" source={insight.text.trim()} copyLabel="Copy section"
+        tokens={context.tokens} streaming={options.open && !insight.closed}>
+        {(translation) => <View style={{ gap: metrics.blockGap }}>{renderBlocks(
+          translation === undefined ? insight.tokens : lexBlock(translation, false, false),
+          insightContext, `${key}i`, { ...options, first: true, open: options.open && !insight.closed },
+        )}</View>}
+      </MarkdownProseCard>;
+    }
     return (
       <View key={key} style={styles.insight}>
         <View style={styles.insightHeader}>
           <MarkdownProse context={context} style={styles.insightTitle} text="Insight" />
-          <CopyButton text={insight.text.trim()} tokens={context.tokens} label="Copy section" />
+          <CopyButton timelineAction text={insight.text.trim()} tokens={context.tokens} label="Copy section" />
         </View>
         <View style={styles.insightBody}>
           {renderBlocks(insight.tokens, insightContext, `${key}i`, {
@@ -219,7 +232,7 @@ function renderBlock(
       return <CodeBlock key={key} token={token} context={context} open={options.open} />;
 
     case "hr":
-      return <View key={key} style={styles.rule} />;
+      return <View key={key} style={options.openingRuleMargin ? [styles.rule, { marginBottom: options.openingRuleMargin }] : styles.rule} />;
 
     case "table":
       return (
@@ -251,7 +264,7 @@ function QuoteBlock({ token, context, prefix, options }: {
       {renderBlocks(token.tokens, { ...context, literalCodex: true }, prefix, { ...options, first: false, inQuote: true })}
     </View>
     <View style={{ flexDirection: "row", flexShrink: 0 }}>
-      <ToolbarCopyButton text={text} label="Copy quote" tokens={context.tokens} align="end" />
+      <ToolbarCopyButton timelineAction text={text} label="Copy quote" tokens={context.tokens} align="end" />
     </View>
   </View>;
 }

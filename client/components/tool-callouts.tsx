@@ -1,4 +1,5 @@
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { timelineCardSurface } from "../ui/timeline-card";
 import { Platform, View, Text, Pressable, StyleSheet } from "react-native";
 import type { TextStyle, ViewStyle } from "react-native";
 import { Glyph } from "./glyph";
@@ -7,6 +8,7 @@ import { radiusV2, space } from "./theme-tokens";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { HubCallout } from "./hub-callout";
 import { PaseoToolCallout, AgentStatusView } from "./paseo-tool-callouts";
+import { isCursorPlanTitle } from "../tools/timeline-level";
 import { SubAgentView } from "./agent-operation-views";
 import { AgentRowTarget, useAgentRowTarget } from "./agent-row-target";
 import { permissionBorder } from "./agent-card-content";
@@ -23,7 +25,8 @@ import type { ImageFile } from "../image-file";
 import { selectableSurface, unselectable } from "./selection";
 import { selectionCodeText, selectionSurface } from "./selection-actions";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon, RowPaletteContext, RowText } from "../ui/disclosure-header";
+import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon, RowPaletteContext, RowText, TIMELINE_CARD_ACTION_SLOTS } from "../ui/disclosure-header";
+import { CopyOverflowMenu, foldCopies } from "../details/chrome/copy-overflow";
 import { STICKY_SUPPORTED, StickyCard } from "../ui/sticky-header";
 import { DetailsStickyCard, DetailsStickySourceContext, StickyStepContext, type StickyStepHandle } from "../details/sticky-step";
 import { useScrollAnchor } from "../ui/scroll-anchor";
@@ -32,10 +35,12 @@ import { RunningDot } from "../ui/running-dot";
 import { exitMark, parseExitMeta } from "../ui/exit-mark";
 import { useCopy } from "../ui/use-copy";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
-import { AlwaysWrapPreview, HoverPreviewBody, HoverPreviewHeader } from "../ui/hover-preview";
+import { AlwaysWrapPreview, HoverPreviewBody, HoverPreviewHeader, PreviewActionsContext, PreviewChromeContext } from "../ui/hover-preview";
 import { ToolPager } from "../ui/tool-pager";
 import { readUserQuestions } from "../tools/user-questions";
 import { UserQuestions } from "./user-questions";
+import { readStepList } from "../tools/step-list";
+import { StepListView } from "./step-list-view";
 import { PreviewLines } from "../ui/preview-lines";
 import { CommandBand, PreviewPath } from "../ui/command-band";
 import { CommandFontProbe } from "../debug/font-probe";
@@ -54,14 +59,16 @@ import { toolHasDetail } from "../tools/detail";
 import { mcpServiceIcon } from "../tools/mcp-service-icon";
 import { commandIcon } from "../tools/command-icon";
 import { BlockPlacementContext, DetailsShellContext, type CopyItem } from "../details/contracts";
-import { InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState } from "../translation/inline";
-import { TranslationGroup, translationGroupState } from "../translation/group";
-import { toolTranslationTargets, translatedTool, type ToolTranslationTarget } from "../translation/tool-preview";
+import { previewsAsText, useFilePreview } from "../details/file-preview";
+import { inlineTranslationLoading, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState, useInlineTranslation } from "../translation/inline";
+import { translationGroupState, type TranslationFields } from "../translation/group";
+import { toolTitleTranslationText, toolTranslationTargets, translatedTool, translatedToolTitle, type ToolTranslationTarget } from "../translation/tool-preview";
+import { translationOffered, useTranslationSettingsState } from "../translation/settings-store";
 import { useZoomedTokens } from "../ui/text-zoom";
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { useHostLanguageVersion } from "../i18n/host-language";
 import { useEnhancerPreferences } from "../preferences";
-import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
+import { bindSelectionScopeElement, selectionScopeDataSet, selectionViewLoading, SelectionTranslationContext } from "../translation/selection";
 import { selectionColorProps } from "./text-selection";
 import { Favicon, FaviconStack, OpenLinkButton, WebLinkTarget, WebResultRow } from "./web-favicon";
 import { distinctHosts, parseWebLink } from "../tools/web-link";
@@ -113,6 +120,7 @@ export function toolIconName(tool: ToolKind): string {
 export function toolCallIconName(call: ToolCallView): string {
   if (call.activity) return call.activity.icon;
   if (readUserQuestions(call)) return "MessageCircleQuestion";
+  if (readStepList(call)) return "ListChecks";
   // An explicit MCP name identifies its service even without a typed MCP body.
   const mcp = call.mcp ?? (call.name?.startsWith("mcp__") ? readMcpName(call.name, "", undefined) : undefined);
   const shell = call.tool === "bash" || call.tool === "shell";
@@ -151,6 +159,7 @@ function diffCountSpans(entry: string): React.ReactNode {
 }
 
 interface ToolCalloutProps {
+  timelineCard?: boolean;
   data: ToolCallView;
   /** The call's name across remounts (its disclosure key), for its preview. */
   previewKey?: string;
@@ -185,16 +194,22 @@ interface ToolCalloutProps {
 /**
  * One tool call (plan §3.3, BC-01).
  *
- * Collapsed it is a bare single row — `[status] Verb target … meta ›` — with
- * no frame and no fill, so consecutive calls read as a compact list. Expanded
- * it gains a 1px border on `surface0` and the body below a subtle divider.
- * The body is mounted only while expanded. The only looping animation is the
- * `RunningDot`, and only while the call runs.
+ * Collapsed it is a single disclosure header. An expanded timeline card
+ * shares one surface between that header and the body. The body is mounted
+ * only while expanded. The running dot animates only while the call runs.
  *
  * A failure adds one danger-coloured line under the header with the first
  * line of the error, so it can be read without opening the card.
  */
-export function ToolCallout({
+export function ToolCallout(props: ToolCalloutProps) {
+  const scope = useContext(SelectionTranslationContext);
+  const agentId = props.timelineCard && !props.groupCalls ? scope?.agentId : undefined;
+  const translations = useToolTranslations(props.data, agentId, true);
+  return <ToolCalloutContent {...props} translations={translations} />;
+}
+
+function ToolCalloutContent({
+  timelineCard = false,
   data,
   previewKey,
   groupCalls,
@@ -207,7 +222,8 @@ export function ToolCallout({
   onRevealPath,
   imageFile,
   requestImage,
-}: ToolCalloutProps) {
+  translations,
+}: ToolCalloutProps & { translations?: TranslationFields }) {
   const placement = useContext(BlockPlacementContext);
   // A work step in the details panel pins its opened row under the toolbar.
   const stickyStep = useContext(StickyStepContext);
@@ -222,11 +238,13 @@ export function ToolCallout({
     return () => bindSelectionScopeElement(node, null);
   }, [selectionScope]);
   const [localExpanded, setLocalExpanded] = useState(defaultExpanded);
+  const planTitle = (data.name?.toLowerCase() === "other" ? data.label : data.name)?.trim();
+  const cursorPlan = isCursorPlanTitle(planTitle) && !groupCalls;
   // A body that would only repeat the row is never shown, whatever the store says.
   const budget = compact ? DISCLOSURE_HEADER.targetBudget.compact : DISCLOSURE_HEADER.targetBudget.desktop;
   const hasDetail = useMemo(
-    () => (groupCalls ?? [data]).some((call) => toolHasDetail(call, budget)),
-    [data, groupCalls, budget],
+    () => (cursorPlan && Boolean(data.text)) || (groupCalls ?? [data]).some((call) => toolHasDetail(call, budget)),
+    [cursorPlan, data, groupCalls, budget],
   );
   const expanded = hasDetail && (controlledExpanded ?? localExpanded);
   const setExpanded = onExpandedChange ?? setLocalExpanded;
@@ -243,7 +261,7 @@ export function ToolCallout({
   const { language } = useEnhancerPreferences();
   useHostLanguageVersion();
   const compaction = data.name === "compaction" && data.tool === "activity";
-  const verb = summary.agent || data.tool === "activity" ? toolbarLabel(summary.verb, language) : summary.verb;
+  const verb = cursorPlan ? planTitle : summary.agent || data.tool === "activity" || summary.translateVerb ? toolbarLabel(summary.verb, language) : summary.verb;
   const summaryMeta = compaction ? summary.meta.map((entry) => toolbarLabel(entry, language)) : summary.meta;
   const iconName = useMemo(() => toolCallIconName(data), [data]);
   const agentTarget = useAgentRowTarget(summary);
@@ -288,28 +306,6 @@ export function ToolCallout({
       color={agentTone ?? (failed ? tokens.danger : summary.iconTone === "success" ? tokens.success : undefined)} />
   );
 
-  const target =
-    summary.agent ? (
-      <AgentRowTarget summary={summary} tokens={tokens} />
-    ) : webQuery ? (
-      <WebLinkTarget href={webQuery} tokens={tokens} budget={budget}
-        fontSize={tokens.typography.block.target.size} lineHeight={tokens.typography.block.target.lineHeight} />
-    ) : summary.targetIsPath && summary.target ? (
-      <PathText
-        path={summary.target}
-        tokens={tokens}
-        compact={compact}
-        copyOnHover={false}
-        fit={!groupCalls}
-        grow={!groupCalls}
-        style={{
-          fontSize: tokens.typography.block.target.size,
-          lineHeight: tokens.typography.block.target.lineHeight,
-        }}
-      />
-    ) : (
-      summary.target
-    );
   const meta = (provider ? [] : summaryMeta).map((entry) => {
     const exitCode = parseExitMeta(entry);
     const shown = exitCode === undefined ? diffCountSpans(entry) : exitMark(exitCode);
@@ -324,8 +320,37 @@ export function ToolCallout({
     <FaviconStack hosts={webHosts} tokens={tokens} />
   ) : undefined;
 
-  // Mounted only while the row shows its actions, so the plan is built then.
-  const actions = <ToolCopyButtons call={data} resolvePath={resolvePath} tokens={tokens} />;
+  // Keep the copy slots in the row so showing them does not move the metadata.
+  const translationEnabled = translationOffered(useTranslationSettingsState());
+  const titleAction = translationEnabled ? translations?.title : undefined;
+  const translate = translations && translationEnabled && !titleAction ? translationGroupState(translations) : undefined;
+  const translatedTitle = translatedToolField(titleAction);
+  const displayTarget = translatedTitle ? summarizeTool(translatedToolTitle(data, translatedTitle)).target : summary.target;
+  const translationAction = titleAction ?? (translate && hasDetail ? {
+    ...translate,
+    toggle: () => {
+      if (!expanded && !translate.active) setExpanded(true);
+      translate.toggle();
+    },
+  } : undefined);
+  const bodyData = translations && translationEnabled ? translatedTool(data, {
+    prompt: translatedToolField(translations.prompt),
+    result: translatedToolField(translations.result),
+  }) : data;
+  const copies = useMemo(() => previewCopyActions(toolCopyPlan(data, resolvePath)), [data, resolvePath]);
+  const actionCount = copies.length + Number(Boolean(translationAction));
+  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const { shown, folded } = timelineCard && actionCount > TIMELINE_CARD_ACTION_SLOTS
+    ? foldCopies(copies, TIMELINE_CARD_ACTION_SLOTS - Number(Boolean(translationAction))) : { shown: copies, folded: [] };
+  const overflowItems = folded.map(({ id, label, text }) => ({
+    label, icon: COPY_ICON[id], text, copy: () => void copy(text, { feedback: "toast", label }),
+  }));
+  const actionsOnTouch = Boolean(translationAction);
+  const actions = actionCount ? <>
+    <CopyButtons actions={shown} tokens={tokens} />
+    {overflowItems.length ? <CopyOverflowMenu timeline items={overflowItems} tokens={tokens} onOpenChange={setCopyMenuOpen} /> : null}
+    {translationAction ? <InlineTranslateButtonWithTokens state={translationAction} tokens={tokens} testID="tool-card-translate" timeline /> : null}
+  </> : undefined;
 
   // A read of an image is drawn as the picture, which has no lines to wrap.
   const drawsImage =
@@ -374,15 +399,39 @@ export function ToolCallout({
     />
   ) : null;
 
-  // No frame (S7 design spec §3.1): the row, then — only when there is one —
-  // the error line, the copy menu and the opened body as its siblings. A
-  // collapsed call is the row alone, and the row keeps its place in the tree
-  // when the body opens, so hover and press state survive the toggle.
+  const fileRow = Boolean(summary.targetIsPath && (data.tool === "read" || data.tool === "write" || data.tool === "edit"));
+  const TargetPath = fileRow ? FileTitlePath : PathText;
+  const target =
+    summary.agent ? (
+      <AgentRowTarget summary={summary} tokens={tokens} />
+    ) : webQuery ? (
+      <WebLinkTarget href={webQuery} tokens={tokens} budget={budget}
+        fontSize={tokens.typography.block.target.size} lineHeight={tokens.typography.block.target.lineHeight} />
+    ) : summary.targetIsPath && summary.target ? (
+      <TargetPath
+        path={summary.target}
+        onOpen={drawsImage ? () => { openViewer(); return true; } : undefined}
+        tokens={tokens}
+        compact={compact}
+        copyOnHover={false}
+        fit={!groupCalls}
+        grow={!groupCalls}
+        style={{
+          fontSize: tokens.typography.block.target.size,
+          lineHeight: tokens.typography.block.target.lineHeight,
+        }}
+      />
+    ) : (
+      displayTarget
+    );
+  // The error line, copy menu and opened body are siblings of the header.
   const header = (
     <DisclosureHeader
       expanded={expanded}
       onToggle={onToggle}
+      expandOnBodyPress={fileRow && !drawsImage && !groupCalls && Boolean(filePath && previewsAsText(filePath))}
       scrollAnchor={scrollAnchor}
+      card={timelineCard}
       tokens={tokens}
       compact={compact}
       leading={leading}
@@ -392,7 +441,8 @@ export function ToolCallout({
       icon={statusIcon}
       iconIsStatus={running || failed}
       verb={verb}
-      keepVerb={Boolean(summary.agent)}
+      fitVerb={cursorPlan && Boolean(summary.target)}
+      keepVerb={Boolean(summary.agent || cursorPlan)}
       verbColor={agentStateColor}
       metaFont={summary.agent ? "ui" : "mono"}
       target={target}
@@ -401,13 +451,15 @@ export function ToolCallout({
       meta={meta}
       metaLead={metaLead}
       actions={actions}
+      actionsOnTouch={actionsOnTouch}
+      actionsActive={inlineTranslationLoading(translationAction) || copyMenuOpen}
       onLongPress={viewsImage ? openViewer : capabilities.touch ? onLongPress : undefined}
-      accessibilityLabel={[verb, summary.target, ...summaryMeta].filter(Boolean).join(" ")}
+      accessibilityLabel={[verb, displayTarget, ...summaryMeta].filter(Boolean).join(" ")}
       onPreviewOpen={requestImage}
       previewWraps={!drawsImage}
       pressPreview={!viewsImage}
       previewKey={previewKey}
-      detailsTitle={{ text: summary.agent ? [verb, agentTarget.text].filter(Boolean).join(" · ")
+      detailsTitle={{ text: cursorPlan ? verb : summary.agent ? [verb, agentTarget.text].filter(Boolean).join(" · ")
         : groupCalls ? [summary.verb, summary.targetIsPath && summary.target ? shortenHome(summary.target, pathContext.home) : summary.target].filter(Boolean).join(" ")
         : data.shell?.command || data.command || (summary.targetIsPath && data.filePath ? shortenHome(data.filePath, pathContext.home) : undefined) || summary.target || verb,
         mono: !summary.agent && Boolean(summary.targetIsPath || data.command || data.shell?.command) }}
@@ -429,19 +481,24 @@ export function ToolCallout({
       )}
     />
   );
+  const titleTranslationNotice = titleAction?.active
+    ? <InlineTranslationNoticeWithTokens state={titleAction} tokens={tokens} /> : null;
   const startsWithCommand = !groupCalls && (data.tool === "bash" || data.tool === "shell" || data.tool === "git")
     && Boolean(data.shell?.command || data.command);
   const body = expanded ? (
-    <FadeIn style={[styles.body, leading && !sideWorkStep && { marginLeft: leading.width }, { backgroundColor: tokens.row.outputBg },
+    <FadeIn style={[styles.body, leading && !sideWorkStep && { marginLeft: leading.width }, !timelineCard && { backgroundColor: tokens.row.outputBg },
       summary.tone === "warning" && { borderWidth: 1, borderColor: permissionBorder(tokens) }]}>
       <View ref={scopeData ? bindSelectionScope : undefined}
         {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : selectionSurface)} style={[styles.bodyInner, startsWithCommand && styles.commandBodyInner, sideWorkStep && !readUserQuestions(data) && { paddingHorizontal: 0 }]}>
+        {titleTranslationNotice}
+        {translate ? <InlineTranslationNoticeWithTokens state={translate} tokens={tokens} /> : null}
         {groupCalls ? (
           <GroupedToolDetails calls={groupCalls} tokens={tokens} compact={compact} imageFile={imageFile}
             revealFile={revealFile} displayPath={displayPath} />
         ) : (
           <ToolBody
-            data={data}
+            data={bodyData}
+            questionTranslationAgentId={timelineCard ? selectionScope?.agentId : undefined}
             tokens={tokens}
             compact={compact}
             imageFile={imageFile}
@@ -465,18 +522,23 @@ export function ToolCallout({
 
   // An opened card on a host with the sticky header API pins its row while it
   // scrolls past (S6). Collapsed rows never reach the hook.
+  const Frame = timelineCard ? View : React.Fragment;
+  const frameProps = timelineCard ? { style: timelineCardSurface(tokens) } : {};
   if (expanded && STICKY_SUPPORTED) {
     return (
-      <StickyCard tokens={tokens} compact={compact} header={header}>
-        {viewer}
-        {body}
-      </StickyCard>
+      <Frame {...frameProps}>
+        <StickyCard tokens={tokens} compact={compact} card={timelineCard} header={header}>
+          {viewer}
+          {body}
+        </StickyCard>
+      </Frame>
     );
   }
 
   return (
-    <>
+    <Frame {...frameProps}>
       {header}
+      {!expanded ? titleTranslationNotice : null}
       {viewer}
       {summary.errorLine && !expanded ? (
         <Text
@@ -499,8 +561,15 @@ export function ToolCallout({
         </Text>
       ) : null}
       {body}
-    </>
+    </Frame>
   );
+}
+
+/** The look of text whose translation is on its way (`live-renderers.tsx` dims a block the same). */
+const TRANSLATING = { opacity: 0.55 };
+
+function translatedToolField(state: InlineTranslationState | undefined): string | undefined {
+  return state?.active && state.view?.status === "done" ? state.view.result.translation : undefined;
 }
 
 /**
@@ -558,13 +627,26 @@ type PreviewContentProps = Omit<ToolBodyProps, "preview"> & {
 type PreviewTranslations = Partial<Record<ToolTranslationTarget["id"], InlineTranslationState>>;
 
 export function ToolPreviewContent(props: PreviewContentProps) {
-  const targets = toolTranslationTargets(props.data);
-  return <TranslationGroup key={props.data.callId ?? props.data.id} agentId={props.translationAgentId} fields={targets}>
-    {(translations) => <ToolPreviewContentInner {...props} translations={translations} />}
-  </TranslationGroup>;
+  return <ToolPreviewContentInner key={props.data.callId ?? props.data.id} {...props} />;
 }
 
-function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager, translations, translationAgentId, ...rest }: PreviewContentProps & { translations: PreviewTranslations }) {
+function useToolTranslations(data: ToolCallView, agentId: string | undefined, includeTitle = false): TranslationFields {
+  const targets = agentId ? toolTranslationTargets(data) : [];
+  const prompt = targets.find(({ id }) => id === "prompt");
+  const result = targets.find(({ id }) => id === "result");
+  const title = agentId && includeTitle ? toolTitleTranslationText(data) : "";
+  const promptState = useInlineTranslation({ agentId, kind: prompt?.kind ?? "user_message",
+    text: prompt?.text ?? "", streaming: prompt?.streaming ?? false });
+  const displayedField = useInlineTranslation(title
+    ? { agentId, kind: "tool_output", text: title, streaming: false }
+    : { agentId, kind: result?.kind ?? "tool_output", text: result?.text ?? "", streaming: result?.streaming ?? false });
+  if (title) return { title: displayedField };
+  return { ...(prompt ? { prompt: promptState } : null), ...(result ? { result: displayedField } : null) };
+}
+
+function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager, translationAgentId, ...rest }: PreviewContentProps) {
+  const fields = useToolTranslations(data, translationAgentId);
+  const translations = translationOffered(useTranslationSettingsState()) ? fields : {};
   const { tokens, imageFile } = rest;
   const [raw, setRaw] = useState(false);
   const createAgent = data.tool === "paseo" && data.paseo?.tool === "create_agent" && Boolean(data.paseo.createAgent);
@@ -578,6 +660,9 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
     if (state?.active && state.view?.status === "done") values[id] = state.view.result.translation;
   }
   const bodyData = translatedTool(data, values);
+  // While a translation runs the text it will replace steps back, as a block's does.
+  const group = raw ? undefined : translationGroupState(translations);
+  const translating = Boolean(group?.active && selectionViewLoading(group.view));
   const questions = useMemo(() => readUserQuestions(data), [data]);
   if (questions) {
     return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={translationAgentId}
@@ -587,6 +672,13 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
       {data.error ? <PreviewError text={data.error} tokens={tokens} /> : null}
     </UserQuestions>;
   }
+  const steps = readStepList(data);
+  if (steps) {
+    return <StepListView key={data.callId ?? data.id} steps={steps} tokens={tokens} compact={rest.compact} running={streaming}
+      translationAgentId={translationAgentId} rawBody={<ToolBody data={data} {...rest} preview raw />}
+      renderHeader={(controls) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        title={data.name ?? "Steps"} streaming={streaming} pager={controls} fitControls />} />;
+  }
   const content = (
     <>
       <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens} translations={raw ? {} : translations} streaming={streaming} fitControls={agentTool || subAgent || Boolean(data.agentStatus)}
@@ -595,13 +687,15 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
         meta={drawsImage ? <ImageMeta file={imageFile ?? null} tokens={tokens} /> : undefined} />
       <HoverPreviewBody key={markdown && !raw ? "markdown" : "raw"} streaming={streaming}>
         {!raw && Object.entries(translations).map(([id, state]) => state ? <InlineTranslationNoticeWithTokens key={id} state={state} tokens={tokens} /> : null)}
-        {data.filePath ? <PreviewPath path={resolvePath(data.filePath)} tokens={tokens} /> : null}
+        <View testID="tool-preview-content" style={[styles.contentColumn, translating && TRANSLATING]}>
+        {data.filePath ? <ToolPreviewPath path={resolvePath(data.filePath)} tokens={tokens} /> : null}
         {data.agentStatus ? <AgentStatusView data={(raw ? data : bodyData).agentStatus!} tokens={tokens} raw={raw} compact={rest.compact} translationAgentId={translationAgentId} /> :
           subAgent ? <SubAgentView data={raw ? data : bodyData} tokens={tokens} raw={raw} compact={rest.compact} /> :
           agentTool ? <PaseoToolCallout data={(raw ? data : bodyData).paseo!} tokens={tokens} raw={raw} compact={rest.compact} error={data.error} translationAgentId={translationAgentId} /> :
           markdown && !raw ? <MarkdownView text={data.code!} tokens={tokens} variant="document"
           streaming={streaming} size={blockProseBase(tokens.typography)} /> : <ToolBody data={bodyData} {...rest} preview />}
         {data.error && !drawsOwnError(data) ? <PreviewError text={data.error} tokens={tokens} quiet={data.rejected} /> : null}
+        </View>
       </HoverPreviewBody>
     </>
   );
@@ -630,11 +724,29 @@ function GroupedPreview({ calls, resolvePath, path, onViewImage, ...rest }: Grou
         pager={<ToolPager index={index} count={calls.length} onChange={setIndex} tokens={tokens} />}
         meta={drawsImage ? <ImageMeta file={imageFile ?? null} tokens={tokens} /> : undefined} />
       <HoverPreviewBody streaming={streaming}>
-        {path ? <PreviewPath path={path} tokens={tokens} /> : null}
+        {path ? <ToolPreviewPath path={path} tokens={tokens} /> : null}
         <GroupedCallBody key={calls[index]!.callId} call={calls[index]!} {...rest} preview onViewImage={onViewImage} />
       </HoverPreviewBody>
     </>
   );
+}
+
+function FileTitlePath(props: React.ComponentProps<typeof PathText>) {
+  const { tokens, path } = props;
+  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } }, path);
+  const { copy } = useCopy();
+  const openFile = open ? (absolutePath: string) => open(absolutePath, () => void copy(path, { feedback: "toast" })) : undefined;
+  return <PathText {...props} onOpen={props.onOpen ?? openFile} />;
+}
+
+function ToolPreviewPath({ path, tokens }: { path: string; tokens: ExtendedThemeTokens }) {
+  const preview = useContext(PreviewActionsContext);
+  const chrome = useContext(PreviewChromeContext);
+  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } }, path);
+  const onOpen = open ? () => {
+    if (open(path) && chrome === "hover") preview?.close();
+  } : undefined;
+  return <PreviewPath path={path} tokens={tokens} onOpen={onOpen} />;
 }
 
 /**
@@ -748,6 +860,10 @@ function ToolCopyButtons({ call, resolvePath, tokens }: {
   tokens: ExtendedThemeTokens;
 }) {
   const actions = useMemo(() => previewCopyActions(toolCopyPlan(call, resolvePath)), [call, resolvePath]);
+  return <CopyButtons actions={actions} tokens={tokens} />;
+}
+
+function CopyButtons({ actions, tokens }: { actions: CopyAction[]; tokens: ExtendedThemeTokens }) {
   return (
     <>
       {actions.map((action) => (
@@ -867,11 +983,14 @@ const styles = StyleSheet.create({
     ...selectableSurface,
   },
   commandBodyInner: { paddingTop: 0 },
+  // Holds a preview's parts so a running translation dims them together; spaced as the body is.
+  contentColumn: { gap: space.sm },
 });
 
 /* ------------------------------------------------------------------ bodies */
 
 interface ToolBodyProps {
+  questionTranslationAgentId?: string;
   data: ToolCallView;
   tokens: ExtendedThemeTokens;
   compact: boolean;
@@ -904,20 +1023,25 @@ function CodeHeaderPath({
   tokens,
   compact,
   onReveal,
+  hoverPreview,
 }: {
   path: string;
   suffix?: string;
   tokens: ExtendedThemeTokens;
   compact: boolean;
   onReveal?: () => void;
+  hoverPreview?: boolean;
 }) {
+  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } });
   return (
     <View style={codeHeaderStyles.row}>
       <PathText
         path={path}
         tokens={tokens}
         compact={compact}
+        hoverPreview={hoverPreview}
         onReveal={onReveal ? () => onReveal() : undefined}
+        onOpen={open ?? undefined}
         style={{ fontSize: tokens.typography.block.meta.size }}
       />
       {suffix ? (
@@ -973,7 +1097,7 @@ function PreviewError({ text, tokens, quiet }: { text: string; tokens: ExtendedT
   return <PreviewLines text={text} lines={lines} style={style} tokens={tokens} />;
 }
 
-function ToolBody({ data, tokens: given, compact, imageFile, revealFile, displayPath, preview = false, raw = false, onViewImage }: ToolBodyProps) {
+function ToolBody({ data, tokens: given, compact, imageFile, revealFile, displayPath, preview = false, raw = false, onViewImage, questionTranslationAgentId }: ToolBodyProps) {
   // In the phone drawer, its pinch zoom: the styles and every child below read these.
   const tokens = useZoomedTokens(given);
   const styles = useBodyStyles(tokens, compact);
@@ -982,7 +1106,13 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
   if (data.tool === "sub_agent" && data.subAgent) return <SubAgentView data={data} tokens={tokens} compact={compact} raw={raw} />;
   if (data.agentStatus) return <AgentStatusView data={data.agentStatus} tokens={tokens} compact={compact} raw={raw} />;
   if (questions) {
-    return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens}
+    return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={questionTranslationAgentId}
+      rawBody={<ToolBody data={data} tokens={tokens} compact={compact} preview={preview} raw />} />;
+  }
+  const steps = raw ? undefined : readStepList(data);
+  if (steps) {
+    return <StepListView key={data.callId ?? data.id} steps={steps} tokens={tokens} compact={compact}
+      translationAgentId={questionTranslationAgentId}
       rawBody={<ToolBody data={data} tokens={tokens} compact={compact} preview={preview} raw />} />;
   }
   if (raw && data.questionData) {
@@ -1092,14 +1222,17 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
       {data.tool === "mcp" && data.mcp && (
         <View style={styles.section}>
           {data.mcp.transport ? <Text style={styles.sectionTitle}>{data.mcp.transport}</Text> : null}
-          <Text style={styles.sectionTitle}>Input parameters</Text>
-          <SyntaxHighlightBlock
-            bare
-            code={JSON.stringify(data.mcp.arguments, null, 2)}
-            language="json"
-            tokens={tokens}
-            compact
-          />
+          {/* No arguments reported (Antigravity sends none): no empty `{}` block. */}
+          {Object.keys(data.mcp.arguments ?? {}).length > 0 ? <>
+            <Text style={styles.sectionTitle}>Input parameters</Text>
+            <SyntaxHighlightBlock
+              bare
+              code={JSON.stringify(data.mcp.arguments, null, 2)}
+              language="json"
+              tokens={tokens}
+              compact
+            />
+          </> : null}
           {data.mcp.result !== undefined && (
             <>
               <Text style={styles.sectionTitle}>Response</Text>
@@ -1161,7 +1294,7 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
           filename={displayPath}
           filenameNode={
             data.filePath ? (
-              <CodeHeaderPath path={data.filePath} tokens={tokens} compact={compact} onReveal={revealFile} />
+              <CodeHeaderPath path={data.filePath} tokens={tokens} compact={compact} onReveal={revealFile} hoverPreview={false} />
             ) : undefined
           }
           tokens={tokens}

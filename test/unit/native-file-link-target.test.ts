@@ -32,8 +32,8 @@ describe("native file link targets", () => {
       { gfm: true },
     ));
     expect(source.links).toEqual([
-      { kind: "file", target: "docs/My Plan.md#L42", href: "docs/My%20Plan.md#L42" },
-      { kind: "file", target: "README", href: "README" },
+      { kind: "file", target: "docs/My Plan.md#L42", href: "docs/My%20Plan.md#L42", copyLabel: "report" },
+      { kind: "file", target: "README", href: "README", copyLabel: "README" },
       { kind: "url", target: "https://example.com" },
     ]);
   });

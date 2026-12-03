@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cardTitle, forgetPaneTitles, LINK_CARD, linkCardText, onCardTitle, placeLinkCard, titleKey } from "../../client/components/link-card-model";
+import { shortenHome } from "../../client/paths/format-path";
+import { cardTitle, forgetPaneTitles, LINK_CARD, fileLinkCardTarget, fileLinkCardText, linkCardText, linkFragmentIndex, onCardTitle, placeLinkCard, titleKey } from "../../client/components/link-card-model";
 
 // Each test asks for titles in its own pane, so no cache carries over.
 let serial = 0;
@@ -9,6 +10,17 @@ const view = { width: 1280, height: 800 };
 const card = { width: 340, height: 96 };
 
 describe("link card placement", () => {
+  it("anchors to the hovered fragment of a wrapped link and the first for keyboard focus", () => {
+    const lines = [
+      { left: 850, right: 910, top: 400, bottom: 420 },
+      { left: 30, right: 150, top: 426, bottom: 446 },
+    ];
+    expect(linkFragmentIndex(lines, { clientX: 870, clientY: 410 })).toBe(0);
+    expect(linkFragmentIndex(lines, { clientX: 60, clientY: 430 })).toBe(1);
+    expect(linkFragmentIndex(lines)).toBe(0);
+    expect(linkFragmentIndex(lines, { clientX: 60, clientY: 415 }, 1)).toBe(1);
+  });
+
   it("sits under the link, lined up a little left of it", () => {
     expect(placeLinkCard({ left: 300, top: 400, right: 420, bottom: 424 }, card, view))
       .toEqual({ left: 300 - LINK_CARD.lead, top: 424 + LINK_CARD.gap, above: false });
@@ -27,6 +39,24 @@ describe("link card placement", () => {
 });
 
 describe("link card text and titles", () => {
+  it("keeps filesystem characters and the parent root intact", () => {
+    expect(fileLinkCardText("file:/app #1.apk")).toEqual({
+      name: "app #1.apk", directory: "/", path: "/app #1.apk",
+    });
+    expect(fileLinkCardText("file:C:/app.apk")).toEqual({
+      name: "app.apk", directory: "C:/", path: "C:/app.apk",
+    });
+    expect(fileLinkCardTarget("~/build/app.apk", "/home/alice")).toBe("file:/home/alice/build/app.apk");
+    expect(fileLinkCardTarget("build/app.apk")).toBeNull();
+    expect(fileLinkCardText("https://example.com/app.apk")).toBeNull();
+  });
+
+  it("abbreviates the daemon home at a directory boundary for display", () => {
+    const home = "/home/alice";
+    expect(shortenHome("/home/alice/docs/page.html", home)).toBe("~/docs/page.html");
+    expect(shortenHome("/home/alice-other/docs/page.html", home)).toBe("/home/alice-other/docs/page.html");
+  });
+
   it("splits a web address into site and path", () => {
     expect(linkCardText("https://www.linear.app/rrd/issue/RRD-1?x=1")).toEqual({ host: "linear.app", path: "/rrd/issue/RRD-1?x=1" });
     expect(linkCardText("https://github.com")).toEqual({ host: "github.com", path: "/" });

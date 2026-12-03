@@ -16,10 +16,10 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useRpc: () => () => Promise.resolve(null), usePaseo: () => ({}),
   useSettings: () => ({ status: "loading" }),
 }));
-import { PathContext } from "../../client/ui/path-text";
+import { PathContext, PathText } from "../../client/ui/path-text";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
 import { ToolCallout, ToolPreviewContent } from "../../client/components/tool-callouts";
-import { ReasoningCard } from "../../client/components/reasoning-trace";
+import { ReasoningCard, ReasoningSections } from "../../client/components/reasoning-trace";
 import { DisclosureHeader, RowIcon } from "../../client/ui/disclosure-header";
 import { AlwaysWrapPreview, HoverPreviewHeader, PreviewPanelSample } from "../../client/ui/hover-preview";
 import { ToolbarButton } from "../../client/ui/toolbar-button";
@@ -428,6 +428,28 @@ describe("full hover preview content", () => {
     act(() => header.unmount());
   });
 
+  it.each([false, true])("folds a measured reasoning paragraph and remembers its toggle (streaming %s)", (streaming) => {
+    const storeKey = `reasoning-fold-${streaming}`;
+    const element = React.createElement(ReasoningSections, {
+      text: "A long plain reasoning paragraph. ".repeat(35), tokens, storeKey, streaming,
+    });
+    let row!: ReturnType<typeof TestRenderer.create>;
+    const mount = () => {
+      act(() => { row = TestRenderer.create(element); });
+      const measure = row.root.findByProps({ testID: `${storeKey}:p:0-measure` });
+      act(() => measure.props.onLayout({ nativeEvent: { layout: { height: 400 } } }));
+    };
+    const button = () => row.root.findByProps({ testID: `${storeKey}:p:0-more` });
+    mount();
+    expect(button().props.accessibilityState.expanded).toBe(streaming);
+    expect(row.root.findAllByProps({ testID: `${storeKey}:p:0-fade` }).length > 0).toBe(!streaming);
+    act(() => button().props.onPress());
+    act(() => row.unmount());
+    mount();
+    expect(button().props.accessibilityState.expanded).toBe(!streaming);
+    act(() => row.unmount());
+  });
+
   it("shows a streaming thought's dot and its latest text in the hover and maximized preview", () => {
     const card = (body: string, streaming: boolean) => React.createElement(ReasoningCard, {
       segmentation: { kind: "prose", body }, streaming, durationMs: null, expanded: false, onToggle() {},
@@ -602,6 +624,7 @@ describe("preview line numbers and shading", () => {
     act(() => { row = TestRenderer.create(React.createElement(ToolCallout, { data, tokens, expanded: true, onExpandedChange: () => {} })); });
     const block = row.root.findByType(SyntaxHighlightBlock);
     expect(block.props).toMatchObject({ code: " keep\n-old\n+new", language: "diff", showLineNumbers: false });
+    expect(block.findByType(PathText).props.hoverPreview).toBe(false);
     expect(textOf(row.toJSON())).not.toContain("[Edit: diff applied]");
     act(() => row.unmount());
   });

@@ -1,13 +1,14 @@
 import { INCOMPLETE_IMAGE_PLACEHOLDER } from "remend";
 import type { Token, Tokens } from "../../../vendor/marked";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
+import { inlineText } from "./inline-text";
 import { localImagePath, localPath } from "./local-path";
 import { isWorkspaceFileHref } from "./file-link-target";
 import { lexBlock } from "../lex";
 import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
 
-export type ProseLink = { kind: "path" | "file" | "url"; target: string; href?: string };
+export type ProseLink = { kind: "path" | "file" | "url"; target: string; href?: string; copyLabel?: string };
 export interface NativeProseSource {
   markdown: string;
   links: ProseLink[];
@@ -80,8 +81,8 @@ function proseWriter(favicon?: FaviconPolicy) {
     const source = favicon?.(host);
     return source ? `\u2060![](${source})\u00a0` : "";
   };
-  const link = (label: string, kind: ProseLink["kind"], target: string, href?: string) => {
-    const index = links.push({ kind, target, ...(href !== undefined ? { href } : {}) }) - 1;
+  const link = (label: string, kind: ProseLink["kind"], target: string, href?: string, copyLabel?: string) => {
+    const index = links.push({ kind, target, ...(href !== undefined ? { href } : {}), ...(copyLabel !== undefined ? { copyLabel } : {}) }) - 1;
     return `[${label}](bc-prose://${index})`;
   };
   // Links are bold (the native link style has no weight): a label is wrapped
@@ -101,7 +102,7 @@ function proseWriter(favicon?: FaviconPolicy) {
         const path = localPath(token.href);
         const isFile = path !== null || isWorkspaceFileHref(token.href);
         const label = bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
-        if (isFile) return link(label, "file", path ?? token.href, token.href);
+        if (isFile) return link(label, "file", path ?? token.href, token.href, inlineText(token.tokens));
         return lead(token.href) + link(label, "url", token.href);
       }
       case "image": {
@@ -109,7 +110,7 @@ function proseWriter(favicon?: FaviconPolicy) {
         if (token.href === INCOMPLETE_IMAGE_PLACEHOLDER) return label;
         const path = localPath(token.href);
         const isFile = path !== null || isWorkspaceFileHref(token.href);
-        return link(bold ? label : `**${label}**`, isFile ? "file" : "url", path ?? token.href, isFile ? token.href : undefined);
+        return link(bold ? label : `**${label}**`, isFile ? "file" : "url", path ?? token.href, isFile ? token.href : undefined, isFile ? token.text || token.href : undefined);
       }
       default: return escapeProse((token as Tokens.Generic).raw ?? "");
     }

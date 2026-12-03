@@ -10,6 +10,7 @@ import { blockKind, lexBlock, warmLexer } from "./lex";
 import { repairTail } from "./repair";
 import type { RenderContext } from "./render/context";
 import { useLinkServices } from "../use-link-card";
+import { anchorsReplyTranslation } from "./render/first-line";
 import { MdBlock } from "./render/md-block";
 import { buildStyles, variantMetrics, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 import { TextZoomContext, useZoomedTokens } from "../../ui/text-zoom";
@@ -34,6 +35,8 @@ export interface MarkdownViewProps {
   renderText?(text: string): React.ReactNode;
   /** False for a continuation row of the same reply. */
   firstBlock?: boolean;
+  /** Spacing adjustment below an opening rule that marks a timeline message boundary. */
+  openingRuleMargin?: number;
   /** A new list row continues the preceding tight list's item spacing. */
   listContinuation?: boolean;
   tokens: ExtendedThemeTokens;
@@ -54,14 +57,18 @@ export interface MarkdownViewProps {
   tone?: MarkdownTextTone;
   /** Whether native double-tap block selection is enabled. */
   blockSelection?: boolean;
+  replyGutter?: number;
+  replyProseAction?: React.ReactNode;
   /**
    * Metrics base instead of the reply's content size. Tool and thought prose
    * pass `blockProseBase`, which equals the content size at the default block
    * size and grows with the setting.
    */
   size?: number;
+  /** The timeline reply’s file images, including across virtual rows. */
+  imagePaths?: readonly string[];
   /** Press on a file path in the prose. */
-  onRevealPath?: (path: string) => void;
+  onRevealPath?: (path: string, onMissing?: () => void) => void;
   /** Debug only: names this message so the perf probes can track it across chunks. */
   probeId?: string;
 }
@@ -95,6 +102,7 @@ export function MarkdownView({
   codexDirectives = false,
   renderText,
   firstBlock = true,
+  openingRuleMargin = 0,
   listContinuation = false,
   tokens: given,
   variant,
@@ -104,8 +112,11 @@ export function MarkdownView({
   quiet = false,
   tone = "default",
   blockSelection = true,
+  replyGutter,
+  replyProseAction,
   size,
   onRevealPath,
+  imagePaths,
   probeId,
 }: MarkdownViewProps) {
   // The phone drawer's pinch zoom, when inside it.
@@ -172,13 +183,15 @@ export function MarkdownView({
       plainProse,
       codexDirectives,
       blockSelection,
+      replyGutter,
       onRevealPath,
       onOpenFileLink: openNativeFileLink ?? undefined,
       onShowLinkMenu: showNativeLinkMenu ?? undefined,
+      imagePaths,
       renderText,
       links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, openNativeFileLink, showNativeLinkMenu, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, replyGutter, onRevealPath, openNativeFileLink, showNativeLinkMenu, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it
@@ -192,21 +205,29 @@ export function MarkdownView({
   const nodes = useMemo(() => {
     const before = drawn.current?.context === context && drawn.current.firstBlock === firstBlock ? drawn.current.blocks : null;
     const last = displayBlocks.length - 1;
+    const openingRule = openingRuleMargin !== 0 ? displayBlocks.findIndex((block) => block.trim() !== "") : -1;
+    const actionIndex = replyProseAction ? displayBlocks.findIndex((raw, index) =>
+      lexBlock(raw, streaming && index === last, codexDirectives).some(anchorsReplyTranslation)) : -1;
     const next = displayBlocks.map((raw, index): DrawnBlock => {
       const open = streaming && index === last;
+      const ruleMargin = index === openingRule ? openingRuleMargin : 0;
+      const replyAction = index === actionIndex ? replyProseAction : undefined;
       const previous = before?.[index];
-      if (previous && previous.raw === raw && previous.open === open) return previous;
+      if (previous && previous.raw === raw && previous.open === open && previous.ruleMargin === ruleMargin && previous.replyAction === replyAction) return previous;
       return {
         raw,
         open,
+        ruleMargin,
+        replyAction,
         node: (
-          <MdBlock key={`b${index}`} id={`b${index}`} raw={raw} open={open} first={firstBlock && index === 0} context={context} />
+          <MdBlock key={`b${index}`} id={`b${index}`} raw={raw} open={open} first={firstBlock && index === 0}
+            openingRuleMargin={ruleMargin} replyAction={replyAction} context={context} />
         ),
       };
     });
     drawn.current = { context, firstBlock, blocks: next };
     return next.map((block) => block.node);
-  }, [displayBlocks, streaming, context, firstBlock]);
+  }, [displayBlocks, streaming, context, firstBlock, openingRuleMargin, replyProseAction, codexDirectives]);
 
   // On web the selection bar is DOM and reads the conversation a selection
   // belongs to from the surface it was made in.
@@ -239,6 +260,8 @@ export function MarkdownView({
 interface DrawnBlock {
   raw: string;
   open: boolean;
+  ruleMargin: number;
+  replyAction?: React.ReactNode;
   node: React.ReactNode;
 }
 

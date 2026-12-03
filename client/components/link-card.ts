@@ -1,7 +1,10 @@
+import { shortenHome } from "../paths/format-path";
 import { Platform } from "react-native";
+import { fileSize } from "../file-stat";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { FLOAT, floatShadow, PREVIEW_HEADER, PREVIEW_ICON_STROKE, previewHeaderLook } from "../ui/tokens/float";
 import { previewPanelCss, previewPanelVars } from "../ui/preview-panel-dom";
+import { timelineActionRadius } from "../ui/timeline-actions";
 import { SYNCED_LOADER_FRAMES } from "../ui/synced-loader";
 import { CARD_SHADOW } from "../ui/tokens/card";
 import { copiedToast, toolbarLabel } from "../i18n/toolbar-strings";
@@ -17,7 +20,8 @@ import { publicHost } from "../../shared/public-host";
 import { parseWebLink } from "../tools/web-link";
 import { edgeShadow, edgeTone } from "../ui/edge";
 import {
-  cardTitle, forgetPaneTitles, LINK_CARD, linkCardText, onCardTitle, placeLinkCard, titleKey, type TitleLookup,
+  cardTitle, fileLinkCardText, forgetPaneTitles, LINK_CARD, LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE,
+  linkFragmentIndex, linkCardText, onCardTitle, placeLinkCard, titleKey, type TitleLookup,
 } from "./link-card-model";
 
 /**
@@ -29,7 +33,7 @@ import {
  * Raw DOM in a shadow root on `document.body`, as the selection bar is
  * (`selection-actions.ts`): the plugin has no portal, the timeline clips its
  * content, and the host's global rules must not reach the card. One card for
- * the page, driven by pointer events on `[data-bclinkhref]` links.
+ * the page, driven by pointer events on web and file links.
  */
 
 export interface LinkCardConfig {
@@ -39,16 +43,12 @@ export interface LinkCardConfig {
   zh: boolean;
   /** Whether the card may show a favicon Google supplied. */
   googleAllowed: boolean;
+  openFolder(directory: string): Promise<void>;
+  fileBytes(path: string, cwd: string): Promise<number | null>;
 }
 
 /** How often an open card checks that its link is still there and unchanged. */
 const LINK_WATCH_MS = 400;
-
-/** The data attribute a web link names its pane in (`paneIdFor`). */
-export const LINK_PANE_ATTRIBUTE = "data-bclinkpane";
-
-/** The data attribute a web link carries its address in. */
-export const LINK_HREF_ATTRIBUTE = "data-bclinkhref";
 
 const CSS = `
 :host { all: initial; }
@@ -65,7 +65,9 @@ ${previewPanelCss({ head: ".head", button: ".btn" })}
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* The buttons sit as the preview toolbar's do, each with its tip above. */
 .actions { display: flex; flex: none; gap: ${PREVIEW_HEADER.gap}px; }
-.btn { position: relative; display: inline-flex; margin: 0; font: inherit; appearance: none; }
+.btn { position: relative; display: inline-flex; margin: 0; font: inherit; appearance: none; border-radius: ${timelineActionRadius}px; }
+.btn:hover, .btn:focus-visible { background-color: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); }
+.btn:active { background-color: color-mix(in srgb, var(--fg) 14%, transparent); color: var(--fg); }
 .btn:focus { outline: none; }
 .btn:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
 .btn svg { flex: none; }
@@ -98,8 +100,10 @@ ${SYNCED_LOADER_FRAMES[0]!.map((opacity, index) => `.dot:nth-child(${index + 1})
   background-size: 250% 100%; animation: sweep 1.4s linear infinite; }
 @keyframes sweep { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) { .skeleton, .dot { animation: none; } .btn { transition: none; } }
-.path { font-family: var(--mono); font-size: 11.5px; line-height: 16px; color: var(--muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-size { flex: none; margin-inline: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.file-path { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.path, .file-path { font-family: var(--mono); font-size: 11.5px; line-height: 16px; color: var(--muted); }
+.path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 `;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -127,6 +131,8 @@ function svg(paths: string[], className: string, strokeWidth = PREVIEW_ICON_STRO
 const GLOBE = ["M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z", "M3 12h18", "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z"];
 /** Lucide's shapes, as the translation panel draws them (`selection-actions.ts` ICONS). */
 const ICON = {
+  file: ["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z", "M14 2v6h6"],
+  folder: ["M3 19V5a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v2H7l-4 9Z", "M3 19h16a2 2 0 0 0 2-1.4l2-6.6"],
   open: ["M7 7h10v10", "M7 17 17 7"],
   translate: ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"],
   copy: ["M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z", "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"],
@@ -166,8 +172,8 @@ interface Registry {
 }
 /** Versioned with the shape of its entries: a build with another shape keeps its own. */
 function registry(): Registry {
-  const scope = globalThis as unknown as { __betterPaseoLinkPanes4?: Registry };
-  return scope.__betterPaseoLinkPanes4 ??= { panes: new Map() };
+  const scope = globalThis as unknown as { __betterPaseoLinkPanes6?: Registry };
+  return scope.__betterPaseoLinkPanes6 ??= { panes: new Map() };
 }
 
 /**
@@ -219,7 +225,8 @@ function contextFor(link: Element): LinkContext | null {
 interface Card {
   host: HTMLElement;
   card: HTMLElement;
-  show(link: HTMLElement, url: string): void;
+  show(link: HTMLElement, url: string, fragment: number): void;
+  moveToFragment(index: number): void;
   hide(): void;
   shownFor(): HTMLElement | null;
   /** The address the open card shows, or null when closed. */
@@ -290,6 +297,7 @@ function createCard(): Card {
     }
   });
 
+  let anchorFragment = 0;
   let anchor: HTMLElement | null = null;
   let url = "";
   /** Read again from the link on every draw, so a settings change reaches an open card. */
@@ -314,10 +322,10 @@ function createCard(): Card {
   /** The last copy's result while its check or failure still shows. */
   let copied: { target: string; ok: boolean } | null = null;
   /** Draws the copy button as copied (true), failed (false) or ready (null). */
-  const showCopied = (copy: HTMLElement, ok: boolean | null) => {
+  const showCopied = (copy: HTMLElement, copyLabel: string, ok: boolean | null) => {
     copy.replaceChildren(svg([...(ok ? ICON.check : ICON.copy)], ""));
-    copy.dataset.tip = ok === null ? label("Copy link")
-      : ok ? copiedToast("Copy link", getEnhancerPreferences().language ?? "system") : label("Couldn't copy");
+    copy.dataset.tip = ok === null ? label(copyLabel)
+      : ok ? copiedToast(copyLabel, getEnhancerPreferences().language ?? "system") : label("Couldn't copy");
     copy.toggleAttribute("data-done", ok === true);
   };
 
@@ -419,17 +427,77 @@ function createCard(): Card {
     render();
   };
 
+  const copyButton = (copyLabel: string, text: string, target: string) => {
+    // Copy, as the translation panel's Copy translation: a check and "Copied" for
+    // a moment, once the copy went through; a failure says so instead. The
+    // result outlives a redraw of the card (a title arriving meanwhile).
+    const copy = button(copyLabel, ICON.copy, () => {
+      if (!stillShowing(target)) return;
+      const attempt = ++copyAttempt;
+      Promise.resolve().then(() => copyText(text)).then(() => true, () => false).then((ok) => {
+        if (attempt !== copyAttempt || !stillShowing(target)) return;
+        copied = { target, ok };
+        window.clearTimeout(copiedTimer);
+        copiedTimer = window.setTimeout(() => {
+          copied = null;
+          const current = shadow.querySelector<HTMLElement>('[data-slot="copy"]');
+          if (current) showCopied(current, copyLabel, null);
+        }, COPIED_MS);
+        const current = shadow.querySelector<HTMLElement>('[data-slot="copy"]');
+        if (current) showCopied(current, copyLabel, ok);
+      });
+    });
+    if (copied && copied.target === target) showCopied(copy, copyLabel, copied.ok);
+    copy.dataset.slot = "copy";
+    return copy;
+  };
+
+  const renderFile = (file: NonNullable<ReturnType<typeof fileLinkCardText>>, config: LinkCardConfig, target: string) => {
+    watchIcon(null);
+    box.setAttribute("aria-label", file.name);
+    const name = document.createElement("span");
+    name.className = "host";
+    name.textContent = file.name;
+    name.title = file.name;
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const folder = button("Open containing folder", ICON.folder, () => {
+      if (stillShowing(target)) void current?.config.openFolder(file.directory);
+    });
+    folder.dataset.slot = "open";
+    const displayPath = shortenHome(file.path, anchor?.dataset.bcfilehome);
+    actions.append(copyButton("Copy path", displayPath, target), folder);
+    const size = document.createElement("span");
+    size.className = "file-size";
+    size.hidden = true;
+    head.replaceChildren(svg([...ICON.file], "globe"), name, size, actions);
+    const showSize = (text: string) => {
+      if (!size.isConnected || !anchor?.isConnected || anchor.getAttribute(LINK_HREF_ATTRIBUTE) !== target) return;
+      size.textContent = text;
+      size.hidden = false;
+    };
+    void config.fileBytes(file.path, file.directory).then(
+      (bytes) => { if (bytes !== null) showSize(fileSize(bytes)); },
+      () => showSize(config.zh ? "大小不可用" : "Size unavailable"),
+    );
+    const path = document.createElement("div");
+    path.className = "file-path";
+    path.textContent = displayPath;
+    body.replaceChildren(path);
+  };
+
   /**
    * Draws the card for the current link. A redraw after the card is up (a
    * title or a translation arriving) keeps the focused control focused and
    * places the card on the next frame, so a burst of updates measures once.
    */
   const render = (later = false) => {
-    const text = linkCardText(url);
+    const file = fileLinkCardText(url);
+    const text = file ? null : linkCardText(url);
     // A link whose reply was taken away (its view closed) has nothing to show.
     current = anchor?.isConnected ? contextFor(anchor) : null;
     const config = current?.config;
-    if (!text || !config) {
+    if ((!text && !file) || !config) {
       if (anchor) hide();
       return;
     }
@@ -439,8 +507,26 @@ function createCard(): Card {
       theme(host, config.tokens);
       themed = look;
     }
+    if (file) renderFile(file, config, url);
+    else if (text) renderWeb(text, config, url);
+    if (focused) {
+      // The control may be gone (a title the stream took away): keep focus in the card.
+      const again = shadow.querySelector<HTMLElement>(`[data-slot="${focused}"]`) ?? shadow.querySelector<HTMLElement>(".btn, .go");
+      again?.focus();
+    }
+    if (!later) {
+      place();
+      return;
+    }
+    if (placing) return;
+    placing = requestAnimationFrame(() => {
+      placing = 0;
+      place();
+    });
+  };
+
+  const renderWeb = (text: NonNullable<ReturnType<typeof linkCardText>>, config: LinkCardConfig, target: string) => {
     box.setAttribute("aria-label", text.host);
-    const target = url;
     const state = config.lookup ? cardTitle(current!.pane, url, config.lookup) : null;
     const title = state && !state.loading ? state.title : null;
     const view = translation && translation.title === title ? translation.job.view() : null;
@@ -464,28 +550,7 @@ function createCard(): Card {
       translateButton.dataset.slot = "translate";
       actions.appendChild(translateButton);
     }
-    // Copy, as the translation panel's Copy translation: a check and "Copied" for
-    // a moment, once the copy went through; a failure says so instead. The
-    // result outlives a redraw of the card (a title arriving meanwhile).
-    const copy = button("Copy link", ICON.copy, () => {
-      if (!stillShowing(target)) return;
-      const attempt = ++copyAttempt;
-      Promise.resolve().then(() => copyText(target)).then(() => true, () => false).then((ok) => {
-        if (attempt !== copyAttempt || !stillShowing(target)) return;
-        copied = { target, ok };
-        window.clearTimeout(copiedTimer);
-        copiedTimer = window.setTimeout(() => {
-          copied = null;
-          const current = shadow.querySelector<HTMLElement>('[data-slot="copy"]');
-          if (current) showCopied(current, null);
-        }, COPIED_MS);
-        const current = shadow.querySelector<HTMLElement>('[data-slot="copy"]');
-        if (current) showCopied(current, ok);
-      });
-    });
-    if (copied && copied.target === target) showCopied(copy, copied.ok);
-    copy.dataset.slot = "copy";
-    actions.appendChild(copy);
+    actions.appendChild(copyButton("Copy link", target, target));
     const open = button("Open in browser", ICON.open, () => {
       if (!stillShowing(target)) return;
       hide();
@@ -551,20 +616,6 @@ function createCard(): Card {
     address.dataset.slot = "path";
     path.appendChild(address);
     body.appendChild(path);
-    if (focused) {
-      // The control may be gone (a title the stream took away): keep focus in the card.
-      const again = shadow.querySelector<HTMLElement>(`[data-slot="${focused}"]`) ?? shadow.querySelector<HTMLElement>(".btn, .go");
-      again?.focus();
-    }
-    if (!later) {
-      place();
-      return;
-    }
-    if (placing) return;
-    placing = requestAnimationFrame(() => {
-      placing = 0;
-      place();
-    });
   };
 
   // A title read for the link the card shows, whichever link asked for it.
@@ -574,7 +625,8 @@ function createCard(): Card {
 
   const place = () => {
     if (!anchor) return;
-    const rect = anchor.getClientRects()[0] ?? anchor.getBoundingClientRect();
+    const rects = anchor.getClientRects();
+    const rect = rects[anchorFragment] ?? rects[0] ?? anchor.getBoundingClientRect();
     const spot = placeLinkCard(rect, { width: box.offsetWidth || LINK_CARD.width, height: box.offsetHeight },
       { width: window.innerWidth, height: window.innerHeight });
     host.style.setProperty("left", `${Math.round(spot.left)}px`, "important");
@@ -608,7 +660,13 @@ function createCard(): Card {
   document.body.appendChild(host);
   return {
     host, card: box,
-    show(link, next) {
+    moveToFragment(index) {
+      if (index === anchorFragment) return;
+      anchorFragment = index;
+      place();
+    },
+    show(link, next, fragment) {
+      anchorFragment = fragment;
       if (next !== url || link !== anchor) {
         endTranslation();
         // A copy still pending for the link shown before answers nobody now.
@@ -704,16 +762,24 @@ function install(): void {
     hideTimer = setTimeout(() => card?.hide(), LINK_CARD.hideDelay);
   };
 
-  const showSoon = (link: HTMLElement) => {
+  let wrappedLink: HTMLElement | null = null;
+  let fragment = 0;
+  const showSoon = (link: HTMLElement, pointer?: MouseEvent) => {
+    const rects = link.getClientRects();
+    wrappedLink = pointer && rects.length > 1 ? link : null;
+    fragment = linkFragmentIndex(rects, pointer);
     clearTimeout(hideTimer);
     // A link pending before (A, then B, then back to A) must not open now.
     clearTimeout(showTimer);
-    if (card?.shownFor() === link && card.shownUrl() === link.getAttribute(LINK_HREF_ATTRIBUTE)) return;
+    if (card?.shownFor() === link && card.shownUrl() === link.getAttribute(LINK_HREF_ATTRIBUTE)) {
+      card.moveToFragment(fragment);
+      return;
+    }
     showTimer = setTimeout(() => {
       const href = link.getAttribute(LINK_HREF_ATTRIBUTE);
       if (!href || !link.isConnected || !contextFor(link)) return;
       card ??= createCard();
-      card.show(link, href);
+      card.show(link, href, fragment);
     }, LINK_CARD.showDelay);
   };
   // Moving into the open card keeps it, and cancels a link passed on the way.
@@ -721,7 +787,13 @@ function install(): void {
   const onOver = (event: Event) => {
     if (inCard(event.target)) { enterCard(); return; }
     const link = linkFrom(event.target);
-    if (link) showSoon(link);
+    if (link) showSoon(link, event as MouseEvent);
+  };
+  // Crossing a line within the same inline element need not fire mouseover.
+  const onMove = (event: Event) => {
+    if (!wrappedLink || !wrappedLink.contains(event.target as Node)) return;
+    fragment = linkFragmentIndex(wrappedLink.getClientRects(), event as MouseEvent, fragment);
+    if (card?.shownFor() === wrappedLink) card.moveToFragment(fragment);
   };
   // The keyboard reaches the card too: focusing a link opens it, and Tab
   // moves on into its buttons; focus leaving both puts it away.
@@ -742,9 +814,10 @@ function install(): void {
     if (!from) return;
     const to = (event as MouseEvent).relatedTarget;
     if (to && (from.contains(to as Node) || inCard(to) || (card?.shownFor() && card.shownFor()!.contains(to as Node)))) return;
+    wrappedLink = null;
     hideSoon();
   };
-  const now = () => { clear(); card?.hide(); };
+  const now = () => { wrappedLink = null; clear(); card?.hide(); };
   const onScroll = (event: Event) => { if (!inCard(event.target)) now(); };
   const onKey = (event: Event) => {
     const key = event as KeyboardEvent;
@@ -756,7 +829,7 @@ function install(): void {
   };
   const onPress = (event: Event) => { if (!inCard(event.target)) now(); };
   const listeners: Array<[string, (event: Event) => void]> = [
-    ["mouseover", onOver], ["mouseout", onOut], ["scroll", onScroll], ["keydown", onKey], ["pointerdown", onPress],
+    ["mousemove", onMove], ["mouseover", onOver], ["mouseout", onOut], ["scroll", onScroll], ["keydown", onKey], ["pointerdown", onPress],
     ["focusin", onFocusIn], ["focusout", onFocusOut],
   ];
   for (const [type, listener] of listeners) document.addEventListener(type, listener, true);

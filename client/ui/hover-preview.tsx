@@ -6,7 +6,9 @@ import {
 } from "react-native";
 import type { ExtendedThemeTokens } from "../components/theme-tokens";
 import { radiusV2, space, withAlpha } from "../components/theme-tokens";
-import { selectionSurface } from "../components/selection-actions";
+import { ReplyBlockMenu } from "../components/reply-block-menu";
+import { useBlockContextMenu } from "../components/use-block-context-menu";
+import { selectionMenuTarget, selectionSurface } from "../components/selection-actions";
 import { surfaceProps } from "../components/view-props";
 import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
 import { bindPreviewMaximize, bindPreviewPointer, watchNextPointerMove, watchPointerOutside, dropSelectionIn, openPreviewLayer } from "../web";
@@ -22,7 +24,7 @@ import { previewEdgeResponders, previewEdgeStyle, toolbarResponder, type FrameDr
 import { ProseRedrawContext, ProseSelectionContext } from "./prose-text";
 import { HScroll } from "./h-scroll";
 import { createPreviewViewport, PreviewScrollerContext, PreviewViewportContext, type PreviewScroller } from "./preview-scroller";
-import { ToolbarButton, ToolbarIcon, TooltipAlignContext } from "./toolbar-button";
+import { TimelineToolbarContext, ToolbarButton, ToolbarIcon, TooltipAlignContext, TooltipSideContext } from "./toolbar-button";
 import { Glyph } from "../components/glyph";
 import { RunningDot } from "./running-dot";
 import { bindPreviewTail, DETAILS_FOLLOW, HOVER_FOLLOW, nativePreviewTail, PREVIEW_SETTLE_MS, previewFollowsTail, type PreviewFollowBand } from "./preview-tail";
@@ -207,7 +209,7 @@ export function useHoverPreview(enabled: boolean, memoryKey?: string, options?: 
   }, [cancel]);
   const enter = useCallback(() => {
     cancel();
-    if (!hoverActive || rested.current) return;
+    if (!hoverActive || rested.current || interacting.current) return;
     if (!open) {
       timer.current = setTimeout(() => {
         timer.current = null;
@@ -664,7 +666,9 @@ function measureWidth(node: unknown, done: (width: number) => void) {
 export function HoverPreviewHeader(props: HoverPreviewHeaderProps) {
   const chrome = useContext(PreviewChromeContext);
   const shell = useContext(DetailsShellContext);
-  return chrome === "details" && shell ? <DetailsPreviewHeader {...props} shell={shell} /> : <HoverPanelHeader {...props} />;
+  return <TimelineToolbarContext.Provider value><TooltipSideContext.Provider value="below">
+    {chrome === "details" && shell ? <DetailsPreviewHeader {...props} shell={shell} /> : <HoverPanelHeader {...props} />}
+  </TooltipSideContext.Provider></TimelineToolbarContext.Provider>;
 }
 
 interface HoverPreviewHeaderProps {
@@ -979,7 +983,9 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
     }} />
   ) : null;
   if (details) {
-    const horizontalInset = fullBleed ? styles.fullBleed : shell?.form === "drawer" ? styles.drawerInset : undefined;
+    // Text sits 16 in on every form: on the drawer's content line, and in the
+    // side and floating panels as in the Tasks details sidebar.
+    const horizontalInset = fullBleed ? styles.fullBleed : shell?.form === "drawer" ? styles.drawerInset : styles.panelInset;
     const rightPadding = rightInset === undefined ? undefined : { paddingRight: rightInset };
     // The drawer's and the floating panel's pull, on the body alone.
     const pan = shell && shell.form !== "side" ? report?.panHandlers() : undefined;
@@ -1005,6 +1011,7 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
         ) : (
           <View ref={scopeData ? bindWebBody : webBody} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} testID="hover-preview-body" style={[styles.body, styles.bodyFill, styles.detailsScroll, shell?.form === "side" && styles.sideScroll, horizontalInset, rightPadding]}>
             <DetailsStickySourceContext.Provider value={webSticky}>{content}</DetailsStickySourceContext.Provider>
+            {wrap && <DetailsSelectionMenu key={memoryKey} body={webBody} tokens={wrap.tokens} />}
           </View>
         )}
         {pill}
@@ -1035,6 +1042,16 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
       {content}
     </View>
   );
+}
+
+function DetailsSelectionMenu({ body, tokens }: { body: React.RefObject<View | null>; tokens: ExtendedThemeTokens }) {
+  const [menu, close] = useBlockContextMenu(body, (point) => {
+    const element = body.current as unknown as HTMLElement | null;
+    return element && selectionMenuTarget(point, { body: element, tokens });
+  });
+  if (!menu) return null;
+  return <ReplyBlockMenu point={menu.point} selection={menu.data} plainText="" markdown="" codexDirectives={false}
+    translation={null} element={null} tokens={tokens} onClose={close} />;
 }
 
 /**
@@ -1348,6 +1365,7 @@ const styles = StyleSheet.create({
   pressBodyContent: { padding: space.md, gap: space.sm },
   fullBleed: { paddingHorizontal: 0 },
   drawerInset: { paddingHorizontal: SHEET_EDGE },
+  panelInset: { paddingHorizontal: space.lg },
   unwrappedScroll: { flexGrow: 1 },
   unwrapped: { flexGrow: 1, gap: space.sm },
   stepsColumn: { gap: space.sm },

@@ -4,6 +4,7 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginIcon } from "@getpaseo/plugin/client";
 import { radiusV2, type ExtendedThemeTokens } from "../../theme-tokens";
 import { unselectable } from "../../selection";
+import { CapsuleCells } from "../../../ui/capsule-cells";
 import { useCopy } from "../../../ui/use-copy";
 import { useHover } from "../../../ui/use-hover";
 import { useInputCapabilities } from "../../../ui/use-input-capabilities";
@@ -16,7 +17,7 @@ import { UI_SCALE } from "../../../ui/tokens/typography";
 import { getEnhancerPreferences, useEnhancerPreferences } from "../../../preferences";
 import { toolbarLabel } from "../../../i18n/toolbar-strings";
 import { bindTouchDismiss, suppressTouchCallout, webLayoutWidth } from "../../../web";
-import { ChatComposerContext, composerQuoteText } from "../../../ui/chat-composer";
+import { ChatComposerContext, NoComposerContext, composerQuoteText } from "../../../ui/chat-composer";
 import { insertIntoComposer } from "../../selection-actions";
 import { SelectionTranslationContext, useSelectionTranslation, type SelectionTranslationScopeValue } from "../../../translation/selection";
 import { useTranslationSettingsState } from "../../../translation/settings-store";
@@ -28,10 +29,13 @@ import { edgeTone, floatEdge } from "../../../ui/edge";
 export interface TableSelected {
   text: string;
   translationText(): string;
+  imageRows(): readonly HTMLElement[];
   dismiss(): void;
   /** A press that adds to the selection rather than leaving it. */
   keeps?(event: PointerEvent): boolean;
 }
+
+type TableImageWriter = (rows?: readonly HTMLElement[]) => Promise<void>;
 
 export const COPY_MARKDOWN_LABEL = "Copy as Markdown";
 export const COPY_IMAGE_LABEL = "Copy as image";
@@ -46,7 +50,7 @@ const ENTRY_INSET = 1;
  * into the chat's message box on its own lines: under a pointer while hovered,
  * on a touch screen after a long press. The first entry sits where the icon
  * was, so a click or a tap without a pause still copies the Markdown. Native
- * keeps the single button. Every platform expands to Copy selected for a selected cell.
+ * keeps the single button. The selection menu adds the same image action on web.
  */
 function TableCopyMenuBody({ source, frame, tokens, selected }: {
   /** The table's Markdown, read when pressed so a streaming table copies its latest rows; one callback for the table's life. */
@@ -57,10 +61,17 @@ function TableCopyMenuBody({ source, frame, tokens, selected }: {
   selected?: TableSelected;
 }) {
   const { hover } = useInputCapabilities();
-  const control = (translate?: () => void) => Platform.OS === "web" && canCopyImage()
-    ? <ExpandingMenu source={source} frame={frame} tokens={tokens} trigger={hover ? "hover" : "longPress"} onTranslate={translate} />
+  const copyImage = useCallback<TableImageWriter>(async (rows) => {
+    const element = frame.current as unknown as HTMLElement | null;
+    if (!element) throw new Error("The table is not on screen");
+    await copyElementImage(element, { background: tokens.surface0, dark: tokens.isDark, ...(rows ? { children: rows } : {}) });
+  }, [frame, tokens.surface0, tokens.isDark]);
+  const imageAvailable = Platform.OS === "web" && canCopyImage();
+  const control = (translate?: () => void) => imageAvailable
+    ? <ExpandingMenu source={source} writeImage={copyImage} tokens={tokens} trigger={hover ? "hover" : "longPress"} onTranslate={translate} />
     : <ToolbarCopyButton text={source} tokens={tokens} label="Copy Markdown table" align="start" outlined />;
-  return <SelectionCopyMenu selected={selected} source={source} tokens={tokens} frame={frame} control={control} />;
+  return <SelectionCopyMenu selected={selected} source={source} tokens={tokens} frame={frame} control={control}
+    writeImage={imageAvailable ? copyImage : undefined} />;
 }
 
 /** Memoised: a streamed chunk redraws the table, not its closed corner. */
@@ -73,13 +84,14 @@ export const TableCopyMenu = memo(TableCopyMenuBody);
  * selected. The menu mounts with the first selection and stays through its
  * exit, which a new selection can interrupt.
  */
-function SelectionCopyMenu({ control, selected, source, tokens, frame }: {
+function SelectionCopyMenu({ control, selected, source, tokens, frame, writeImage }: {
   /** The closed control, handed the whole table's Translate where a reply offers it. */
   control(translate?: () => void): ReactNode;
   selected?: TableSelected;
   source: () => string;
   tokens: ExtendedThemeTokens;
   frame: RefObject<View | null>;
+  writeImage?: TableImageWriter;
 }) {
   const scope = useContext(SelectionTranslationContext);
   const settings = useTranslationSettingsState();
@@ -94,7 +106,7 @@ function SelectionCopyMenu({ control, selected, source, tokens, frame }: {
   const children = control(translateTable);
   if (selected !== undefined && !held) setHeld(true);
   return <>
-    {held || selected ? <SelectionMenu selected={selected} tokens={tokens} onHidden={() => setHeld(false)}
+    {held || selected ? <SelectionMenu selected={selected} tokens={tokens} onHidden={() => setHeld(false)} writeImage={writeImage}
       onTranslate={scope && selected ? () => {
         setTranslation({ agentId: scope.agentId, kind: scope.kind, text: selected.translationText() });
         selected.dismiss();
@@ -133,15 +145,17 @@ function TableSelectionTranslation({ scope, original, frame, tokens, close }: {
  * mounted meanwhile; the frame paints its own fill and covers the control's
  * place at every width, so no full-width backing remains during the exit.
  */
-function SelectionMenu({ selected, tokens, onHidden, onTranslate }: {
+function SelectionMenu({ selected, tokens, onHidden, onTranslate, writeImage }: {
   selected?: TableSelected;
   tokens: ExtendedThemeTokens;
   /** The exit has finished: the closed control returns. */
   onHidden(): void;
   onTranslate?: () => void;
+  writeImage?: TableImageWriter;
 }) {
-  const { copy } = useCopy();
+  const { copy, copyWith } = useCopy();
   const composer = useContext(ChatComposerContext);
+  const noComposer = useContext(NoComposerContext);
   const { language } = useEnhancerPreferences();
   const settings = useTranslationSettingsState();
   const translate = onTranslate && !(settings.status === "ready" && !settings.values.enabled);
@@ -215,48 +229,65 @@ function SelectionMenu({ selected, tokens, onHidden, onTranslate }: {
           {/* As tall as the frame's inside, so the entries' fills sit 1 in from its top and bottom alike. */}
           <View testID="table-selection-menu-row" style={[styles.selectedRow, inner()]}
             onLayout={(event) => setMeasured(Math.ceil(event.nativeEvent.layout.width) + frameBorder() * 2)}>
-            <SelectedEntry first open={open} tokens={tokens} label={open ? "Copy selected cell" : undefined}
-              icon={<Icon name="Copy" size={FLOAT.iconSize} color={tokens.foregroundMuted} />}
-              onPress={() => {
-                if (selected) void copy(selected.text, { feedback: "toast", label: "Copy selected" })
-                  .then((ok) => { if (ok) selected.dismiss(); });
-              }}>
-              <Animated.View style={revealStyle}>
-                <Text selectable={false} numberOfLines={1}
-                  style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
-                  {toolbarLabel("Copy selected", language)}
-                </Text>
-              </Animated.View>
-            </SelectedEntry>
-            {Platform.OS === "web" || composer ? (
-              <Animated.View style={revealStyle}>
-                <SelectedEntry open={open} tokens={tokens} label={open ? "Add to chat" : undefined}
-                  icon={<Icon name="MessageSquarePlus" size={FLOAT.iconSize} color={tokens.foregroundMuted} />}
-                  onPress={() => {
-                    if (!selected) return;
-                    const added = Platform.OS === "web"
-                      ? insertIntoComposer(selected.text, anchorRef.current as unknown as Element | null)
-                      : composer!.appendText(composerQuoteText(selected.text));
-                    if (added) selected.dismiss();
-                  }}>
+            <CapsuleCells tokens={tokens} dividerStyle={{ opacity: reveal }}>
+              <SelectedEntry first open={open} tokens={tokens} label={open ? "Copy selected cell" : undefined}
+                icon={<Icon name="Copy" size={FLOAT.iconSize} color={tokens.foregroundMuted} />}
+                onPress={() => {
+                  if (selected) void copy(selected.text, { feedback: "toast", label: "Copy selected" })
+                    .then((ok) => { if (ok) selected.dismiss(); });
+                }}>
+                <Animated.View style={revealStyle}>
                   <Text selectable={false} numberOfLines={1}
                     style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
-                    {toolbarLabel("Add to chat", language)}
+                    {toolbarLabel("Copy selected", language)}
                   </Text>
-                </SelectedEntry>
-              </Animated.View>
-            ) : null}
-            {translate ? (
-              <Animated.View style={revealStyle}>
-                <SelectedEntry open={open} tokens={tokens} label="Translate selected cells" reachable onPress={onTranslate!}
-                  icon={<Icon icon={TRANSLATE_ICON} size={FLOAT.iconSize} color={tokens.foregroundMuted} />}>
-                  <Text selectable={false} numberOfLines={1}
-                    style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
-                    {toolbarLabel("Translate", language)}
-                  </Text>
-                </SelectedEntry>
-              </Animated.View>
-            ) : null}
+                </Animated.View>
+              </SelectedEntry>
+              {writeImage ? (
+                <Animated.View style={revealStyle}>
+                  <SelectedEntry open={open} tokens={tokens} label={open ? COPY_IMAGE_LABEL : undefined}
+                    icon={<Icon name="Image" size={FLOAT.iconSize} color={tokens.foregroundMuted} />}
+                    onPress={() => {
+                      if (selected) void copyWith(() => writeImage(selected.imageRows()), { feedback: "toast", label: COPY_IMAGE_LABEL })
+                        .then((ok) => { if (ok) selected.dismiss(); });
+                    }}>
+                    <Text selectable={false} numberOfLines={1}
+                      style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+                      {toolbarLabel(COPY_IMAGE_LABEL, language)}
+                    </Text>
+                  </SelectedEntry>
+                </Animated.View>
+              ) : null}
+              {!noComposer && (Platform.OS === "web" || composer) ? (
+                <Animated.View style={revealStyle}>
+                  <SelectedEntry open={open} tokens={tokens} label={open ? "Add to chat" : undefined}
+                    icon={<Icon name="MessageSquarePlus" size={FLOAT.iconSize} color={tokens.foregroundMuted} />}
+                    onPress={() => {
+                      if (!selected) return;
+                      const added = Platform.OS === "web"
+                        ? insertIntoComposer(selected.text, anchorRef.current as unknown as Element | null)
+                        : composer!.appendText(composerQuoteText(selected.text));
+                      if (added) selected.dismiss();
+                    }}>
+                    <Text selectable={false} numberOfLines={1}
+                      style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+                      {toolbarLabel("Add to chat", language)}
+                    </Text>
+                  </SelectedEntry>
+                </Animated.View>
+              ) : null}
+              {translate ? (
+                <Animated.View style={revealStyle}>
+                  <SelectedEntry open={open} tokens={tokens} label="Translate selected cells" reachable onPress={onTranslate!}
+                    icon={<Icon icon={TRANSLATE_ICON} size={FLOAT.iconSize} color={tokens.foregroundMuted} />}>
+                    <Text selectable={false} numberOfLines={1}
+                      style={[styles.label, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
+                      {toolbarLabel("Translate", language)}
+                    </Text>
+                  </SelectedEntry>
+                </Animated.View>
+              ) : null}
+            </CapsuleCells>
           </View>
         </View>
       </Animated.View>
@@ -302,9 +333,9 @@ function selectedHeight(): ViewStyle {
   return { height: FLOAT.control - frameBorder() * 2 - ENTRY_INSET * 2 };
 }
 
-function ExpandingMenu({ source, frame, tokens, trigger, onTranslate }: {
+function ExpandingMenu({ source, writeImage, tokens, trigger, onTranslate }: {
   source: () => string;
-  frame: RefObject<View | null>;
+  writeImage(): Promise<void>;
   tokens: ExtendedThemeTokens;
   /** The whole table's translation; absent where the table is not in a reply or translation is off. */
   onTranslate?: () => void;
@@ -312,6 +343,7 @@ function ExpandingMenu({ source, frame, tokens, trigger, onTranslate }: {
   trigger: "hover" | "longPress";
 }) {
   const anchorRef = useRef<View>(null);
+  const noComposer = useContext(NoComposerContext);
   const rowRef = useRef<View>(null);
   // Bound to the whole control, so the pointer moving between entries keeps it open.
   const { hovered, hoverProps } = useHover(anchorRef);
@@ -349,12 +381,8 @@ function ExpandingMenu({ source, frame, tokens, trigger, onTranslate }: {
     } else void markdown.copy(value, { label: COPY_MARKDOWN_LABEL });
   }, [markdown.copy, source, toast]);
   const copyImage = useCallback(() => {
-    void image.copyWith(async () => {
-      const element = frame.current as unknown as HTMLElement | null;
-      if (!element) throw new Error("The table is not on screen");
-      await copyElementImage(element, { background: tokens.surface0 });
-    }, { label: COPY_IMAGE_LABEL });
-  }, [frame, image.copyWith, tokens.surface0]);
+    void image.copyWith(writeImage, { label: COPY_IMAGE_LABEL });
+  }, [image.copyWith, writeImage]);
   const motion = menuMotion(open, reducedMotion);
   const focus = {
     onFocus: () => setFocused((count) => count + 1),
@@ -378,55 +406,59 @@ function ExpandingMenu({ source, frame, tokens, trigger, onTranslate }: {
         style={[styles.row, inner()]}
         onLayout={() => { if (rowRef.current) setOpenWidth(webLayoutWidth(rowRef.current)); }}
       >
-        <Entry
-          icon="Copy"
-          label={COPY_MARKDOWN_LABEL}
-          copied={markdown.copied}
-          open={open}
-          first
-          motion={motion}
-          onPress={copyMarkdown}
-          onLongPress={trigger === "longPress" ? () => setPressedOpen(true) : undefined}
-          onHoverIn={hoverProps.onHoverIn}
-          focus={focus}
-          tokens={tokens}
-        />
-        <Entry
-          icon="Image"
-          label={COPY_IMAGE_LABEL}
-          copied={image.copied}
-          open={open}
-          motion={motion}
-          onPress={copyImage}
-          onHoverIn={hoverProps.onHoverIn}
-          focus={focus}
-          tokens={tokens}
-        />
-        <Entry
-          icon="TextQuote"
-          label={QUOTE_LABEL}
-          copied={false}
-          open={open}
-          motion={motion}
-          onPress={quote}
-          onHoverIn={hoverProps.onHoverIn}
-          focus={focus}
-          tokens={tokens}
-        />
-        {onTranslate ? (
+        <CapsuleCells tokens={tokens} dividerStyle={[motion.reveal, { opacity: open ? 1 : 0 }]}>
           <Entry
-            icon={TRANSLATE_ICON}
-            label={TRANSLATE_TABLE_LABEL}
-            name="Translate"
-            copied={false}
+            icon="Copy"
+            label={COPY_MARKDOWN_LABEL}
+            copied={markdown.copied}
             open={open}
+            first
             motion={motion}
-            onPress={onTranslate}
+            onPress={copyMarkdown}
+            onLongPress={trigger === "longPress" ? () => setPressedOpen(true) : undefined}
             onHoverIn={hoverProps.onHoverIn}
             focus={focus}
             tokens={tokens}
           />
-        ) : null}
+          <Entry
+            icon="Image"
+            label={COPY_IMAGE_LABEL}
+            copied={image.copied}
+            open={open}
+            motion={motion}
+            onPress={copyImage}
+            onHoverIn={hoverProps.onHoverIn}
+            focus={focus}
+            tokens={tokens}
+          />
+          {noComposer ? null : (
+            <Entry
+              icon="TextQuote"
+              label={QUOTE_LABEL}
+              copied={false}
+              open={open}
+              motion={motion}
+              onPress={quote}
+              onHoverIn={hoverProps.onHoverIn}
+              focus={focus}
+              tokens={tokens}
+            />
+          )}
+          {onTranslate ? (
+            <Entry
+              icon={TRANSLATE_ICON}
+              label={TRANSLATE_TABLE_LABEL}
+              name="Translate"
+              copied={false}
+              open={open}
+              motion={motion}
+              onPress={onTranslate}
+              onHoverIn={hoverProps.onHoverIn}
+              focus={focus}
+              tokens={tokens}
+            />
+          ) : null}
+        </CapsuleCells>
       </View>
     </View>
   );

@@ -1,5 +1,7 @@
-import { SHEET_EDGE, SHEET_SURFACE_INSET, sheetIconRowInset } from "../../ui/tokens/sheet";
+import { SHEET_DETAIL_CARD_INSET, SHEET_EDGE, sheetIconRowInset } from "../../ui/tokens/sheet";
 import { PreferenceSyncSlot } from "../../state/preference-sync-slot";
+import { selectionWithoutComposer } from "../../components/selection-actions";
+import { SidebarFilePanel } from "../../details/file-preview";
 import { TranslationSettingsParentCloseContext } from "../../translation/navigation";
 import { UPDATE_INDICATOR_COLOR } from "../../ui/update-indicator";
 import { HoverControl } from "../hover-control";
@@ -752,10 +754,11 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
   const onPermission = (button: Parameters<NonNullable<typeof board.callbacks.onPermission>>[1]) => board.callbacks.onPermission?.(card, button);
   // Whether the card's content runs under the action bar: only the bar draws again when it changes.
   const noteEdge = useCallback((under: boolean) => props.edge.set({ headerUnderBar: under }), [props.edge]);
+  const stepper = index >= 0 && props.count > 1;
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <PreferenceSyncSlot />
-      {index >= 0 && props.count > 1 ? (
+      {stepper ? (
         <View style={{ minHeight: 40, paddingHorizontal: sheetIconRowInset(SHEET_STEP), flexDirection: "row", alignItems: "center" }} testID="sheet-stepper">
           <SheetStep icon="ChevronLeft" label={board.strings.sidebar.previous} disabled={index <= 0} onPress={() => step(-1)} theme={theme} />
           <Text style={{ flex: 1, textAlign: "center", fontSize: F.sm, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>
@@ -764,8 +767,9 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           <SheetStep icon="ChevronRight" label={board.strings.sidebar.next} disabled={index >= props.count - 1} onPress={() => step(1)} theme={theme} />
         </View>
       ) : null}
-      {/* Keyed by the card: a jump to the parent or a step starts on its messages. */}
-      <View style={{ flex: 1, minHeight: 0, paddingHorizontal: SHEET_SURFACE_INSET, paddingTop: 4, paddingBottom: 12 }}>
+      {/* Keyed by the card: a jump to the parent or a step starts on its messages. The card stands 4 further in than other sheet surfaces, and 8 under the sheet's header; the stepper's 40-point row already leaves room, so 4 under it (2026-12-03). */}
+      <View {...selectionWithoutComposer} testID="sheet-card-frame" style={{ flex: 1, minHeight: 0, paddingHorizontal: SHEET_DETAIL_CARD_INSET, paddingTop: stepper ? 4 : 8, paddingBottom: 12 }}>
+        <SidebarFilePanel taskId={card.id}>
         <TranslationSettingsParentCloseContext.Provider value={props.onCloseSheet}>
         <TaskDetailCards
           key={card.id}
@@ -809,6 +813,7 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           onScrollEdge={noteEdge}
         />
         </TranslationSettingsParentCloseContext.Provider>
+        </SidebarFilePanel>
       </View>
       {props.inlineFooter && !requestInSection(card, board.buttonsFor(card)) ? <DetailsSheetFooter card={card} board={board} theme={theme} onOpen={props.onOpen} edge={props.edge} /> : null}
     </View>
@@ -1078,8 +1083,11 @@ const PhoneLane = memo(function PhoneLane(props: {
   }, [restoring, loadingCards, count, initialOffset, board.hostId, lane.id]);
   // No clock in here: a tick reaches the timer texts, not the list and its rows.
   const { callbacks } = props;
-  const { highlighted, stop, read, fields } = board;
-  const extraData = useMemo(() => ({ highlighted, stop, read, fields, callbacks }), [highlighted, stop, read, fields, callbacks]);
+  const { highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields } = board;
+  const extraData = useMemo(
+    () => ({ highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields, callbacks }),
+    [highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields, callbacks],
+  );
   const renderItem = useCallback(
     ({ item }: { item: TaskCard }) => <CardCell board={board} card={item} theme={theme} compact callbacks={callbacks} fresh={isFresh(item.id)} />,
     [board, theme, callbacks, isFresh],

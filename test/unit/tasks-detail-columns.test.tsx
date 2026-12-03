@@ -29,7 +29,10 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("react-native");
   return { Icon: () => null, ScrollView: (props: React.ComponentProps<typeof rn.ScrollView>) => <rn.ScrollView {...props} />, copyText: vi.fn(), useToast: () => ({ show() {}, error() {} }) };
 });
-vi.mock("../../client/components/markdown/markdown-view", () => ({ MarkdownView: () => null }));
+vi.mock("../../client/components/markdown/markdown-view", () => ({
+  MarkdownView: () => <PathContext.Consumer>{(paths) => <span data-cwd={paths.cwd} />}</PathContext.Consumer>,
+}));
+import { PathContext } from "../../client/ui/path-text";
 
 import { TaskDetailCards, type TaskDetailCardsProps } from "../../client/tasks/cards/detail-cards";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -89,6 +92,19 @@ function order(root: ReactTestInstance) {
 }
 
 describe("details columns", () => {
+  it("resolves all sidebar messages against the selected task directory", async () => {
+    const base = props(false);
+    const message = (text: string) => ({ prompt: { state: "ready" as const, text }, load() {} });
+    for (const cwd of ["/workspace/first", "/workspace/second"]) {
+      const details = <TaskDetailCards {...base} tabs card={{ ...base.card, id: cwd, location: { ...base.card.location, cwd } }}
+        firstPrompt={message("First")} humanMessage={message("Follow-up")} lastMessage={message("Reply")} />;
+      await act(async () => { if (renderer) renderer.update(details); else renderer = TestRenderer.create(details); });
+      for (const section of ["detail-prompt", "detail-human", "detail-message"]) {
+        expect(host(renderer!.root, section).findByType("span").props["data-cwd"]).toBe(cwd);
+      }
+    }
+  });
+
   it.each([{ tabs: true, columns: false }, { tabs: false, columns: true }, { tabs: false, columns: false }])("shows and updates the plan in details ($tabs, $columns)", async (layout) => {
     const todo = { completed: 1, total: 2, items: [{ text: "First step", completed: true }, { text: "A long second step", status: "in_progress" }] };
     const base = { ...props(false), ...layout, todo, initialTab: "info" as const };
@@ -229,6 +245,8 @@ describe("details columns", () => {
     });
     expect(StyleSheet.flatten(host(renderer!.root, "detail-action-bar").props.style).paddingTop).toBe((os === "android" && sheet ? 6 : 10) + (os === "web" ? 0 : 4));
     expect(StyleSheet.flatten(host(renderer!.root, "detail-action-bar-frame").props.style).paddingBottom).toBe(os === "android" && sheet ? 6 : 10);
+    // A tablet sidebar's buttons start on its text's 16 line; a tablet sheet keeps the phone sheet's.
+    expect(StyleSheet.flatten(host(renderer!.root, "detail-action-bar").props.style).paddingHorizontal).toBe(sheet ? 8 : 16);
     expect(StyleSheet.flatten(host(renderer!.root, "detail-bar-open").props.style).height).toBe(os === "web" ? 34 : 36);
   });
   it.each(["ios", "android", "web"])("keeps the status toolbar above the scrolling header and sticky tabs on %s", async (os) => {
@@ -285,7 +303,8 @@ describe("details columns", () => {
     });
     for (const id of ["info", "messages"]) {
       const button = host(renderer!.root, `detail-tab-${id}`);
-      expect(StyleSheet.flatten(button.props.style).height).toBe(32);
+      // 28 inside the 2-point track: the whole control stays 32 tall.
+      expect(StyleSheet.flatten(button.props.style).height).toBe(28);
       expect(StyleSheet.flatten(button.find((node) => (node.type as unknown) === "Text").props.style).fontSize).toBe(HOST_FONT.base);
     }
   });
@@ -478,7 +497,7 @@ describe("details columns", () => {
     expect(StyleSheet.flatten(host(root, "detail-tabs").props.style).backgroundColor).toBe(taskTokens(THEME).card.background);
     const tabs = host(root, "detail-tabs");
     expect(StyleSheet.flatten(tabs.props.style)).toMatchObject({ flexDirection: "row" });
-    expect(tabs.children.map((child) => (child as ReactTestInstance).find((node) => typeof node.type === "string" && node.props.accessibilityRole === "tab").props.testID)).toEqual(["detail-tab-info", "detail-tab-messages"]);
+    expect(host(root, "detail-tab-track").children.map((child) => (child as ReactTestInstance).find((node) => typeof node.type === "string" && node.props.accessibilityRole === "tab").props.testID)).toEqual(["detail-tab-info", "detail-tab-messages"]);
     expect(scroll.findAll((node) => node.props.testID === "detail-action-bar")).toHaveLength(0);
     const bar = host(root, "detail-action-bar");
     const read = (y: number) => scroll.props.onScroll({ nativeEvent: { contentOffset: { y } } });
@@ -524,8 +543,15 @@ describe("details columns", () => {
     expect(order(info)).toEqual([]);
     expect(order(messages)).toEqual(["detail-prompt", "detail-message"]);
     expect(host(root, "detail-tab-messages").props.accessibilityState.selected).toBe(true);
-    expect(StyleSheet.flatten(host(root, "detail-tab-messages").props.style)).toMatchObject({ borderRadius: 999, backgroundColor: taskTokens(THEME).surface2 });
-    expect(StyleSheet.flatten(host(root, "detail-tab-info").props.style)).toMatchObject({ borderRadius: 999, borderColor: taskTokens(THEME).card.pillBorder, backgroundColor: "transparent" });
+    // A segmented track: only the picked tab is filled, and its fill differs from the card on both themes.
+    expect(StyleSheet.flatten(host(root, "detail-tab-track").props.style)).toMatchObject({ borderRadius: 999, borderColor: taskTokens(THEME).card.pillBorder });
+    expect(StyleSheet.flatten(host(root, "detail-tab-messages").props.style)).toMatchObject({ borderRadius: 999, backgroundColor: taskTokens(THEME).card.segmentOn });
+    expect(StyleSheet.flatten(host(root, "detail-tab-info").props.style)).toMatchObject({ borderRadius: 999, backgroundColor: "transparent" });
+    for (const isDark of [false, true]) {
+      // On a dark theme the card is surface2 itself, which the picked tab used to be filled with.
+      const card = taskTokens({ colors: { ...THEME.colors, surface0: isDark ? "#18181b" : "#ffffff", surface2: isDark ? "#27272a" : "#f4f4f5", foreground: isDark ? "#fafafa" : "#09090b" } } as typeof THEME).card;
+      expect(card.segmentOn).not.toBe(card.background);
+    }
     expect(host(root, "detail-header")).toBeDefined();
     await act(async () => host(root, "detail-tab-info").props.onPress());
     expect(host(root, "detail-tab-info").props.accessibilityState.selected).toBe(true);

@@ -3,13 +3,13 @@ import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { usePaseo } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { radiusV2, useThemeTokens, type ExtendedThemeTokens } from "../components/theme-tokens";
-import { ToolbarHoverTintContext, ToolbarItem, ToolbarMetricsContext, TOOLBAR_METRICS, TooltipSideContext } from "../ui/toolbar-button";
+import { useThemeTokens, type ExtendedThemeTokens } from "../components/theme-tokens";
+import { TimelineToolbarContext, ToolbarItem, ToolbarMetricsContext, TOOLBAR_METRICS, TooltipSideContext } from "../ui/toolbar-button";
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { resolveLanguage } from "../i18n/settings-strings";
 import { useEnhancerPreferences } from "../preferences";
-import { selectionViewLoading, selectionViewMessage, selectionViewRetryable, createSelectionTranslation, type SelectionTranslationView } from "./selection";
-import { useTranslationSettingsState } from "./settings-store";
+import { SelectionTranslationContext, selectionViewLoading, selectionViewMessage, selectionViewRetryable, createSelectionTranslation, type SelectionTranslationView } from "./selection";
+import { translationOffered, useTranslationSettingsState } from "./settings-store";
 import { useTranslateCaller, type TranslationSourceKind } from "./store";
 import { SHOW_ORIGINAL_ICON, TRANSLATE_ICON } from "./ui";
 import { useHover } from "../ui/use-hover";
@@ -19,36 +19,56 @@ import { SpinnerRing } from "../tasks/cards/status-icon";
 
 export type InlineTranslationState = { view: SelectionTranslationView | null; active: boolean; toggle(): void };
 
+export function inlineTranslationLoading(state: InlineTranslationState | undefined): boolean {
+  return Boolean(state?.active && selectionViewLoading(state.view));
+}
+
+export function MarkdownCardTranslation({ text, streaming, children }: {
+  text: string;
+  streaming: boolean;
+  children(state?: InlineTranslationState): ReactNode;
+}) {
+  const scope = useContext(SelectionTranslationContext);
+  const settings = useTranslationSettingsState();
+  if (!scope) return <>{children()}</>;
+  return <InlineTranslation agentId={scope.agentId} kind={scope.kind} text={text} streaming={streaming || scope.streaming}>
+    {(state) => children(translationOffered(settings) ? state : undefined)}
+  </InlineTranslation>;
+}
+
 export function InlineTranslation({ agentId, kind, text, streaming, initialActive = false, children }: {
   agentId: string; kind: TranslationSourceKind; text: string; streaming: boolean; initialActive?: boolean;
   children(state: InlineTranslationState): ReactNode;
 }) {
-  return <InlineTranslationSession agentId={agentId} kind={kind} text={text} streaming={streaming} initialActive={initialActive}>{children}</InlineTranslationSession>;
+  const translation = useInlineTranslation({ agentId, kind, text, streaming, initialActive });
+  return <>{children(translation)}</>;
 }
 
-function InlineTranslationSession({ agentId, kind, text, streaming, initialActive, children }: {
-  agentId: string; kind: TranslationSourceKind; text: string; streaming: boolean; initialActive: boolean;
-  children(state: InlineTranslationState): ReactNode;
-}) {
+const subscribeIdle = () => () => {};
+const readIdle = () => null;
+
+export function useInlineTranslation({ agentId, kind, text, streaming, initialActive = false }: {
+  agentId: string | undefined; kind: TranslationSourceKind; text: string; streaming: boolean; initialActive?: boolean;
+}): InlineTranslationState {
   const caller = useTranslateCaller();
   const paseo = usePaseo();
-  const translation = useMemo(() => createSelectionTranslation({ agentId, kind, text, streaming, waitForStreaming: true, translator: caller,
-    host: paseo ?? undefined }), [agentId, kind, text, paseo]);
-  useEffect(() => { translation.setStreaming(streaming); }, [translation, streaming]);
-  useEffect(() => { translation.setTranslator(caller); }, [translation, caller]);
-  useEffect(() => () => translation.dispose(), [translation]);
-  const view = useSyncExternalStore(translation.subscribe, translation.view, translation.view);
+  const translation = useMemo(() => agentId && text ? createSelectionTranslation({ agentId, kind, text, streaming, waitForStreaming: true, translator: caller,
+    host: paseo ?? undefined }) : null, [agentId, kind, text, paseo]);
+  useEffect(() => { translation?.setStreaming(streaming); }, [translation, streaming]);
+  useEffect(() => { translation?.setTranslator(caller); }, [translation, caller]);
+  useEffect(() => () => translation?.dispose(), [translation]);
+  const view = useSyncExternalStore(translation?.subscribe ?? subscribeIdle, translation?.view ?? readIdle, translation?.view ?? readIdle);
   const [choice, setChoice] = useState({ translation, active: initialActive });
-  useEffect(() => { if (initialActive) translation.start(); }, []);
+  useEffect(() => { if (initialActive) translation?.start(); }, []);
   const active = choice.translation === translation && choice.active;
   const setActive = (active: boolean) => setChoice({ translation, active });
-  const start = translation.start;
+  const start = translation?.start;
   const toggle = () => {
-    if (!active) { setActive(true); if (view?.status !== "done") start(); return; }
-    if (view && selectionViewRetryable(view) && view.status !== "done") { start(); return; }
+    if (!active) { setActive(true); if (view?.status !== "done") start?.(); return; }
+    if (view && selectionViewRetryable(view) && view.status !== "done") { start?.(); return; }
     setActive(false);
   };
-  return <>{children({ view, active, toggle })}</>;
+  return { view, active, toggle };
 }
 
 /** `action`: the hint's verb when there is nothing to retry or restore, "Translate" by default. */
@@ -64,12 +84,12 @@ export function InlineTranslateButtonWithTokens({ state, tokens, testID, base, t
   const { hovered, hoverProps } = useHover();
   const toolbar = useContext(ToolbarMetricsContext);
   const iconSize = timeline ? toolbar.icon : TOOLBAR_METRICS.icon;
-  const tint = useContext(ToolbarHoverTintContext);
+  const inToolbar = useContext(TimelineToolbarContext);
   if (settings.status === "ready" && !settings.values.enabled) return null;
   // While the translation is shown, the button restores the original, and its
   // glyph says so; otherwise it translates (or retries) with the translate mark.
   const showingTranslation = state.active && state.view?.status === "done";
-  const loading = state.active && selectionViewLoading(state.view);
+  const loading = inlineTranslationLoading(state);
   const label = showingTranslation ? (resolveLanguage(preferences.language ?? "system") === "zh" ? "显示原文" : "Show original") : state.active && state.view && selectionViewRetryable(state.view) ? toolbarLabel("Retry", preferences.language) : toolbarLabel(action, preferences.language);
   const glyph = (color: string) => loading
     ? <SpinnerRing size={iconSize} color={color} testID={`${testID}-spinner`} />
@@ -77,11 +97,17 @@ export function InlineTranslateButtonWithTokens({ state, tokens, testID, base, t
       ? <Icon icon={SHOW_ORIGINAL_ICON} size={iconSize} color={color} />
       : <Icon icon={TRANSLATE_ICON} size={iconSize} color={color} />;
   const icon = glyph(tokens.foregroundMuted);
-  if (timeline) return <View style={{ width: size, height: size, alignItems: alignRight ? "flex-end" : "center", justifyContent: "center" }}><TooltipSideContext.Provider value="auto"><ToolbarItem testID={testID} label={label} tokens={tokens} align="end"
-    buttonStyle={{ width: 24, height: 24, borderRadius: radiusV2.block }}
-    onPress={(event) => { event.stopPropagation(); state.toggle(); }}>
-    {({ hovered: over }) => <View pointerEvents="none" testID={`${testID}-fill`}>{tint && over ? glyph(tokens.foreground) : icon}</View>}
-  </ToolbarItem></TooltipSideContext.Provider></View>;
+  if (timeline) {
+    const button = <ToolbarItem testID={testID} label={label} tokens={tokens} timelineAction busy={loading}
+      align={inToolbar ? undefined : "end"}
+      onPress={() => { if (!loading) state.toggle(); }}>
+      {({ hovered: over }) => <View pointerEvents="none" testID={`${testID}-fill`}>{over ? glyph(tokens.foreground) : icon}</View>}
+    </ToolbarItem>;
+    if (inToolbar && !alignRight) return button;
+    return <View style={{ width: size, height: size, alignItems: alignRight ? "flex-end" : "center", justifyContent: "center" }}>
+      <TooltipSideContext.Provider value="auto">{button}</TooltipSideContext.Provider>
+    </View>;
+  }
   return <Pressable accessibilityRole="button" accessibilityLabel={label} testID={testID} hitSlop={6} {...tipProps(label)} {...hoverProps}
     onPress={(event) => { event.stopPropagation(); state.toggle(); }}
     style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center" }}>

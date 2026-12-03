@@ -6,11 +6,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 
-const { copyText, toastShow, toastError, copyElementImage, capabilities, translate, webTranslation, paseo } = vi.hoisted(() => ({
+const { copyText, toastShow, toastError, canCopyImage, copyElementImage, capabilities, translate, webTranslation, paseo } = vi.hoisted(() => ({
   copyText: vi.fn(async (_text: string) => {}),
   toastShow: vi.fn(),
   toastError: vi.fn(),
-  copyElementImage: vi.fn(async (_element: unknown, _options: { background: string }) => {}),
+  canCopyImage: vi.fn(() => true),
+  copyElementImage: vi.fn(async (_element: unknown, _options: { background: string; dark?: boolean }) => {}),
   capabilities: { hover: true, touch: false },
   translate: vi.fn(async (_input: unknown) => ({
     state: "done", translation: "一", targetLanguageCode: "zh", origin: "https://example.com", model: "test",
@@ -42,13 +43,13 @@ vi.mock("../../client/ui/use-input-capabilities", () => ({
   noteHover() {},
   useInputCapabilities: () => ({ ...capabilities, compact: false, native: false }),
 }));
-vi.mock("../../client/ui/element-image", () => ({ canCopyImage: () => true, copyElementImage }));
+vi.mock("../../client/ui/element-image", () => ({ canCopyImage, copyElementImage }));
 
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { buildThemeTokens } = await import("../../client/components/theme-tokens");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
-const { ChatComposerContext } = await import("../../client/ui/chat-composer");
+const { ChatComposerContext, NoComposerContext } = await import("../../client/ui/chat-composer");
 const { SelectionTranslationContext } = await import("../../client/translation/selection");
 const { DEFAULT_TIMELINE_TRANSLATION_SETTINGS, translationSettingsSync } = await import("../../client/translation/settings-store");
 const { getEnhancerPreferences, updateEnhancerPreferences } = await import("../../client/preferences");
@@ -70,13 +71,14 @@ let renderer: ReturnType<typeof TestRenderer.create> | undefined;
 type TestInstance = ReturnType<typeof TestRenderer.create>["root"];
 let previousLanguage = getEnhancerPreferences().language;
 
-function render(text = SOURCE, composer?: { appendText(text: string): boolean }, scoped = false) {
+function render(text = SOURCE, composer?: { appendText(text: string): boolean }, scoped = false, noComposer = false) {
   act(() => {
     renderer = TestRenderer.create(
       React.createElement(SelectionTranslationContext.Provider, {
         value: scoped ? { agentId: "table-agent", kind: "assistant_message", streaming: false } : null,
-      }, React.createElement(ChatComposerContext.Provider, { value: composer },
-        React.createElement(MarkdownView, { text, tokens, variant: "document" }))),
+      }, React.createElement(NoComposerContext.Provider, { value: noComposer },
+        React.createElement(ChatComposerContext.Provider, { value: composer },
+          React.createElement(MarkdownView, { text, tokens, variant: "document" })))),
       { createNodeMock: (element) => domNode((element.props as { style?: unknown; testID?: string }).style,
         (element.props as { testID?: string }).testID) },
     );
@@ -166,6 +168,7 @@ afterEach(() => {
   copyText.mockClear();
   toastShow.mockClear();
   toastError.mockClear();
+  canCopyImage.mockReset();
   copyElementImage.mockReset();
   translate.mockClear();
   webTranslation.mockClear();
@@ -201,6 +204,16 @@ function desktopComposer(available = true) {
 }
 
 describe("Markdown table copy menu", () => {
+  it.each([false, true])("separates the available whole-table and cell actions (translation scope: %s)", (scoped) => {
+    render(SOURCE, undefined, scoped);
+    const dividers = () => renderer!.root.findAll((node) => ["View", "Animated.View"].includes(String(node.type))
+      && node.props.testID === "translation-menu-separator");
+    act(() => entry("Copy as Markdown").props.onHoverIn());
+    expect(dividers()).toHaveLength(scoped ? 3 : 2);
+    doubleClick(2);
+    expect(dividers()).toHaveLength(scoped ? 3 : 2);
+  });
+
   it("binds cell selection to the frame and marks only header and body cells", () => {
     render();
     const cells = renderer!.root.findAll((node) => String(node.type) === "Text"
@@ -241,6 +254,49 @@ describe("Markdown table copy menu", () => {
   const selectedCells = () => renderer!.root.findAll((node) => String(node.type) === "Text"
     && node.props.testID === "markdown-table-cell"
     && StyleSheet.flatten(node.props.style).backgroundColor === tokens.textSelection);
+
+  it.each([0, 2])("copies the header and the whole row of cell %s as an image", async (index) => {
+    render(SOURCE, undefined, true);
+    doubleClick(index);
+    let row = selectedCells()[0]!.parent!;
+    while (String(row.type) !== "View") row = row.parent!;
+    expect(row.findAll((node) => String(node.type) === "Text").map((cell) => cell.children.join("")))
+      .toEqual(index === 0 ? ["A", "B"] : ["one", "two"]);
+    let header = renderer!.root.findAll((node) => String(node.type) === "Text" && node.props.testID === "markdown-table-cell")[0]!.parent!;
+    while (String(header.type) !== "View") header = header.parent!;
+    const imageRows = index === 0 ? [header] : [header, row];
+    const buttons = selectionRow().findAll((node) => String(node.type) === "Pressable");
+    expect(buttons.map((button) => button.props.accessibilityLabel)).toEqual([
+      "Copy selected cell", "Copy as image", "Add to chat", "Translate selected cells",
+    ]);
+    expect(buttons[1]!.findAll((node) => String(node.type) === "Text")[0]!.children).toEqual(["复制为图片"]);
+    await act(async () => { buttons[1]!.props.onPress(); });
+    expect(copyElementImage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ testID: "markdown-table-frame" }), {
+        background: tokens.surface0, dark: tokens.isDark, children: imageRows.map((item) => expect.objectContaining({ mock: item.props.style })),
+      },
+    );
+    expect(copyText).not.toHaveBeenCalled();
+    expect(toastShow).toHaveBeenCalledExactlyOnceWith("已复制为图片");
+    expect(selectedCells()).toHaveLength(0);
+  });
+
+  it("keeps selected cells when image copy fails", async () => {
+    copyElementImage.mockRejectedValueOnce(new Error("denied"));
+    render();
+    doubleClick(2);
+    await act(async () => { entry("Copy as image").props.onPress(); });
+    expect(selectedCells()).toHaveLength(1);
+    expect(toastError).toHaveBeenCalledExactlyOnceWith("复制失败");
+  });
+
+  it("omits image copy from the selection when the clipboard cannot write images", () => {
+    canCopyImage.mockReturnValue(false);
+    render();
+    doubleClick(2);
+    expect(selectedCopy()).toBeDefined();
+    expect(entry("Copy as image")).toBeUndefined();
+  });
 
   it("translates the selected cell with its header in the existing desktop popup and releases the selection", async () => {
     translationSettingsSync.report({
@@ -324,6 +380,19 @@ describe("Markdown table copy menu", () => {
     expect(selectedCells()).toHaveLength(0);
   });
 
+  it("leaves out Quote and Add to chat where no message box belongs, as in the Tasks details", () => {
+    render(SOURCE, { appendText: vi.fn(() => true) }, false, true);
+    const labelled = (label: string) => renderer!.root.findAll((node) => String(node.type) === "Pressable"
+      && node.props.accessibilityLabel === label);
+    act(() => entry("Copy as Markdown").props.onHoverIn());
+    expect(labelled("Copy as image")).toHaveLength(1);
+    expect(labelled("Quote")).toHaveLength(0);
+    doubleClick(2);
+    desktopComposer();
+    expect(selectionRow()).toBeDefined();
+    expect(labelled("Add to chat")).toHaveLength(0);
+  });
+
   it("shows both actions on desktop without the unreleased host composer capability", () => {
     render();
     doubleClick(2);
@@ -356,8 +425,9 @@ describe("Markdown table copy menu", () => {
     render("| Header words | B |\n| --- | --- |\n| **bold** and `code` | two |");
     doubleClick(index);
     expect(selectedCells()).toHaveLength(1);
-    expect(selectedCells()[0]!.props.dataSet).toEqual(index === 0 ? { tableCellRow: 0, tableCellColumn: 0 }
-      : { tableCellRow: 1, tableCellColumn: 0 });
+    expect(selectedCells()[0]!.props.dataSet).toEqual({
+      tableCellRow: index === 0 ? 0 : 1, tableCellColumn: 0, imageOmitBackground: "true",
+    });
     act(() => selectionRow().props.onLayout({ nativeEvent: { layout: { width: 96 } } }));
     // As wide as its row: on web the frame's edge is a ring in its shadow, no border to add.
     expect(runs.at(-2)).toMatchObject({ toValue: 96, duration: 180 });
@@ -600,7 +670,7 @@ describe("Markdown table copy menu", () => {
     expect(frame).toHaveLength(1);
     expect(frame[0]!.findAll((node) => node.props.accessibilityLabel === "Copy as image")).toHaveLength(0);
     expect(frame[0]!.findAll((node) => String(node.type) === "Text" && node.children[0] === "one")).toHaveLength(1);
-    expect(options).toEqual({ background: tokens.surface0 });
+    expect(options).toEqual({ background: tokens.surface0, dark: tokens.isDark });
     expect(toastShow).toHaveBeenCalledExactlyOnceWith("已复制为图片");
     expect(entries().map((node) => node.props.accessibilityLabel)).toEqual(["Copy as Markdown", "Copied"]);
   });

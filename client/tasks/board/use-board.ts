@@ -462,17 +462,39 @@ export function useBoard(
     setFullConversationSearchState(on);
     latest.current.toast.show(latest.current.strings.fullConversationToast(on));
   }, []);
+  const [checkingWrites, setCheckingWrites] = useState<ReadonlySet<string>>(() => new Set());
+  const checkingWritesRef = useRef(new Set<string>());
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const setCheckingWrite = useCallback((key: string, on: boolean) => {
+    if (checkingWritesRef.current.has(key) === on) return;
+    const next = new Set(checkingWritesRef.current);
+    if (on) next.add(key);
+    else next.delete(key);
+    checkingWritesRef.current = next;
+    setCheckingWrites(next);
+  }, []);
   const write = useCallback((agentId: string, operation: TaskOperation, action: () => void) => {
+    const key = `${operation}:${agentId}`;
+    if (checkingWritesRef.current.has(key)) return;
     const current = latest.current;
+    setCheckingWrite(key, true);
     void current.availability.check(agentId, operation).then((issue) => {
-      if (latest.current.paseo !== current.paseo) return;
+      if (!mountedRef.current || latest.current.paseo !== current.paseo) return;
       if (issue) {
         latest.current.toast.error(taskIssueText(issue, latest.current.language));
         return;
       }
       action();
+    }).finally(() => {
+      if (mountedRef.current) setCheckingWrite(key, false);
     });
-  }, []);
+  }, [setCheckingWrite]);
   const setLaneWidth = useCallback((width: LaneWidth) => {
     void updateDevice({ laneWidth: width }).catch(() => latest.current.toast.error(latest.current.strings.laneWidth.saveFailed));
   }, [updateDevice]);
@@ -592,11 +614,6 @@ export function useBoard(
 
   const [checkingAllRead, setCheckingAllRead] = useState(false);
   const checkingAllReadRef = useRef(false);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
   const readAll = useCallback(() => {
     const current = latest.current;
     if (!current.read.available || checkingAllReadRef.current || current.read.batchPending) return;
@@ -651,9 +668,21 @@ export function useBoard(
   }, []);
   const archiveAllPending = checkingAllArchive || archive.batchPending;
 
-  const guardedRead = useMemo(() => ({ ...read, press: (card: TaskCard) => write(card.id, "read", () => read.press(card)) }), [read, write]);
-  const guardedUnarchive = useMemo(() => ({ ...unarchive, press: (agentId: string) => write(agentId, "unarchive", () => unarchive.press(agentId)) }), [unarchive, write]);
-  const guardedArchive = useMemo(() => ({ ...archive, press: (agentId: string) => write(agentId, "archive", () => archive.press(agentId)) }), [archive, write]);
+  const guardedRead = useMemo(() => ({
+    ...read,
+    pending: (agentId: string) => read.pending(agentId) || checkingWrites.has(`read:${agentId}`),
+    press: (card: TaskCard) => write(card.id, "read", () => read.press(card)),
+  }), [read, write, checkingWrites]);
+  const guardedUnarchive = useMemo(() => ({
+    ...unarchive,
+    pending: (agentId: string) => unarchive.pending(agentId) || checkingWrites.has(`unarchive:${agentId}`),
+    press: (agentId: string) => write(agentId, "unarchive", () => unarchive.press(agentId)),
+  }), [unarchive, write, checkingWrites]);
+  const guardedArchive = useMemo(() => ({
+    ...archive,
+    pending: (agentId: string) => archive.pending(agentId) || checkingWrites.has(`archive:${agentId}`),
+    press: (agentId: string) => write(agentId, "archive", () => archive.press(agentId)),
+  }), [archive, write, checkingWrites]);
 
   const board = {
     hostId,

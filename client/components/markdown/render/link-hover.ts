@@ -1,8 +1,7 @@
 /**
- * Web only: a prose link shows a dashed underline under its label while a
- * pointer is over it, and dims while pressed. One page rule keyed on `data-bclink`
- * does it, so no link holds hover state or re-renders on a mouse move
- * (React Native Web's nested `Text` has no hover events anyway).
+ * Web only: links and file paths share the same dashed hover underline.
+ * Prose links use CSS hover because React Native Web's nested `Text` has no
+ * hover events. File paths already track pointer hover for their toolbar.
  */
 
 const STYLE_ELEMENT_ID = "better-paseo-link-hover";
@@ -16,28 +15,30 @@ export function dashKey(color: string): string {
 }
 
 /** The rules shared by every link, whatever its colour. */
-export const LINK_BASE_RULE = "[data-bclink] { cursor: pointer; } [data-bclink]:active { opacity: 0.6; }";
+export const LINK_BASE_RULE = "[data-bclink] { cursor: pointer; } [data-bclink]:active { opacity: 0.6; } " +
+  `[data-bcpathhover] { ${dashBackground("currentColor")} }`;
+
+function dashBackground(color: string): string {
+  const { dash, gap, height } = LINK_RULE;
+  return `background-image: linear-gradient(to right, ${color} 0px, ${color} ${dash}px, transparent ${dash}px, transparent ${dash + gap}px); ` +
+    `background-size: ${dash + gap}px ${height}px; background-repeat: repeat-x; background-position: 0 100%;`;
+}
 
 /**
  * The hover dashes for one link colour. The dashed line is a background on
  * the label alone (`linkLabelProps`), so it never runs under the favicon and
  * its dash and gap are fixed (a dashed text decoration sizes both from its
- * thickness). The 1px bottom padding sets it 2px further below the text than
- * the box's own edge; an inline box's padding moves no line. Each colour has
- * its own rule, selected by the link's `data-bcdash`, so two themes on one
- * page each keep theirs.
+ * thickness). Bottom padding moves the dashes without changing the line box.
+ * An inline code chip needs more clearance so pixel rounding doesn't paint
+ * the dashes against its rounded bottom edge.
+ * Each colour has its own rule, selected by the link's `data-bcdash`, so two
+ * themes on one page each keep theirs.
  */
 export function linkHoverRule(color: string): string {
-  const { dash, gap, height } = LINK_RULE;
-  const dashes = `background-image: linear-gradient(to right, ${color} 0px, ${color} ${dash}px, transparent ${dash}px, transparent ${dash + gap}px); ` +
-    `background-size: ${dash + gap}px ${height}px; background-repeat: repeat-x; background-position: 0 100%;`;
+  const dashes = dashBackground(color);
   const link = `[data-bclink][data-bcdash="${dashKey(color)}"]:hover [data-bclinklabel]`;
   return `${link} { ${dashes} padding-bottom: 1px; } ` +
-    // A code span inside the label has its own fill, which would cover the
-    // label's dashes: it draws them too, over its fill, with no padding of its
-    // own so nothing moves on hover. Only code spans (`data-pmono`): a bold
-    // run has no fill, and dashes of its own would double the label's.
-    `${link} [data-pmono] { ${dashes} }`;
+    `${link}:has([data-pmono]) { padding-bottom: 3px; }`;
 }
 
 export const linkHoverProps = { dataSet: { bclink: "" } } as const;
@@ -45,7 +46,7 @@ export const linkHoverProps = { dataSet: { bclink: "" } } as const;
 export const linkLabelProps = { dataSet: { bclinklabel: "" } } as const;
 
 /** Marks this build's rules on the page's style element; an older build's are replaced. */
-const RULES_VERSION = "2";
+const RULES_VERSION = "5";
 const added = new Set<string>();
 
 /**

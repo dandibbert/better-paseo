@@ -10,11 +10,12 @@ vi.mock("react-native", async () => ({ ...await import("./helpers/rn-mock"), UIM
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return { Icon: (props: object) => React.createElement("Icon", props), ScrollView: rn.ScrollView,
-    Modal: rn.View, TextInput: rn.TextInput };
+    Modal: rn.View, TextInput: rn.TextInput, useToast: () => ({ error() {} }) };
 });
 vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: () => async () => null, usePaseo: () => null }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
+const { PathContext } = await import("../../client/ui/path-text");
 const { MarkdownProse } = await import("../../client/components/markdown/render/prose");
 const { buildStyles, variantMetrics } = await import("../../client/components/markdown/render/styles");
 const { buildThemeTokens } = await import("../../client/components/theme-tokens");
@@ -34,10 +35,11 @@ const context = { tokens, metrics, styles: buildStyles(tokens, "document", metri
   links: { favicon: null, pane: "pane-test" } };
 const inline = (source: string) => Lexer.lexInline(source, { gfm: true });
 
-async function render(source: string) {
+async function render(source: string, paths?: React.ContextType<typeof PathContext>, renderContext = context) {
   let renderer!: ReturnType<typeof TestRenderer.create>;
   await act(async () => {
-    renderer = TestRenderer.create(React.createElement(MarkdownProse, { context, style: context.styles.paragraph, tokens: inline(source) }));
+    const prose = React.createElement(MarkdownProse, { context: renderContext, style: renderContext.styles.paragraph, tokens: inline(source) });
+    renderer = TestRenderer.create(paths ? React.createElement(PathContext.Provider, { value: paths }, prose) : prose);
   });
   return renderer;
 }
@@ -79,6 +81,25 @@ describe("prose web links", () => {
     });
   }
 
+  it("spaces web links beside prose without inserting selectable characters", async () => {
+    os.__rnMockOS = "web";
+    for (const [source, left, right] of [
+      ["打开[插件首页预览](./preview.html)，", 4, 4],
+      ["切换[中文 README](./README-zh.md)和", 4, 4],
+      ["和[英文 README](http://localhost:3000/README)。", 4, 4],
+      ["在 [本地文件](./README.md) 查看", 0, 0],
+      ["在[我的工单](https://example.com)查看", 4, 4],
+      ["在 [我的工单](https://example.com) 查看", 0, 0],
+      ["[我的工单](https://example.com)查看", 0, 4],
+      ["在[我的工单](https://example.com)", 4, 0],
+    ] as const) {
+      const renderer = await render(source);
+      const style = flat(links(renderer)[0]!.props.style);
+      expect([style.marginLeft ?? 0, style.marginRight ?? 0]).toEqual([left, right]);
+      await act(async () => renderer.unmount());
+    }
+  });
+
   it("opens the address when pressed, and dims while held on native", async () => {
     os.__rnMockOS = "android";
     const open = vi.spyOn(Linking, "openURL").mockResolvedValue(true);
@@ -108,20 +129,58 @@ describe("prose web links", () => {
     expect(rule).toContain(`[data-bclink][data-bcdash="2f5fb3"]:hover [data-bclinklabel] { background-image: linear-gradient(to right, #2F5FB3 0px, #2F5FB3 3px, transparent 3px, transparent 5px);`);
     expect(rule).toContain("background-size: 5px 0.5px;");
     expect(rule).toContain("background-position: 0 100%; padding-bottom: 1px;");
-    // A code span inside the label draws the same dashes over its own fill, without padding.
-    expect(rule).toMatch(/\[data-bclinklabel\] \[data-pmono\] \{ background-image: linear-gradient\(to right, #2F5FB3[^}]*background-position: 0 100%; \}/);
     expect(rule).not.toContain("[data-bclinklabel] *");
     expect(rule).not.toContain("text-decoration");
     await act(async () => renderer.unmount());
   });
 
+  it("draws one hover underline for a commit link with an inline code chip", async () => {
+    os.__rnMockOS = "web";
+    const webTokens = buildThemeTokens(colors, undefined, { platform: "web" });
+    const webContext = { ...context, tokens: webTokens, styles: buildStyles(webTokens, "document", metrics) };
+    const renderer = await render("[提交 `abcdef0`](https://github.com/example/project/commit/abcdef0)", undefined, webContext);
+    const label = links(renderer)[0]!.find((node) => String(node.type) === "Text" && node.props.dataSet?.bclinklabel === "");
+    const chip = label.find((node) => String(node.type) === "Text" && node.props.dataSet?.pmono === "");
+    expect(flat(chip.props.style).backgroundColor).toBe(webTokens.v2.surface2);
+    const rule = linkHoverRule(webTokens.link);
+    expect(rule.match(/background-image:/g)).toHaveLength(1);
+    expect(rule).toContain("[data-bclinklabel]:has([data-pmono]) { padding-bottom: 3px; }");
+    await act(async () => renderer.unmount());
+  });
+
+  it("anchors file cards on inline code paths while retaining their code styling and click target", async () => {
+    os.__rnMockOS = "web";
+    const reveal = vi.fn();
+    const renderer = await render("已配置 `~/.config/app/settings.conf` 和 `~/.config/app/config`，见 `src/main.ts:12`，运行 `app --help`。", {
+      roots: [], cwd: "/tmp/project", home: "/home/alice", mode: "relative", reveal,
+    });
+    const paths = links(renderer);
+    expect(paths.map(({ props }) => props.dataSet)).toEqual([
+      { pmono: "", bcfilehome: "/home/alice", bclinkhref: "file:/home/alice/.config/app/settings.conf", bclinkpane: "pane-test" },
+      { pmono: "", bcfilehome: "/home/alice", bclinkhref: "file:/home/alice/.config/app/config", bclinkpane: "pane-test" },
+      { pmono: "", bcfilehome: "/home/alice", bclinkhref: "file:/tmp/project/src/main.ts", bclinkpane: "pane-test" },
+    ]);
+    expect(paths.map(({ props }) => props.children)).toEqual(["~/.config/app/settings.conf", "~/.config/app/config", "src/main.ts:12"]);
+    paths[1]!.props.onPress();
+    expect(reveal).toHaveBeenCalledWith("~/.config/app/config", expect.any(Function));
+    await act(async () => renderer.unmount());
+
+    const labelledLink = await render("[`src/main.ts`](https://example.com/source)", {
+      roots: [], cwd: "/tmp/project", mode: "relative",
+    });
+    expect(links(labelledLink).map(({ props }) => props.dataSet.bclinkhref)).toEqual(["https://example.com/source", undefined]);
+    await act(async () => labelledLink.unmount());
+  });
+
   it("replaces a hover rule an older build left, and keeps one rule per link colour", () => {
-    const style = { id: "", textContent: "[data-bclink]:hover { text-decoration-line: underline; }", attrs: {} as Record<string, string>,
+    const style = { id: "", textContent: "[data-bclinklabel] [data-pmono] { background-image: linear-gradient(blue, blue); }",
+      attrs: { "data-version": "3" } as Record<string, string>,
       getAttribute(name: string) { return this.attrs[name] ?? null; }, setAttribute(name: string, value: string) { this.attrs[name] = value; } };
     const head = { appendChild: vi.fn() };
     vi.stubGlobal("document", { head, getElementById: (id: string) => (id === "better-paseo-link-hover" ? style : null), createElement: vi.fn() });
     ensureLinkHoverStyle("#2F5FB3");
-    expect(style.textContent).not.toContain("text-decoration-line");
+    expect(style.textContent).not.toContain("[data-bclinklabel] [data-pmono]");
+    expect(style.textContent).toContain("[data-bcpathhover] { background-image: linear-gradient(to right, currentColor 0px, currentColor 3px, transparent 3px, transparent 5px); background-size: 5px 0.5px;");
     expect(style.textContent).toContain(linkHoverRule("#2F5FB3"));
     // A second theme on the page adds its own rule; the first one stays.
     ensureLinkHoverStyle("#7AA7F5");
@@ -239,6 +298,20 @@ describe("favicon updates reach only what shows that site", () => {
     const renderer = await render("[docs](https://www.example.org:8443/docs)");
     const image = renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === "inline-favicon-image")[0]!;
     expect(image.props.source).toEqual({ uri: "https://www.example.org:8443/favicon.ico" });
+    await act(async () => renderer.unmount());
+  });
+
+  it("marks file links with their resolved paths and keeps the original press action", async () => {
+    os.__rnMockOS = "web";
+    const reveal = vi.fn();
+    const renderer = await render("[Download APK](build/app%20release.apk) [Notes](~/notes/plan.md)", {
+      cwd: "/repo", home: "/home/alice", mode: "relative", roots: [], reveal,
+    });
+    const [apk, notes] = links(renderer);
+    expect(apk!.props.dataSet).toMatchObject({ bclinkhref: "file:/repo/build/app release.apk", bclinkpane: "pane-test" });
+    expect(notes!.props.dataSet.bclinkhref).toBe("file:/home/alice/notes/plan.md");
+    await act(async () => apk!.props.onPress());
+    expect(reveal).toHaveBeenCalledWith("/repo/build/app release.apk", expect.any(Function));
     await act(async () => renderer.unmount());
   });
 
