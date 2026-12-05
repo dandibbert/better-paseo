@@ -125,11 +125,26 @@ export function bindRowHover(node: unknown, enter: () => void, leave: () => void
 export const MENU_SHORTCUT = "bcMenuShortcut";
 export type MenuShortcutEvent = MouseEvent & { [MENU_SHORTCUT]?: string };
 
+/**
+ * Marks a link whose right click opens Paseo's link menu (open, copy the
+ * absolute or relative path, reveal in Finder). The link's own handler is a
+ * React one, which runs after any native listener on an element around it, so
+ * those listeners must leave the click to the link themselves.
+ */
+export const LINK_MENU_ATTRIBUTE = "data-bp-link-menu";
+
+/** Whether a right click on `target` belongs to a link's own menu. */
+export function opensLinkMenu(target: EventTarget | null): boolean {
+  const closest = (target as { closest?: (selector: string) => unknown } | null)?.closest;
+  return typeof closest === "function" && closest.call(target, `[${LINK_MENU_ATTRIBUTE}]`) != null;
+}
+
 export function bindContextMenu(node: unknown, open: (point: { x: number; y: number }, target: EventTarget | null, shortcut?: string) => void): () => void {
   if (Platform.OS !== "web") return () => {};
   const element = node as HTMLElement | null;
   if (typeof element?.addEventListener !== "function") return () => {};
   const handle = (event: MouseEvent) => {
+    if (opensLinkMenu(event.target)) return;
     event.preventDefault();
     open({ x: event.clientX, y: event.clientY }, event.target, (event as MenuShortcutEvent)[MENU_SHORTCUT]);
   };

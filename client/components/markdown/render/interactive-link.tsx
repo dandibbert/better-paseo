@@ -3,6 +3,7 @@ import { Platform, type TextProps } from "react-native";
 import { ProseSpan } from "../../../ui/prose-text";
 import type { NativeFileLinkSource } from "../native-file-links";
 import type { RenderContext } from "./context";
+import { LINK_MENU_ATTRIBUTE } from "../../../web";
 
 type InlineLinkTextProps = Pick<TextProps,
   "accessibilityRole" | "accessibilityLabel" | "accessibilityHint" | "selectable" | "style" | "onPressIn" | "onPressOut"> & {
@@ -43,7 +44,7 @@ export function InteractiveLinkSpan({
   if (Platform.OS !== "web" || !showMenu) return element;
 
   return (
-    <span title={source.href} onContextMenu={(event: React.MouseEvent<HTMLSpanElement>) => {
+    <span title={source.href} {...{ [LINK_MENU_ATTRIBUTE]: "" }} onContextMenu={(event: React.MouseEvent<HTMLSpanElement>) => {
       event.preventDefault();
       event.stopPropagation();
       showMenu(source, { x: event.pageX, y: event.pageY });

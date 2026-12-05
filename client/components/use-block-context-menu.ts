@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Platform } from "react-native";
+import { opensLinkMenu } from "../web";
 
 export interface BlockMenuRequest<T> { point: { x: number; y: number }; data: T }
 
@@ -25,7 +26,7 @@ export function useBlockContextMenu<T>(ref: RefObject<unknown>, read: (point: { 
     };
     const onContextMenu = (event: MouseEvent) => {
       // A control inside that handled the click itself (a table's cell drag) keeps it.
-      if (event.shiftKey || event.defaultPrevented) return;
+      if (event.shiftKey || event.defaultPrevented || opensLinkMenu(event.target)) return;
       const point = { x: event.clientX, y: event.clientY };
       const data = latest.current(point);
       if (data === null) return;
