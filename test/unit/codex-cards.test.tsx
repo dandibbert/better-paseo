@@ -1,6 +1,14 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("react-native", () => import("./helpers/rn-mock"));
+vi.mock("../../client/ui/use-input-capabilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../client/ui/use-input-capabilities")>();
+  const { Platform } = await import("./helpers/rn-mock");
+  return { ...actual, useInputCapabilities: () => {
+    const desktop = Platform.OS === "web";
+    return { hover: desktop, touch: !desktop, compact: !desktop, native: !desktop };
+  } };
+});
 const toastShow = vi.fn();
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: (props: object) => React.createElement("Icon", props),
@@ -170,7 +178,7 @@ describe("Codex output files", () => {
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
       expect(byId(tree, "codex-file-group")).toHaveLength(1);
       const json = JSON.stringify(tree.toJSON());
-      for (const text of ["report.pdf", "PDF document", "table.xlsx", "Spreadsheet", "2.4 MB"]) expect(json).toContain(text);
+      for (const text of ["report.pdf", "PDF", "table.xlsx", "XLSX", "2.4 MB"]) expect(json).toContain(text);
       expect(json).not.toContain(":codex-file-citation");
       expect(statCalls).toHaveLength(2);
     } finally { act(() => tree.unmount()); }
@@ -188,43 +196,58 @@ describe("Codex output files", () => {
     };
     let tree!: Tree;
     act(() => { tree = TestRenderer.create(<MarkdownView codexDirectives text={a} tokens={buildThemeTokens(colors)} variant="document" />, { createNodeMock: () => node }); });
-    const copyButtons = () => tree.root.findAll((item) => typeof item.type !== "string" && item.props.accessibilityLabel === "Copy path" && item.props.accessibilityRole === "button");
+    const actions = () => byId(tree, "codex-file-actions")[0]!;
+    const fileContent = () => byId(tree, "codex-file-output")[0]!;
     try {
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-      expect(copyButtons()).toHaveLength(0);
+      expect(actions().props.pointerEvents).toBe("none");
+      const contentStyle = fileContent().props.style;
       fire(node, "pointerenter");
-      expect(copyButtons().length).toBeGreaterThan(0);
+      expect(actions().props.pointerEvents).toBe("box-none");
+      expect(fileContent().props.style).toEqual(contentStyle);
       // React Native Web ends a Pressable's hover when the pointer enters a nested Pressable.
       const row = byId(tree, "codex-file-output")[0]!;
       if (row.props.onHoverOut) act(() => row.props.onHoverOut());
       fire(doc, "pointermove", child);
-      expect(copyButtons().length).toBeGreaterThan(0);
+      expect(actions().props.pointerEvents).toBe("box-none");
       fire(node, "pointerleave");
-      expect(copyButtons()).toHaveLength(0);
+      expect(actions().props.pointerEvents).toBe("none");
     } finally { act(() => tree.unmount()); }
   });
 
-  it("names each file row action on hover", async () => {
+  it("highlights only the hovered file action and names it after a delay", async () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
     const child = {};
     const doc = Object.assign(new EventTarget(), { defaultView: new EventTarget(), elementFromPoint: () => child });
     const node = Object.assign(new EventTarget(), { ownerDocument: doc, contains: (target: unknown) => target === node || target === child });
+    const tokens = buildThemeTokens(colors);
     let tree!: Tree;
     act(() => { tree = TestRenderer.create(<PathContext.Provider value={{ roots: [], mode: "relative", reveal() {} }}>
-      <MarkdownView codexDirectives text={a} tokens={buildThemeTokens(colors)} variant="document" />
+      <MarkdownView codexDirectives text={a} tokens={tokens} variant="document" />
     </PathContext.Provider>, { createNodeMock: () => node }); });
     try {
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
       act(() => { node.dispatchEvent(Object.assign(new Event("pointerenter"), { pointerType: "mouse", clientX: 10, clientY: 10 })); });
       const action = (label: string) => tree.root.find((item) => typeof item.type === "string" && item.props.accessibilityLabel === label && item.props.accessibilityRole === "button");
+      const fill = (label: string) => action(label).find((item) =>
+        typeof item.type === "string" && item.props.testID === "toolbar-icon-fill").props.style.backgroundColor;
+      const color = (label: string) => action(label).find((item) => String(item.type) === "Icon").props.color;
+      const labels = ["Open", "Open folder", "Copy path"];
       const texts = () => tree.root.findAll((item) => (item.type as unknown) === "Text").map((item) => item.children.join(""));
       vi.useFakeTimers();
-      for (const label of ["Open", "Open folder", "Copy path"]) {
+      for (const label of labels) {
+        expect(fill(label)).toBe("transparent");
+        expect(color(label)).toBe(tokens.foregroundMuted);
         act(() => { action(label).props.onHoverIn(); });
+        expect(fill(label)).not.toBe("transparent");
+        expect(color(label)).toBe(tokens.foreground);
+        for (const other of labels.filter((entry) => entry !== label)) expect(fill(other)).toBe("transparent");
         expect(texts()).not.toContain(label);
         act(() => { vi.advanceTimersByTime(TOOLBAR_TOOLTIP_MS); });
         expect(texts()).toContain(label);
         act(() => { action(label).props.onHoverOut(); });
+        expect(fill(label)).toBe("transparent");
+        expect(color(label)).toBe(tokens.foregroundMuted);
         expect(texts()).not.toContain(label);
       }
     } finally { vi.useRealTimers(); act(() => tree.unmount()); }
