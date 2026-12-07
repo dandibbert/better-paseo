@@ -994,7 +994,9 @@ and hides Agent steps and the Tool calls, Spacing, Messages and Hover previews g
 | Spacing | Tight reply | On | Reduces the gap from 16pt to 4pt when a finished reply is followed by a plugin row, including a checklist. Turn off if they overlap. |
 | Messages | Enhanced prompt bubble | Off | Keeps Copy visible and shows the newest turn's token usage. Paseo 0.14.0 to 0.19.1 do not pass a prompt's images or attachments to it, and it has no rewind menu; leave it off if you need them. Changing it updates existing prompts too. |
 | Messages | Plugin markdown for replies | On | Off hands replies to Paseo, restoring its full footer and enabling host images and Paseo's file links. Mermaid diagrams work with plugin Markdown on. |
-| Messages | Let genui render interactive replies | Off | Hands replies with `ui` or `app` code blocks to another renderer. Without one, Paseo shows ordinary Markdown without the plugin reply footer. |
+| Messages | Let genui render interactive replies | On | Hands replies with `ui` or `app` code blocks to another renderer. Without one, Paseo shows ordinary Markdown without the plugin reply footer. |
+| Messages | Reply footer | On | The plugin footer under each completed turn's final reply: Copy, model, time, duration and Translate. Paseo 0.17.5 and later draw their own footer (Copy, Fork, duration) below it; turn this off to keep only Paseo's. |
+| Messages | Select text in table cells | Off | Phones only: lets a long press inside a Markdown table cell select part of its text like a paragraph, turning off whole-cell selection gestures. |
 | Messages | Tools left to other plugins | Empty | Tool names or MCP server names, separated by commas, whose calls Paseo or another plugin draws. |
 | Messages | Site icons from Google | Off | When a linked site has no favicon of its own, ask Google's favicon service, which sends those domains to Google. Names that resolve to an intranet address are never sent, nor any behind a fake-IP proxy. |
 | Messages | Page titles in link cards | On | Web and desktop: the link card shows the page's title, which the daemon reads; intranet names and addresses are never read. |
@@ -1075,16 +1077,18 @@ minimal phone cards), and so do Automatic titles and Translation.
 
 ## Finding text
 
-Paseo's chat find (Ctrl/Cmd+F) cannot reveal a row a plugin draws. Better Paseo therefore takes
-Ctrl/Cmd+F on desktop and web and opens its own find bar over the chat. It searches everything
-rendered, including tool cards and structured question transcripts: Enter for the next match,
-Shift+Enter for the previous, Escape to close. It only sees loaded messages; scroll up to include
-older history.
+Paseo's chat find (Cmd+F on macOS, Ctrl+F on Windows and Linux) cannot reveal a row a plugin
+draws. Better Paseo therefore takes the same key on desktop and web, including from the chat's
+message box, and opens its own find bar over the chat. It searches everything rendered, including
+tool cards and structured question transcripts: Enter for the next match, Shift+Enter for the
+previous, Escape to close. It only sees loaded messages; scroll up to include older history.
+
+On macOS Ctrl+F is never taken: in a text field it still moves the caret a character forward.
 
 To use Paseo's native find for replies, which also searches unloaded history, turn off **Plugin
 markdown for replies** (and **Enhanced prompt bubble** if it is on). Paseo then draws replies and
-prompts itself and Ctrl/Cmd+F opens its own find. Tool, reasoning and checklist cards stay with the
-plugin.
+prompts itself and Cmd+F (Ctrl+F on Windows and Linux) opens its own find. Tool, reasoning and
+checklist cards stay with the plugin.
 
 ## Opening files
 
@@ -1107,7 +1111,9 @@ directory, on the daemon's machine. **Open files with** picks one of the editors
   installer or any file with an execute bit is only revealed in Finder (`open -R`), so a press
   never runs it, and so is a file no app claims.
 - **Windows:** Explorer selects the file, or opens the folder.
-- **Other systems:** `xdg-open` opens the file's directory, or the folder itself.
+- **Other systems:** `xdg-open` opens the file's directory, or the folder itself. On a host without
+  `xdg-open`, such as a headless server or a container, there is no screen to open it on, so the
+  press copies the absolute path instead, with a toast, as on a touch device.
 
 On web and desktop an HTML file in a reply opens in the default browser. On a touch device a press
 on any other file copies its path, with a toast (see [Paths, copying and

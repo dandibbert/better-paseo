@@ -164,6 +164,7 @@ describe("file links in the timeline", () => {
 
   it("opens sidebar files in place and discards the preview on a task switch", async () => {
     platform.__rnMockOS = "web";
+    state.hover = true;
     updateEnhancerPreferences({ blockDetails: true });
     const sidebar = (task: string) => React.createElement(SidebarFilePanel, { taskId: task },
       React.createElement(MarkdownView, { text: "[Results](/repo/run.xcresult) [Notes](/repo/notes.md)", tokens, variant: "document", onRevealPath: reveal }));
@@ -256,6 +257,13 @@ describe("file links in the timeline", () => {
     expect(entry.copies().map((copy) => copy.label)).toEqual(["Copy path", "Copy file content"]);
     platform.__rnMockOS = "web";
     let panel!: ReturnType<typeof TestRenderer.create>;
+    // On touch "Open file" would open it on the daemon's machine, out of sight: only the copy stays.
+    act(() => { panel = TestRenderer.create(React.createElement(React.Fragment, null, entry.render())); });
+    const labels = () => panel.root.findAll((node) => String(node.type) === "Pressable").map((node) => node.props.accessibilityLabel);
+    expect(labels()).toContain("Copy file content");
+    expect(labels()).not.toContain("Open file");
+    act(() => panel.unmount());
+    state.hover = true;
     act(() => { panel = TestRenderer.create(React.createElement(React.Fragment, null, entry.render())); });
     expect(texts(panel.root)).toContain("Plan");
     expect(texts(panel.root)).toContain("Body text");
@@ -393,6 +401,7 @@ describe("file links in the timeline", () => {
     expect(entry.copies().find((item) => item.id === "path")?.text).toBe(mainFile);
     expect(entry.copies().find((item) => item.id === "content")?.text).toBe("fn main() {}");
     let panel!: ReturnType<typeof TestRenderer.create>;
+    state.hover = true;
     act(() => { panel = TestRenderer.create(React.createElement(React.Fragment, null, entry.render())); });
     expect(texts(panel.root)).toContain("fn main() {}");
     const open = panel.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "Open file")[0]!;
@@ -533,6 +542,23 @@ describe("file links in the timeline", () => {
     expect(readDetails("file-agent").openId).toBe(`file-agent:file:${path}`);
     expect(close).toHaveBeenCalledOnce();
     expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it("keeps plain-text file preview styles stable when the details host re-renders", async () => {
+    updateEnhancerPreferences({ blockDetails: true });
+    state.read.mockResolvedValueOnce({ path: "/tmp/sample.conf", text: "a=1\nb=2\nc=3", bytes: 11, error: null });
+    render("[sample.conf](/tmp/sample.conf)");
+    platform.__rnMockOS = "ios";
+    await pressLink("/tmp/sample.conf");
+    const entry = getBlock("file-agent", "file-agent:file:/tmp/sample.conf")!;
+    let panel!: ReturnType<typeof TestRenderer.create>;
+    const Host = ({ tick }: { tick: number }) => React.createElement(React.Fragment, { key: "host" }, tick >= 0 ? entry.render() : null);
+    act(() => { panel = TestRenderer.create(React.createElement(Host, { tick: 0 })); });
+    const textNode = () => panel.root.find((node) => String(node.type) === "Text" && node.props.onTextLayout);
+    const firstStyle = textNode().props.style;
+    act(() => { panel.update(React.createElement(Host, { tick: 1 })); });
+    expect(textNode().props.style).toBe(firstStyle);
+    act(() => panel.unmount());
   });
 
   it("copies the link label on touch for unsupported files and when block details are off", async () => {

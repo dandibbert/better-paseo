@@ -56,8 +56,8 @@ import { TimelineTailHub } from "./components/hub-live";
 import { AssistantFooter } from "./components/turn-footer";
 import { SystemCard } from "./components/system-card";
 import { parseSystemEnvelope } from "./system-envelope";
-import { useIsTimelineTail, useNoteTimelineItem, useTextItemTailKey, useTimelineTailAt } from "./timeline-tail";
-import { useHasEntryAfter, useNextEntryIsRow, useTimelineEntry, useTimelineToolGroup } from "./timeline-order";
+import { textItemTailKey, useIsTimelineTail, useNoteTimelineItem, useTextItemTailKey, useTimelineTailAt } from "./timeline-tail";
+import { useHasEntryAfter, useNextEntryIsRow, useTimelineEntry, useTimelineToolGroup, viewBox } from "./timeline-order";
 import { useHostStacksRows } from "./host-row-gap";
 import { BlockPlacementContext, type BlockKind } from "./details/contracts";
 import { DetailsHostSlot } from "./details/shell/details-host-slot";
@@ -142,8 +142,10 @@ export interface LiveNoticePayload {
  * An empty slot (a member a merged row draws, a todo item another item of
  * its update draws) cannot take its gap back: a negative margin on a view
  * with no height leaves the host's wrapper at zero, not below it, so the 16pt
- * under it stays on a host that spaces rows. A checklist takes its empty
- * siblings' gaps back itself (`state/todo-timeline.ts`).
+ * under it stays on a host that spaces rows. The row drawing them takes them
+ * back instead: a merged row the gaps of its other members, which sit right
+ * under it (`rowGapStyle`); a checklist the gaps of its empty siblings
+ * (`state/todo-timeline.ts`).
  */
 export const ROW_GAP_COMPENSATION = 12;
 
@@ -160,13 +162,15 @@ const rowGapStyles = StyleSheet.create({
 const ReasoningCardMemo = memo(ReasoningCard);
 
 /**
- * The row's own take-back, plus the host's gap under each hidden copy of its
- * call right below it (`countCopiesBelow`). The host's wrapper stops at zero
- * height, so the row takes back no more than its own height.
+ * The row's own take-back, plus the host's gap under each empty slot right
+ * below it: hidden copies of its call (`countCopiesBelow`) and the other
+ * members of a merged row. The host's wrapper stops at zero height, and a
+ * row pulled further would lie over the item below, so the row takes back no
+ * more than its own height; until that is known (0), only its own gap.
  */
-function rowGapStyle(compensated: boolean, copiesBelow: number, height: number): ViewStyle | undefined {
-  if (copiesBelow === 0) return compensated ? rowGapStyles.compensated : undefined;
-  const take = (compensated ? ROW_GAP_COMPENSATION : 0) + copiesBelow * HOST_ITEM_GAP;
+function rowGapStyle(compensated: boolean, emptyBelow: number, height: number): ViewStyle | undefined {
+  if (emptyBelow === 0 || height <= 0) return compensated ? rowGapStyles.compensated : undefined;
+  const take = (compensated ? ROW_GAP_COMPENSATION : 0) + emptyBelow * HOST_ITEM_GAP;
   return { marginBottom: -Math.min(take, height) };
 }
 
@@ -229,6 +233,19 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
     timestamp.getTime(),
   );
   const groupFailed = group?.some((call) => call.status === "failed") ?? false;
+  // A merged row's other members draw nothing, each leaving the host's gap
+  // right under this row (none on a stacking host); the row takes those back.
+  // Members arrive after the row mounts, when a layout handler added then
+  // never fires (React Native Web observes only from mount; native reports
+  // only changes), and one on every row costs the web a forced layout each
+  // time the list resizes. So a merged row measures itself after each of its
+  // renders (opening, closing, a new member), before the frame is drawn.
+  const membersBelow = hostStacks || group === null ? 0 : group.length - 1;
+  const [rowHeight, setRowHeight] = useState(0);
+  useLayoutEffect(() => {
+    // Whole points: a native height can alternate by a fraction between layouts.
+    if (membersBelow > 0) setRowHeight(Math.floor(viewBox(rootRef.current)?.height ?? 0));
+  });
 
   // The daemon side owns the shell, so revealing a file is one RPC. Paths
   // arrive absolute (PathText resolves them); errors are shown in a toast.
@@ -293,7 +310,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
       {...probe.viewProps}
       style={group === null ? undefined : rowGapStyle(
         !boundaryBelow && compensatesRow(preferences.compactRowSpacing, anythingBelow, rowBelow, hostStacks),
-        hostStacks ? 0 : copiesBelow, copiesBelowHeight,
+        (hostStacks ? 0 : copiesBelow) + membersBelow, membersBelow > 0 ? rowHeight : copiesBelowHeight,
       )}
     >
       {group !== null ? (
@@ -990,7 +1007,8 @@ const TurnFooter = memo(function TurnFooter({
   const running = useAgent(agentId, (agent) => agent.status === "running");
   const paseo = usePaseo();
   const timing = useTurnFooter(paseo, agentId, at.getTime(), text, running, streaming);
-  if (!timing) return null;
+  const shown = useEnhancerPreferences().showReplyFooter;
+  if (!timing || !shown) return null;
   return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
     compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage} telemetry={timing.telemetry} hostFooterBelow={timing.endsTurn} takenBack={takenBack} />;
 });
@@ -1079,6 +1097,11 @@ function LiveNoticeRendererBody({
     [data.message, data.fatal, level],
   );
   const hostSlotKey = useRef(`notice:${agentId}:${timestamp.getTime()}`).current;
+  // A notice is a row like any other: the running turn's work and jobs hang
+  // under it when it is the newest, not above it under the row before.
+  const at = timestamp.getTime();
+  // A notice arrives whole, so its key never grows (`useTextItemTailKey`).
+  const isTail = useTimelineTailSlot(agentId, textItemTailKey("notice", at, data.message), null, at, false);
 
   return (
     <View ref={rootRef} {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)} {...probe.viewProps}>
@@ -1086,6 +1109,7 @@ function LiveNoticeRendererBody({
       <PreferenceSyncSlot />
       <NoticeCallout timelineCard data={noticeData} tokens={tokens} at={timestamp} compact={layout.compact} translationAgentId={agentId} />
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
+      <TimelineTail agentId={agentId} tokens={tokens} compact={layout.compact} isTail={isTail} at={at} kind="tool" />
     </View>
   );
 }
@@ -1211,6 +1235,7 @@ function LiveUserMessageRendererBody({
           timestamp={timestamp}
           tokens={tokens}
           compact={layout.compact}
+          foldKey={`prompt:${agentId}:${item.data.messageId ?? item.data.clientMessageId ?? promptKey}:fold`}
           actions={
             HOST_REWIND_MENU ? (
               <HOST_REWIND_MENU

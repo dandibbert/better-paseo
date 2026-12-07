@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
@@ -11,7 +11,7 @@ import type { RenderContext } from "../components/markdown/render/context";
 import { resolveLocalLink } from "../components/markdown/render/local-path";
 import { MarkdownView } from "../components/markdown/markdown-view";
 import { HoverPreviewBody, HoverPreviewHeader, PreviewActionsContext } from "../ui/hover-preview";
-import { ToolbarButton, ToolbarCopyButton } from "../ui/toolbar-button";
+import { ToolbarButton, ToolbarCopyButton, ToolbarFoldButton } from "../ui/toolbar-button";
 import { PreviewLines } from "../ui/preview-lines";
 import { selectionColorProps } from "../components/text-selection";
 import { PathContext } from "../ui/path-text";
@@ -22,6 +22,7 @@ import { TYPE } from "../ui/tokens/typography";
 import { getEnhancerPreferences, useEnhancerPreferences } from "../preferences";
 import { resolveLanguage } from "../i18n/settings-strings";
 import { NoComposerContext } from "../ui/chat-composer";
+import { useInputCapabilities } from "../ui/use-input-capabilities";
 
 export { isMarkdownPath, previewsAsText };
 
@@ -128,7 +129,7 @@ function openFilePreview({ agentId, at, path, title, context, reveal, push }: Pr
     title, titleMono: true, compactTitle: true, subtitle: [],
     // As the work card's file changes: a desktop side panel beside the timeline, the drawer on a phone.
     icon: "FileText", readsImage: false, dismissOnOutside: true, reserveTimeline: true,
-    render: () => <FilePreview agentId={agentId} at={at} path={path} context={context} reveal={reveal} />,
+    render: () => <FilePreview key={path} agentId={agentId} at={at} path={path} context={context} reveal={reveal} />,
     copies,
   };
   registerBlock(entry).release();
@@ -220,9 +221,12 @@ function folderOf(path: string): string {
   return cut > 0 ? path.slice(0, cut) : cut === 0 ? "/" : "";
 }
 
-function FilePreview({ agentId, at = 0, path, context, reveal, bundle }: { agentId?: string; at?: number; bundle?: boolean; path: string; context: FilePreviewContext; reveal: ((path: string) => void) | undefined }) {
+const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, reveal, bundle }: { agentId?: string; at?: number; bundle?: boolean; path: string; context: FilePreviewContext; reveal: ((path: string) => void) | undefined }) {
   const { tokens, metrics, variant } = context;
   const { language } = useEnhancerPreferences();
+  // Opening reveals the file on the daemon's machine, which a phone cannot see: as the image viewer, no button there.
+  const capabilities = useInputCapabilities();
+  const touchFirst = capabilities.touch && !capabilities.hover;
   // A relative link inside the file names a file beside it.
   const outer = useContext(PathContext);
   const file = useTextFile(path);
@@ -233,8 +237,12 @@ function FilePreview({ agentId, at = 0, path, context, reveal, bundle }: { agent
   const [raw, setRaw] = useState(false);
   const text = file?.text ?? null;
   const lines = useMemo(() => text?.split("\n") ?? [], [text]);
-  const mono = { color: tokens.foreground, fontFamily: tokens.fontMono,
-    fontSize: tokens.typography.mono.size, lineHeight: tokens.typography.mono.lineHeight };
+  const mono = useMemo(() => ({
+    color: tokens.foreground,
+    fontFamily: tokens.fontMono,
+    fontSize: tokens.typography.mono.size,
+    lineHeight: tokens.typography.mono.lineHeight,
+  }), [tokens.foreground, tokens.fontMono, tokens.typography.mono.size, tokens.typography.mono.lineHeight]);
   let body: React.ReactNode;
   if (bundle) {
     body = <Text selectable {...selectionColorProps()} style={mono}>{path}</Text>;
@@ -251,15 +259,15 @@ function FilePreview({ agentId, at = 0, path, context, reveal, bundle }: { agent
   }
   return <>
     <HoverPreviewHeader tokens={tokens} icon="FileText" iconLabel={agentId ? undefined : shownPath.split(/[\\/]/).pop()} left={markdown && text !== null ? (
-      <ToolbarButton icon={raw ? "FileText" : "Code"} label={raw ? "Render Markdown" : "Show raw text"}
+      <ToolbarFoldButton icon={raw ? "FileText" : "Code"} label={raw ? "Render Markdown" : "Show raw text"}
         onPress={() => setRaw((value) => !value)} tokens={tokens} />
     ) : undefined}>
       {/* One child: the header takes only its first child as the toolbar's right-hand group. */}
       <>
-        {reveal ? <ToolbarButton icon="ExternalLink" label={bundle ? "Open containing folder" : "Open file"} onPress={() => reveal(bundle ? folderOf(path) : shownPath)} tokens={tokens} /> : null}
+        {reveal && !touchFirst ? <ToolbarButton icon="ExternalLink" label={bundle ? "Open containing folder" : "Open file"} onPress={() => reveal(bundle ? folderOf(path) : shownPath)} tokens={tokens} /> : null}
         {file?.status === "ready" ? <ToolbarCopyButton text={file.text} label="Copy file content" tokens={tokens} /> : null}
       </>
     </HoverPreviewHeader>
     <HoverPreviewBody key={raw ? "raw" : "rendered"}><BlockPlacementContext.Provider value={placement}><PathContext.Provider value={paths}>{body}</PathContext.Provider></BlockPlacementContext.Provider></HoverPreviewBody>
   </>;
-}
+});

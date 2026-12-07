@@ -15,6 +15,7 @@ import { LocalLink, labelled } from "./local-link";
 import { InteractiveLinkSpan } from "./interactive-link";
 import { isWorkspaceFileHref } from "./file-link-target";
 import { ProseSpan } from "../../../ui/prose-text";
+import { useCopy } from "../../../ui/use-copy";
 import { citationLabel, codexPath, type CodexToken } from "../codex";
 import { InlineFollowup } from "./codex-cards";
 import { parseWebLink } from "../../../tools/web-link";
@@ -85,18 +86,19 @@ export function renderInline(
         // HTML is shown as the source the author wrote, never interpreted.
         out.push(context.renderText ? context.renderText(token.raw) : token.raw);
         return;
-      case "codespan":
+      case "codespan": {
         if (isPathLike(token.text)) {
+          const pathStyle: TextStyle = { ...codeStyle, color: context.tokens.codePath, fontWeight: "700" };
           // PathText intentionally copies paths on touch even when onReveal is
           // set, so native file-panel actions must use LocalLink on every
           // platform. Without that capability, retain its original UI.
           if (context.renderText || context.onOpenFileLink) {
             out.push(<LocalLink key={key} path={token.text} sourceType="inline-code" context={context}>
-              <ProseSpan style={codeStyle}>{context.renderText ? context.renderText(token.text) : token.text}</ProseSpan>
+              <ProseSpan style={pathStyle}>{context.renderText ? context.renderText(token.text) : token.text}</ProseSpan>
             </LocalLink>);
             return;
           }
-          out.push(<CodePath key={key} path={token.text} context={context} style={codeStyle} />);
+          out.push(<CodePath key={key} path={token.text} context={context} style={pathStyle} />);
           return;
         }
         out.push(
@@ -105,6 +107,7 @@ export function renderInline(
           </ProseSpan>,
         );
         return;
+      }
       case "strong":
         out.push(
           <ProseSpan key={key} selectable style={styles.strong}>
@@ -210,6 +213,7 @@ function WebLink({ href, context, children, spacing }: {
   href: string; context: RenderContext; children: React.ReactNode[]; spacing?: TextStyle;
 }) {
   const [pressed, setPressed] = useState(false);
+  const { copy } = useCopy();
   const lookup = context.links?.favicon ?? null;
   const isWeb = Platform.OS === "web";
   if (isWeb) ensureLinkHoverStyle(context.tokens.link);
@@ -237,7 +241,11 @@ function WebLink({ href, context, children, spacing }: {
           [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
           [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
         } : { ...linkHoverProps.dataSet, bcdash: dashKey(context.tokens.link) } }
-        : { onPressIn: () => setPressed(true), onPressOut: () => setPressed(false) })}
+        : {
+          onLongPress: () => void copy(href, { feedback: "toast", label: "Copy link" }),
+          onPressIn: () => setPressed(true),
+          onPressOut: () => setPressed(false),
+        })}
       style={spacing
         ? [context.styles.link, spacing]
         : pressed ? [context.styles.link, PRESSED] : context.styles.link}

@@ -1325,7 +1325,38 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
           stacked
           disabled={!preferences.assistantMarkdown}
         />
-        {native ? null : (
+        <SettingRow
+          title={t.replyFooterTitle}
+          description={t.replyFooterDescription}
+          control={
+            <Toggle
+              value={preferences.showReplyFooter}
+              onChange={(showReplyFooter) => updateEnhancerPreferences({ showReplyFooter })}
+              label={t.replyFooterTitle}
+              look={look}
+              disabled={!preferences.assistantMarkdown}
+            />
+          }
+          look={look}
+          disabled={!preferences.assistantMarkdown}
+        />
+        {native ? (
+          <SettingRow
+            title={t.tableTextTitle}
+            description={t.tableTextDescription}
+            control={
+              <Toggle
+                value={preferences.tableTextSelection}
+                onChange={(tableTextSelection) => updateEnhancerPreferences({ tableTextSelection })}
+                label={t.tableTextTitle}
+                look={look}
+                disabled={!preferences.assistantMarkdown}
+              />
+            }
+            look={look}
+            disabled={!preferences.assistantMarkdown}
+          />
+        ) : (
           <SettingRow
             title={t.selectionTitle}
             description={t.selectionDescription}
@@ -1493,7 +1524,7 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
       {tab === "version" ? (
         <VersionSection key={host.id} look={look} language={resolveLanguage(preferences.language)} version={version} autoUpdateCheck={preferences.autoUpdateCheck} native={native} agents={agents} host={host} knownUpdate={knownUpdate} />
       ) : tab === "tasks" ? (
-        <TasksSettingsPanel look={look} theme={theme} side={side} hostId={host?.id} />
+        <TasksSettingsPanel look={look} theme={theme} side={side} hostId={host?.id} layout={{ compact, platform }} />
       ) : side ? (
         <View style={styles.columns}>
           <View style={styles.optionsColumn}>

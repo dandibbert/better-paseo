@@ -27,7 +27,7 @@ vi.mock("../../server/open-process", async (actual) => ({
   ...(await actual<typeof import("../../server/open-process")>()), openInBrowser: browser,
 }));
 
-type Handler = (input: unknown) => Promise<unknown>;
+type Handler = (input: unknown, context?: { paseo?: unknown }) => Promise<unknown>;
 
 const transcript = "session log.jsonl";
 const noDefaultApp = 'No application knows how to open URL file:///tmp/session%20log.jsonl (Error Domain=NSOSStatusErrorDomain Code=-10814 "kLSApplicationNotFoundErr: E.g. no application claims the file" UserInfo={_LSErrorMessage=kLSApplicationNotFoundErr}).';
@@ -135,6 +135,27 @@ describe("file.reveal on macOS", () => {
     await expect(reveal({ cwd: root, path: "missing.md" })).resolves.toMatchObject({ revealed: null });
     expect(spawn).toHaveBeenCalledTimes(3);
   }, 30_000);
+
+  it("reveals a file or folder in Finder when reveal is requested, ignoring the configured editor", async () => {
+    settings.app = "zed";
+    editorCommand.mockClear();
+    spawn.mockClear();
+    try {
+      const reveal = await revealHandler();
+      await expect(reveal({ cwd: root, path: "notes.md", reveal: true })).resolves.toEqual({ revealed: join(root, "notes.md"), error: null });
+      expect(spawn).toHaveBeenLastCalledWith("open", ["-R", join(root, "notes.md")], expect.objectContaining({ detached: true }));
+      await expect(reveal({ cwd: root, path: "src", reveal: true })).resolves.toEqual({ revealed: join(root, "src"), error: null });
+      expect(spawn).toHaveBeenLastCalledWith("open", ["-R", join(root, "src")], expect.objectContaining({ detached: true }));
+      // Falls back to opening the existing parent directory when the linked file is missing.
+      await expect(reveal({ cwd: root, path: "deleted.md", reveal: true })).resolves.toEqual({ revealed: root, error: null });
+      expect(spawn).toHaveBeenLastCalledWith("open", [root], expect.objectContaining({ detached: true }));
+      // Still reports missing when neither the file nor its containing directory exists.
+      await expect(reveal({ cwd: root, path: "missing-dir/deleted.md", reveal: true })).resolves.toMatchObject({ revealed: null, errorKind: "missing" });
+      expect(editorCommand).not.toHaveBeenCalled();
+    } finally {
+      settings.app = "system";
+    }
+  });
 
   it.each([
     { format: "LaunchServices code", diagnostic: noDefaultApp },
@@ -403,8 +424,8 @@ it.each(["linux", "freebsd"] as const)("reports a missing %s system opener in a 
   try {
     const reveal = await revealHandler();
     const result = await reveal({ cwd: root, path: "notes.md" });
-    expect(result).toMatchObject({ error: "spawn xdg-open ENOENT", errorKind: "launch_failed", errorCode: "system_opener_unavailable", errorApp: "system" });
-    expect(revealPathRpc.output.parse(result)).toMatchObject({ errorCode: "system_opener_unavailable" });
+    expect(result).toMatchObject({ error: "spawn xdg-open ENOENT", errorKind: "launch_failed", errorCode: "system_opener_unavailable", errorApp: "system", path: join(root, "notes.md") });
+    expect(revealPathRpc.output.parse(result)).toMatchObject({ errorCode: "system_opener_unavailable", path: join(root, "notes.md") });
     const oldClientOutput = z.object({ revealed: z.string().nullable(), error: z.string().nullable(), errorKind: z.enum(["settings_unavailable", "settings_unsynced", "editor_unavailable", "launch_failed", "launch_unconfirmed"]).optional(), errorApp: z.string().optional() });
     expect(oldClientOutput.parse(result)).toMatchObject({ error: "spawn xdg-open ENOENT", errorKind: "launch_failed" });
     expect(spawn).toHaveBeenLastCalledWith("xdg-open", [root], expect.anything());
@@ -485,5 +506,95 @@ describe("file.reveal for a path written relative to a neighbouring checkout", (
     await expect(read({ cwd: agent, path: join(agent, "design", "notes.md") })).resolves.toMatchObject({
       path: join(work, "media", "design", "notes.md"), text: "# beside\n", error: null,
     });
+  });
+});
+
+describe("file.text / file.reveal across registered Paseo project roots", () => {
+  const nativePlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let personalRepo = "";
+  let companyRepo = "";
+  let secondCompanyRepo = "";
+  beforeAll(async () => {
+    personalRepo = join(root, "workspace", "alice", "config");
+    companyRepo = join(root, "workspace", "acme", "platform", "deploy");
+    secondCompanyRepo = join(root, "workspace", "acme", "platform", "ops");
+    await mkdir(join(personalRepo, "docs"), { recursive: true });
+    await mkdir(join(companyRepo, "docs"), { recursive: true });
+    await mkdir(join(secondCompanyRepo, "docs"), { recursive: true });
+    await writeFile(join(personalRepo, "docs", "local-only.md"), "# personal\n");
+    await writeFile(join(companyRepo, "docs", "gateway-safety.md"), "# gateway\n");
+    await writeFile(join(companyRepo, "docs", "shared-guide.md"), "# deploy\n");
+    await writeFile(join(secondCompanyRepo, "docs", "shared-guide.md"), "# ops\n");
+  });
+  beforeEach(() => { Object.defineProperty(process, "platform", { ...nativePlatform, value: "darwin" }); spawn.mockClear(); });
+  afterEach(() => { Object.defineProperty(process, "platform", nativePlatform); });
+
+  it("resolves a unique match in another registered project via projects.list", async () => {
+    const read = await revealHandler("file.text");
+    const reveal = await revealHandler("file.reveal");
+    const listProjects = vi.fn(async () => ({
+      projects: [
+        { projectRootPath: personalRepo },
+        { projectRootPath: companyRepo },
+        { projectRootPath: secondCompanyRepo },
+        // Home itself must be ignored so home-level files are never guessed.
+        { projectRootPath: root },
+      ],
+    }));
+    const context = { paseo: { projects: { list: listProjects } } };
+    const expected = join(companyRepo, "docs", "gateway-safety.md");
+    await expect(read({ cwd: personalRepo, path: join(personalRepo, "docs", "gateway-safety.md") }, context)).resolves.toMatchObject({
+      path: expected, text: "# gateway\n", error: null,
+    });
+    await expect(read({ cwd: personalRepo, path: "docs/gateway-safety.md" }, context)).resolves.toMatchObject({
+      path: expected, text: "# gateway\n", error: null,
+    });
+    // Cached within TTL: second lookup reuses the listed project roots.
+    expect(listProjects).toHaveBeenCalledTimes(1);
+    await expect(reveal({ cwd: personalRepo, path: join(personalRepo, "docs", "gateway-safety.md") }, context)).resolves.toEqual({
+      revealed: expected, error: null,
+    });
+    // Ambiguous across multiple registered projects: refuse to guess.
+    await expect(read({ cwd: personalRepo, path: "docs/shared-guide.md" }, context)).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+    // Registered root at home is ignored (notes.md lives directly under root).
+    await expect(read({ cwd: personalRepo, path: "notes.md" }, context)).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+    // Same ambiguity check with an already-joined path under cwd via file.reveal.
+    await expect(reveal({ cwd: personalRepo, path: join(personalRepo, "docs", "shared-guide.md") }, context)).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+  });
+
+  it("falls back to paginated workspaces.list when projects.list is unavailable", async () => {
+    const read = await revealHandler("file.text");
+    const listWorkspaces = vi.fn(async (options?: { page?: { cursor?: string } }) =>
+      options?.page?.cursor === "page-2"
+        ? { entries: [{ projectRootPath: companyRepo }], pageInfo: { nextCursor: null } }
+        : { entries: [{ projectRootPath: personalRepo }], pageInfo: { nextCursor: "page-2" } },
+    );
+    const context = { paseo: { workspaces: { list: listWorkspaces } } };
+    await expect(read({ cwd: personalRepo, path: join(personalRepo, "docs", "gateway-safety.md") }, context)).resolves.toMatchObject({
+      path: join(companyRepo, "docs", "gateway-safety.md"), text: "# gateway\n", error: null,
+    });
+    expect(listWorkspaces).toHaveBeenCalledTimes(2);
+  });
+
+  it("never falls back to registered project roots for paths outside cwd or when cwd already matches", async () => {
+    const read = await revealHandler("file.text");
+    const listProjects = vi.fn(async () => ({ projects: [{ projectRootPath: companyRepo }] }));
+    const context = { paseo: { projects: { list: listProjects } } };
+    // Local file exists: projects.list is not queried at all.
+    await expect(read({ cwd: personalRepo, path: join(personalRepo, "docs", "local-only.md") }, context)).resolves.toMatchObject({
+      path: join(personalRepo, "docs", "local-only.md"), text: "# personal\n", error: null,
+    });
+    expect(listProjects).not.toHaveBeenCalled();
+    // Absolute path outside cwd: do not guess in registered projects.
+    await expect(read({ cwd: personalRepo, path: "/nonexistent/other/docs/gateway-safety.md" }, context)).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+    expect(listProjects).not.toHaveBeenCalled();
   });
 });

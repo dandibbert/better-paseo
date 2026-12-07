@@ -292,14 +292,17 @@ function kindTip(calls: readonly ToolCallTimelineItem[], text: typeof STRINGS.en
   const kinds = callKinds(calls);
   const line = { fontSize: UI_SCALE.base, lineHeight: KIND_TIP_LINE, fontFamily: tokens.fontUi, ...unselectable };
   return {
-    // The bubble's padding and border around one line per kind.
-    room: kinds.length * KIND_TIP_LINE + 10,
-    content: <View testID="work-kind-tip">
-      {kinds.map(({ kind, count }) => (
-        <View key={kind} style={{ flexDirection: "row", justifyContent: "space-between", gap: space.lg }}>
-          <Text selectable={false} numberOfLines={1} style={[line, { color: tokens.foreground }]}>{text.kinds[kind]}</Text>
-          <Text selectable={false} style={[line, { color: tokens.foregroundMuted, fontVariant: ["tabular-nums"] }]}>{count}</Text>
-        </View>
+    // The bubble's padding and border around one line.
+    room: KIND_TIP_LINE + 10,
+    content: <View testID="work-kind-tip" style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+      {kinds.map(({ kind, count }, index) => (
+        <React.Fragment key={kind}>
+          {index > 0 ? <Text selectable={false} style={[line, { color: tokens.foregroundMuted }]}>{"\u00b7"}</Text> : null}
+          <Text selectable={false} numberOfLines={1} style={[line, { color: tokens.foreground }]}>
+            {text.kinds[kind]}{" "}
+            <Text style={{ color: tokens.foregroundMuted, fontVariant: ["tabular-nums"] }}>{count}</Text>
+          </Text>
+        </React.Fragment>
       ))}
     </View>,
   };
@@ -831,7 +834,7 @@ function Stat({ count, tokens }: { count: { added: number; removed: number }; to
 }
 
 /** The details panel's body for one file: parsed when the panel shows it, released when it closes. */
-function FileChanges({ agentId, at, calls, tokens, compact }: {
+const FileChanges = memo(function FileChanges({ agentId, at, calls, tokens, compact }: {
   agentId: string; at: number; calls: readonly ToolCallTimelineItem[]; tokens: ExtendedThemeTokens; compact: boolean;
 }) {
   const outerPathContext = useContext(PathContext);
@@ -848,7 +851,7 @@ function FileChanges({ agentId, at, calls, tokens, compact }: {
       </BlockPlacementContext.Provider>
     </PathContext.Provider>
   );
-}
+});
 
 /** Block details off: the file's edits open under the card, one file at a time. */
 function InlineFileChanges({ agentId, file, items, tokens, compact }: {

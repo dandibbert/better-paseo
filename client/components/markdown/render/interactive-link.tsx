@@ -6,7 +6,7 @@ import type { RenderContext } from "./context";
 import { LINK_MENU_ATTRIBUTE } from "../../../web";
 
 type InlineLinkTextProps = Pick<TextProps,
-  "accessibilityRole" | "accessibilityLabel" | "accessibilityHint" | "selectable" | "style" | "onPressIn" | "onPressOut"> & {
+  "accessibilityRole" | "accessibilityLabel" | "accessibilityHint" | "selectable" | "style" | "onLongPress" | "onPressIn" | "onPressOut"> & {
   dataSet?: Record<string, string | undefined>;
 };
 
@@ -35,7 +35,7 @@ export function InteractiveLinkSpan({
       {...textProps}
       selectable={showMenu && Platform.OS !== "web" ? false : textProps.selectable}
       onPress={onPress}
-      onLongPress={showMenu && Platform.OS !== "web" ? () => showMenu(source) : undefined}
+      onLongPress={showMenu && Platform.OS !== "web" ? () => showMenu(source) : textProps.onLongPress}
     >
       {children}
     </ProseSpan>

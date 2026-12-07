@@ -35,11 +35,13 @@ import {
   AlwaysWrapPreview, HoverPreviewBody, HoverPreviewContext, HoverPreviewHeader, PreviewActionsContext, PreviewChromeContext,
   type PreviewActions,
 } from "../../client/ui/hover-preview";
-import { ToolbarButton, ToolbarCopyButton } from "../../client/ui/toolbar-button";
+import { ToolbarButton, ToolbarCopyButton, ToolbarFoldButton, ToolbarGroup } from "../../client/ui/toolbar-button";
+import { InlineTranslateButtonWithTokens } from "../../client/translation/inline";
 import { DetailsShellContext, type BlockEntry, type DetailsShellValue } from "../../client/details/contracts";
-import { copySlots, foldCopies } from "../../client/details/chrome/copy-overflow";
+import { foldCopies, foldToolbar } from "../../client/details/chrome/copy-overflow";
 import { backToLatestText } from "../../client/details/chrome/back-to-latest";
 import { TextZoomContext } from "../../client/ui/text-zoom";
+import { ToolPager } from "../../client/ui/tool-pager";
 import { DetailsHeader } from "../../client/details/chrome/details-header";
 import { StyleSheet } from "./helpers/rn-mock";
 import { seedMarkBitmaps } from "../../client/components/marks";
@@ -105,8 +107,8 @@ function rowPreview(element: React.ReactElement): React.ReactNode {
   return content;
 }
 
-function mount(element: React.ReactElement) {
-  act(() => { renderer = TestRenderer.create(element); });
+function mount(element: React.ReactElement, options?: Parameters<typeof TestRenderer.create>[1]) {
+  act(() => { renderer = TestRenderer.create(element, options); });
   return renderer!.root;
 }
 
@@ -302,6 +304,71 @@ describe("details header", () => {
 });
 
 describe("details toolbar", () => {
+  it.each(["drawer", "floating", "side"] as const)("puts the translate button right after the copies in the %s", (form) => {
+    const translate = h(ToolbarButton, { icon: "Languages", label: "Translate", onPress() {}, tokens });
+    const root = mount(details(h(HoverPreviewHeader, { tokens, left: h(ToolbarButton, { icon: "Code", label: "Show raw text", onPress() {}, tokens }), translate },
+      h(React.Fragment, null,
+        h(ToolbarCopyButton, { text: "a", label: "Copy command", tokens }),
+        h(ToolbarCopyButton, { text: "b", label: "Copy output", tokens }))), shell({ form, toggleFullscreen: undefined })));
+    expect(labels(byId(root, "details-toolbar-start"))).not.toContain("Translate");
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["Copy command", "Copy output", "Translate"]);
+  });
+
+  it.each([["drawer", 0], ["floating", 4], ["side", 4]] as const)("spaces every toolbar button alike in the %s", (form, gap) => {
+    const translate = h(ToolbarButton, { icon: "Languages", label: "Translate", onPress() {}, tokens });
+    const root = mount(details(h(HoverPreviewHeader, { tokens, translate },
+      h(ToolbarGroup, { style: { justifyContent: "flex-end" } },
+        h(ToolbarCopyButton, { text: "a", label: "Copy command", tokens }),
+        h(ToolbarCopyButton, { text: "b", label: "Copy output", tokens }))), shell({ form, toggleFullscreen: undefined })));
+    const gapOf = (node: ReactTestInstance) => StyleSheet.flatten(node.props.style).gap;
+    expect(gapOf(hosts(root, "details-toolbar-start")[0]!)).toBe(gap);
+    expect(gapOf(hosts(root, "details-toolbar-end")[0]!)).toBe(gap);
+    // A content's own group of buttons keeps the toolbar's spacing.
+    const group = root.findByType(ToolbarGroup).findAll((node) => typeof node.type === "string")[0]!;
+    expect(gapOf(group)).toBe(gap);
+  });
+
+  it.each([["drawer", false, 0, 36, 13], ["floating", false, 4, 36, 13], ["side", true, 4, 28, 12]] as const)(
+    "spaces a pager and sizes its number as the %s toolbar's buttons and text size", (form, pointer, gap, button, size) => {
+      const root = mount(details(h(HoverPreviewHeader, { tokens, left: h(ToolPager, { index: 0, count: 2, onChange() {}, tokens }) },
+        h(ToolbarCopyButton, { text: "a", label: "Copy", tokens })), shell({ form, pointer, toggleFullscreen: undefined })));
+      expect(StyleSheet.flatten(hosts(root, "tool-pager")[0]!.props.style).gap).toBe(gap);
+      const label = hosts(root, "tool-pager-label")[0]!;
+      expect(StyleSheet.flatten(label.props.style)).toMatchObject({ fontSize: size, fontVariant: ["tabular-nums"] });
+      expect(StyleSheet.flatten(hosts(root, "tool-pager-slot")[0]!.props.style).minWidth).toBe(button);
+    });
+
+  it("keeps a pager outside a toolbar as it was", () => {
+    const root = mount(h(ToolPager, { index: 0, count: 2, onChange() {}, tokens }));
+    expect(StyleSheet.flatten(hosts(root, "tool-pager")[0]!.props.style).gap).toBe(2);
+    expect(hosts(root, "tool-pager-label")).toHaveLength(0);
+  });
+
+  it("leaves the copies less room once the translate button is measured", () => {
+    screen.width = 390;
+    screen.height = 844;
+    const translate = h(ToolbarButton, { icon: "Languages", label: "Translate", onPress() {}, tokens });
+    const content = h(HoverPreviewHeader, { tokens, translate },
+      h(React.Fragment, null,
+        h(ToolbarCopyButton, { text: "a", label: "Copy command", tokens }),
+        h(ToolbarCopyButton, { text: "b", label: "Copy output", tokens }),
+        h(ToolbarCopyButton, { text: "c", label: "Copy command and output", tokens })));
+    const root = mount(details(content, shell({ form: "drawer" })));
+    const translateWidth = (width: number) => act(() =>
+      byId(root, "details-toolbar-translate").props.onLayout({ nativeEvent: { layout: { width, height: 44 } } }));
+    // Some toolbar width fits all three copies only while the button draws nothing.
+    let folds = false;
+    for (let width = 160; width <= 320 && !folds; width += 4) {
+      layout(root, width, 44);
+      translateWidth(0);
+      const without = copyLabels(root).length;
+      translateWidth(44);
+      folds = without === 3 && copyLabels(root).length < 3;
+    }
+    expect(folds).toBe(true);
+    expect(labels(byId(root, "details-toolbar-end")).at(-1)).toBe("Translate");
+  });
+
   it.each([
     { width: 390, height: 844, form: "drawer" as const, pointer: false },
     { width: 844, height: 390, form: "side" as const, pointer: false },
@@ -503,7 +570,7 @@ describe("body inset", () => {
 });
 
 describe("copy overflow", () => {
-  it.each(["ios", "android", "web"])("puts the drawer's icons and body on the sheet's content line and fits three command copies at 326pt on %s", (os) => {
+  it.each(["ios", "android", "web"])("puts the drawer's icons and body on the sheet's content line and fits three command copies at 318pt on %s", (os) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     screen.width = 320;
     screen.height = 640;
@@ -518,24 +585,25 @@ describe("copy overflow", () => {
     const body = hosts(root, "hover-preview-body")[0]!;
     expect(StyleSheet.flatten(os === "web" ? body.props.style : body.props.contentContainerStyle))
       .toMatchObject({ paddingHorizontal: 16 });
-    // 2 × 7 insets + a 188 left group + 8 + three 36 copies with two 4 gaps.
-    layout(root, 326, 188);
+    // 2 × 7 insets + a 188 left group + 8 + three abutting 36 copies.
+    layout(root, 318, 188);
     expect(copyLabels(root)).toEqual(["Copy command", "Copy output", "Copy command and output"]);
-    layout(root, 325, 188);
-    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["Copy command", "More"]);
+    // A point short, every copy goes into ⋯.
+    layout(root, 317, 188);
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["More"]);
   });
 
-  it("folds from the last copy into ⋯ at 360 with a wide left group, and fits all three at 390", async () => {
+  it("folds every copy into ⋯ at 360 with a wide left group, and fits all three at 390", async () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
     const root = mount(details(rowPreview(callout(bash))));
     // Wrap, a pager and a raw toggle: 200 wide.
     layout(root, 360, 200);
-    expect(copyLabels(root)).toEqual(["Copy command"]);
-    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["Copy command", "More", "Full screen"]);
+    expect(copyLabels(root)).toEqual([]);
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["More", "Full screen"]);
     expect(find(root, "More").findByProps({ name: "MoreVertical" })).toBeDefined();
     act(() => find(root, "More").props.onPress());
     const menu = byId(root, "details-copy-menu");
-    expect(labels(menu)).toEqual(["Copy output", "Copy command and output"]);
+    expect(labels(menu)).toEqual(["Copy command", "Copy output", "Copy command and output"]);
     const item = find(menu, "Copy output");
     // The plugin's one menu row, as a task card's and a timeline row's menu draw it.
     expect(StyleSheet.flatten(item.props.style)).toMatchObject({ borderRadius: MENU.rowRadius, marginHorizontal: MENU.inset });
@@ -551,12 +619,77 @@ describe("copy overflow", () => {
     expect(hosts(root, "details-copy-overflow")).toHaveLength(0);
   });
 
-  it("keeps the first copy even with no room, and fits a plain toolbar at 360", () => {
+  it("folds every copy even with no room, and fits a plain toolbar at 360", () => {
     const root = mount(details(rowPreview(callout(bash))));
     layout(root, 360, 36);
     expect(copyLabels(root)).toHaveLength(3);
     layout(root, 360, 330);
-    expect(copyLabels(root)).toEqual(["Copy command"]);
+    expect(copyLabels(root)).toEqual([]);
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["More", "Full screen"]);
+  });
+
+  it("keeps a lone copy in place where ⋯ would take its room", () => {
+    const root = mount(details(h(HoverPreviewHeader, { tokens }, h(ToolbarCopyButton, { text: "a", label: "Copy output", tokens }))));
+    layout(root, 200, 190);
+    expect(copyLabels(root)).toEqual(["Copy output"]);
+    expect(hosts(root, "details-copy-overflow")).toHaveLength(0);
+  });
+
+  it("folds a question's raw toggle, its copy and translate into ⋯ on a full row, leaving wrap and the pager", () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "ios";
+    screen.width = 390;
+    screen.height = 844;
+    const toggles: string[] = [];
+    const state = { view: null, active: false, toggle: () => toggles.push("translate") };
+    const left = h(ToolbarGroup, null,
+      h(ToolbarFoldButton, { icon: "FileJson", label: "Show raw data", onPress: () => toggles.push("raw"), tokens }),
+      h(ToolPager, { index: 0, count: 2, onChange() {}, tokens }));
+    const root = mount(details(h(HoverPreviewHeader, { tokens, left,
+      translate: h(InlineTranslateButtonWithTokens, { state, tokens, timeline: true, testID: "question-translate" }) },
+    // The floating panel folds by width alone; a phone's drawer with a pager always folds (below).
+    h(ToolbarCopyButton, { text: "question", label: "Copy questions", tokens })), shell({ form: "floating", toggleFullscreen: undefined })),
+    // The native menu hangs from the button's place in the window.
+    { createNodeMock: () => ({ measureInWindow: (done: (...box: number[]) => void) => done(256, 100, 44, 44) }) });
+    expect(labels(byId(root, "details-toolbar-start"))).toContain("Show raw data");
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["Copy questions", "Translate"]);
+    // Wrap, the raw toggle and a three-slot pager: about five 44 buttons; the copy and translate leave no room.
+    layout(root, 300, 5 * 44);
+    expect(labels(byId(root, "details-toolbar-start"))).not.toContain("Show raw data");
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["More"]);
+    // Measured again without the toggle, the row still folds: no flip back.
+    layout(root, 300, 4 * 44);
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["More"]);
+    act(() => find(root, "More").props.onPress());
+    const menu = root.findAll((node) => node.props.testID === "details-copy-menu")[0];
+    expect(menu).toBeDefined();
+    expect(labels(menu!).filter((label) => label !== "Close menu")).toEqual(["Show raw data", "Copy questions", "Translate"]);
+    act(() => find(menu!, "Show raw data").props.onPress());
+    act(() => find(root, "More").props.onPress());
+    act(() => find(root.findAll((node) => node.props.testID === "details-copy-menu")[0]!, "Translate").props.onPress());
+    expect(toggles).toEqual(["raw", "translate"]);
+    // With room again everything draws in place.
+    layout(root, 600, 4 * 44);
+    expect(labels(byId(root, "details-toolbar-start"))).toContain("Show raw data");
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(["Copy questions", "Translate"]);
+  });
+
+  it.each([
+    ["drawer", true, true],
+    ["drawer", false, false],
+    ["floating", true, false],
+  ] as const)("in the %s with a pager (%s) folds the actions even with room: %s", (form, paged, folds) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "ios";
+    screen.width = 390;
+    screen.height = 844;
+    const left = h(ToolbarGroup, null,
+      h(ToolbarFoldButton, { icon: "FileJson", label: "Show raw data", onPress() {}, tokens }),
+      paged ? h(ToolPager, { subject: "question", index: 0, count: 3, onChange() {}, tokens }) : null);
+    const root = mount(details(h(HoverPreviewHeader, { tokens, left },
+      h(ToolbarCopyButton, { text: "question", label: "Copy questions", tokens })), shell({ form, toggleFullscreen: undefined })));
+    layout(root, 600, 5 * 44);
+    expect(labels(byId(root, "details-toolbar-start")).includes("Show raw data")).toBe(!folds);
+    expect(labels(byId(root, "details-toolbar-end"))).toEqual(folds ? ["More"] : ["Copy questions"]);
+    if (folds) expect(labels(byId(root, "details-toolbar-start"))).toContain("Next question");
   });
 
   it("drops empty and repeated copies", () => {
@@ -571,16 +704,21 @@ describe("copy overflow", () => {
     expect(copyLabels(root)).toEqual(["Copy prompt", "Copy arguments"]);
   });
 
+  it("folds the toolbar's buttons all or none, views first and translate last", () => {
+    const items = [{ label: "t", text: undefined, kind: "translate" as const }, { label: "a", text: "a" },
+      { label: "v", text: undefined, kind: "view" as const }, { label: "b", text: "a" }];
+    expect(foldToolbar(items, false)).toEqual({ shown: [items[2], items[1], items[0]], folded: [],
+      counts: { views: 1, copies: 1, translate: 1 } });
+    expect(foldToolbar(items, true).shown).toEqual([]);
+    expect(foldToolbar(items, true).folded.map((item) => item.label)).toEqual(["v", "a", "t"]);
+  });
+
   it("folds by order and counts slots", () => {
     const items = ["a", "b", "c", "d"].map((label) => ({ label, text: label }));
     expect(foldCopies(items, 4).folded).toEqual([]);
     expect(foldCopies(items, 3)).toEqual({ shown: items.slice(0, 2), folded: items.slice(2) });
     expect(foldCopies(items, 1)).toEqual({ shown: items.slice(0, 1), folded: items.slice(1) });
     expect(foldCopies([{ label: "x", text: " " }, { label: "y", text: undefined }], 3).shown.map((item) => item.label)).toEqual(["y"]);
-    expect(copySlots(null, 36, 4)).toBe(Number.POSITIVE_INFINITY);
-    expect(copySlots(116, 36, 4)).toBe(3);
-    expect(copySlots(115, 36, 4)).toBe(2);
-    expect(copySlots(0, 36, 4)).toBe(1);
   });
 });
 

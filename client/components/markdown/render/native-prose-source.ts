@@ -9,6 +9,7 @@ import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
 
 export type ProseLink = { kind: "path" | "file" | "url"; target: string; href?: string; copyLabel?: string };
+export const PROSE_CODE_PATH_PREFIX = "bc-prose://path/";
 export interface NativeProseSource {
   markdown: string;
   links: ProseLink[];
@@ -83,7 +84,8 @@ function proseWriter(favicon?: FaviconPolicy) {
   };
   const link = (label: string, kind: ProseLink["kind"], target: string, href?: string, copyLabel?: string) => {
     const index = links.push({ kind, target, ...(href !== undefined ? { href } : {}), ...(copyLabel !== undefined ? { copyLabel } : {}) }) - 1;
-    return `[${label}](bc-prose://${index})`;
+    const prefix = kind === "path" ? PROSE_CODE_PATH_PREFIX : "bc-prose://";
+    return `[${label}](${prefix}${index})`;
   };
   // Links are bold (the native link style has no weight): a label is wrapped
   // once, and `bold` drops the markers of a `strong` inside it.
@@ -93,8 +95,10 @@ function proseWriter(favicon?: FaviconPolicy) {
       case "escape": return escapeProse(token.text);
       case "br": return "\n";
       case "html": return escapeProse(token.raw);
-      case "codespan": return isPathLike(token.text)
-        ? link(code(token.text), "path", token.text) : code(token.text);
+      case "codespan": {
+        const label = code(token.text);
+        return isPathLike(token.text) ? link(bold ? label : `**${label}**`, "path", token.text) : label;
+      }
       case "strong": return bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
       case "em": return `_${walk(token.tokens, bold)}_`;
       case "del": return `~~${walk(token.tokens, bold)}~~`;

@@ -9,29 +9,56 @@ import "./helpers/quiet-renderer";
 // Modal and on web in a top-layer popover. The stores are slice A's; here a
 // small fake stands in for them.
 
-const screen = vi.hoisted(() => ({ width: 390, height: 844 }));
+const screen = vi.hoisted(() => {
+  let width = 390;
+  let height = 844;
+  let snapshot = { width, height, scale: 3, fontScale: 1 };
+  const listeners = new Set<() => void>();
+  const sync = () => {
+    if (snapshot.width === width && snapshot.height === height) return;
+    snapshot = { width, height, scale: 3, fontScale: 1 };
+    listeners.forEach((listener) => listener());
+  };
+  return {
+    get width() { return width; },
+    set width(next: number) { width = next; },
+    get height() { return height; },
+    set height(next: number) { height = next; },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    snapshot() {
+      if (snapshot.width !== width || snapshot.height !== height) {
+        snapshot = { width, height, scale: 3, fontScale: 1 };
+      }
+      return snapshot;
+    },
+    sync,
+  };
+});
 const caps = vi.hoisted(() => ({ hover: false, touch: true }));
 const motion = vi.hoisted(() => ({ reduced: false }));
 const timings = vi.hoisted(() => [] as { toValue: number; duration: number; native?: boolean }[]);
-const heldMotion = vi.hoisted(() => ({ enabled: false, pending: [] as {
+const heldMotion = vi.hoisted(() => ({ enabled: false, holdOpen: false, pending: [] as {
   toValue: number; duration: number; stopped: boolean; finish(): void;
 }[] }));
 
 vi.mock("react-native", async () => {
   const rn = await import("./helpers/rn-mock");
-  const { createContext } = await import("react");
+  const { createContext, useSyncExternalStore } = await import("react");
   return {
     ...rn,
     VirtualizedList: { contextType: createContext(null) },
     UIManager: { hasViewManagerConfig: () => false },
-    useWindowDimensions: () => ({ width: screen.width, height: screen.height, scale: 3, fontScale: 1 }),
+    useWindowDimensions: () => useSyncExternalStore(screen.subscribe, screen.snapshot, screen.snapshot),
     // Every animation lands at once, so a close or a switch completes inside `act`.
     Animated: {
       ...rn.Animated,
       timing: (value: { setValue(next: number): void }, config: { toValue: number; duration: number; useNativeDriver: boolean }) => ({
         start(done?: (result: { finished: boolean }) => void) {
           timings.push({ toValue: config.toValue, duration: config.duration, native: config.useNativeDriver });
-          if (heldMotion.enabled && (config.duration === 240 || config.duration === 180)) {
+          if (heldMotion.enabled && (config.duration === 240 || config.duration === 180 || (heldMotion.holdOpen && config.duration === 280))) {
             const pending = { toValue: config.toValue, duration: config.duration, stopped: false,
               finish() { if (!pending.stopped) { value.setValue(config.toValue); done?.({ finished: true }); } } };
             heldMotion.pending.push(pending);
@@ -161,11 +188,17 @@ vi.mock("../../client/details/details-store", async () => {
 });
 vi.mock("../../client/details/block-registry", async () => {
   const { useSyncExternalStore } = await import("react");
+  const empty: Entry[] = [];
+  const noop = () => () => {};
   const find = (id: string | null) => (id === null ? null : fake.box.blocks.find((entry) => entry.id === id) ?? null);
   return {
     registerBlock: () => ({ update() {}, release() {} }),
     setOrderShift: vi.fn(),
-    useBlockList: () => useSyncExternalStore(fake.subscribe, () => fake.box.blocks, () => fake.box.blocks),
+    useBlockList: (agentId: string | null) => useSyncExternalStore(
+      agentId === null ? noop : fake.subscribe,
+      () => (agentId === null ? empty : fake.box.blocks),
+      () => (agentId === null ? empty : fake.box.blocks),
+    ),
     useBlock: (_agent: string, id: string | null) => useSyncExternalStore(fake.subscribe, () => find(id), () => find(id)),
     getBlock: (_agent: string, id: string) => find(id),
   };
@@ -342,6 +375,11 @@ function render(element: React.ReactElement): ReactTestRenderer {
   act(() => {
     renderer = TestRenderer.create(element, { createNodeMock: (node) => fakeElement((node.props as { testID?: string }).testID) });
   });
+  const baseUpdate = renderer.update.bind(renderer);
+  renderer.update = (nextElement: React.ReactElement) => {
+    screen.sync();
+    baseUpdate(nextElement);
+  };
   mounted.push(renderer);
   return renderer;
 }
@@ -452,6 +490,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   heldMotion.enabled = false;
+  heldMotion.holdOpen = false;
   heldMotion.pending.length = 0;
   act(() => mounted.splice(0).forEach((renderer) => renderer.unmount()));
   delete (globalThis as { document?: unknown }).document;
@@ -999,8 +1038,122 @@ describe("drawer", () => {
   it("opens straight at full when asked (a code block)", () => {
     const renderer = render(slot());
     open("a", { detent: "full" });
-    layOut(renderer, "details-drawer", 462);
+    // Full height is fixed from the very first render, before layout and reveal,
+    // so the panel never pops from half-height or runs a redundant layout animation.
+    const before = flat(byTestId(renderer, "details-drawer")!.props.style);
+    expect(value(before.height)).toBe(789);
+    expect(before.maxHeight).toBeUndefined();
+    timings.length = 0;
+    layOut(renderer, "details-drawer", 789);
     expect(value(flat(byTestId(renderer, "details-drawer")!.props.style).height)).toBe(789);
+    expect(timings.filter((item) => item.native === false)).toEqual([]);
+  });
+
+  it("keeps full height on the first frame of a lease handover", () => {
+    const first = render(slot("first"));
+    const second = render(slot("second"));
+    open("a", { detent: "full" });
+    layOut(first, "details-drawer", 789);
+    act(() => first.unmount());
+    const handedOver = flat(byTestId(second, "details-drawer")!.props.style);
+    expect(value(handedOver.height)).toBe(789);
+    expect(handedOver.maxHeight).toBeUndefined();
+    expect(value(flat(byTestId(second, "details-drawer-frame")!.props.style).opacity)).toBe(1);
+  });
+
+  it("does not redraw a non-navigable file preview when other timeline blocks update", () => {
+    const renderPreview = vi.fn(() => createElement("Text", null, "file content"));
+    fake.box.blocks = [block("file", 1, { navigable: false, render: renderPreview })];
+    const renderer = render(slot());
+    open("file", { detent: "full" });
+    layOut(renderer, "details-drawer", 789);
+    const draws = renderPreview.mock.calls.length;
+    act(() => {
+      fake.box.blocks = [...fake.box.blocks, block("live-tool", 2, { navigable: true })];
+      fake.emit();
+    });
+    expect(renderPreview).toHaveBeenCalledTimes(draws);
+  });
+
+  it("attaches native-driver Animated.Values from mount on iOS/Android so entrance setValue does not trigger Fabric's 48 ms JS sync", () => {
+    for (const os of ["ios", "android", "web"] as const) {
+      (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+      const renderer = render(slot());
+      open("a", { detent: "full" });
+      const frameStyle = flat(byTestId(renderer, "details-drawer-frame")!.props.style);
+      const transform = frameStyle.transform as Array<{ translateY: { __native?: boolean } }>;
+      const opacity = frameStyle.opacity as { __native?: boolean };
+      const scrimParent = renderer.root.findAll((node) => String(node.type) === "Animated.View"
+        && node.findAll((child) => child.props.testID === "details-scrim").length > 0)[0]!;
+      const backdrop = flat(scrimParent.props.style).opacity as { __native?: boolean };
+      const expected = os !== "web";
+      expect(transform[0]!.translateY.__native).toBe(expected);
+      expect(opacity.__native).toBe(expected);
+      expect(backdrop.__native).toBe(expected);
+      act(() => renderer.unmount());
+      fake.api.close();
+    }
+  });
+
+  it("does not redraw the drawer when its host timeline row re-renders or while a portrait phone pane settles", async () => {
+    const renderPreview = vi.fn(() => createElement("Text", null, "file content"));
+    fake.box.blocks = [block("file", 1, { navigable: false, render: renderPreview })];
+    nativePane.current = { left: 20, width: 350 };
+    try {
+      const renderer = render(slot());
+      open("file", { detent: "full" });
+      layOut(renderer, "details-drawer", 789);
+      const draws = renderPreview.mock.calls.length;
+      const frameStyle = byTestId(renderer, "details-drawer-frame")!.props.style;
+      // Portrait phone drawer skips async pane measurement and ignores parent row re-renders.
+      await act(async () => byTestId(renderer, "details-pane-probe")!.props.onLayout());
+      act(() => renderer.update(slot()));
+      expect(renderPreview).toHaveBeenCalledTimes(draws);
+      expect(byTestId(renderer, "details-drawer-frame")!.props.style).toBe(frameStyle);
+    } finally {
+      nativePane.current = null;
+    }
+  });
+
+  it("measures and avoids the sidebar after unfolding from a portrait phone drawer", async () => {
+    vi.useFakeTimers();
+    screen.width = 390;
+    screen.height = 844;
+    nativeViewport.current = { left: 198.5, width: 505.5 };
+    nativePane.current = { left: 222.5, width: 457.5 };
+    try {
+      const renderer = render(slot());
+      open("a");
+      expect(flat(byTestId(renderer, "details-stage")!.props.style)).toMatchObject({ left: 0, width: 390 });
+      screen.width = 704;
+      screen.height = 758;
+      await act(async () => renderer.update(slot()));
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(flat(byTestId(renderer, "details-stage")!.props.style)).toMatchObject({ left: 198.5, width: 505.5 });
+      expect(flat(byTestId(renderer, "details-floating-frame")!.props.style)).toMatchObject({ left: 8, width: 489.5 });
+      act(() => fake.api.close());
+    } finally {
+      nativeViewport.current = null;
+      nativePane.current = null;
+    }
+  });
+
+  it("defers fit-detent height re-measurements until the drawer finishes sliding in", () => {
+    heldMotion.enabled = true;
+    heldMotion.holdOpen = true;
+    const renderer = render(slot());
+    open("b");
+    layOut(renderer, "details-drawer", 300);
+    expect(heldMotion.pending.some((item) => item.duration === 280)).toBe(true);
+    const frameStyle = byTestId(renderer, "details-drawer-frame")!.props.style;
+    // Content growing mid-slide must not commit a React re-render on the animated frame.
+    layOut(renderer, "details-drawer", 420);
+    expect(byTestId(renderer, "details-drawer-frame")!.props.style).toBe(frameStyle);
+    act(() => {
+      for (const pending of heldMotion.pending) pending.finish();
+    });
+    // Once the slide finishes, the buffered height is committed so restingTop/detent stay accurate.
+    expect(byTestId(renderer, "details-drawer-frame")!.props.style).not.toBe(frameStyle);
   });
 
   it.each([266, 462])("has the handle's tap switch between fit and full for content %i tall", (content) => {
@@ -2633,13 +2786,13 @@ describe("a pinch in the phone drawer", () => {
 
     // A toolbar too narrow for − / size / + and one more button keeps one text size button.
     const layout = (id: string, width: number) => act(() => byTestId(renderer, id)!.props.onLayout({ nativeEvent: { layout: { width, height: 44 } } }));
-    // Line wrap, then the three controls; the copies need at least one 36 button after them.
-    layout("details-toolbar-start", 36 + 3 * 36 + 2 * 4);
-    layout("details-toolbar-zoom", 3 * 36 + 2 * 4);
+    // Line wrap, then the three controls; the copies need at least one 36 button after them; drawer buttons abut.
+    layout("details-toolbar-start", 36 + 3 * 36);
+    layout("details-toolbar-zoom", 3 * 36);
     // The drawer's insets are 7: its icons, not their buttons, sit on the sheet's content line.
-    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 2 * 4 + 8 + 36);
+    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 8 + 36);
     expect(startLabels()).toEqual(["Decrease text size", "Reset zoom", "Increase text size"]);
-    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 2 * 4 + 8 + 35);
+    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 8 + 35);
     expect(startLabels()).toEqual(["Text size"]);
     // Folded, the measured group is narrower; the choice does not flip back.
     layout("details-toolbar-zoom", 36);

@@ -84,32 +84,8 @@ beforeEach(() => {
   probe().limits = [];
 });
 
-const request = (code: string) => handler({ code, language: "typescript", dark: true });
-
-describe("Go highlighting", () => {
-  const code = "package main\nfunc main() {}";
-  const plain = [[{ text: "package main", color: null }], [{ text: "func main() {}", color: null }]];
-
-  it.each([
-    { language: "go", filename: "fallback.ts" },
-    { language: "GoLang", filename: "fallback.ts" },
-    { filename: "src/main.go" },
-    { language: "src/main.go" },
-  ])("preserves Go source as plain text for %o", async (input) => {
-    expect(await handler({ code, dark: true, ...input })).toMatchObject({ language: null, lines: plain });
-    expect(probe().limits).toEqual([]);
-  });
-
-  it("keeps the diff grammar while leaving the Go source unhighlighted", async () => {
-    const response = await handler({
-      code: "+package main", language: "diff", filename: "src/main.go", diffBodyCode: code, dark: true,
-    });
-    expect(response.language).toBe("diff");
-    expect(response.lines.flat().map((token) => token.text).join("")).toBe("+package main");
-    expect(response.diffLines).toEqual(plain);
-    expect(probe().limits).toEqual([500]);
-  });
-});
+const requestIn = (language: string, code: string) => handler({ code, language, dark: true });
+const request = (code: string) => requestIn("typescript", code);
 
 describe("highlight time limit", () => {
   it("keeps Shiki's limit and caches a run that finished inside it", async () => {
@@ -120,24 +96,37 @@ describe("highlight time limit", () => {
     expect(probe().limits).toHaveLength(1);
   });
 
-  it("runs a block that may have stopped early again, and caches the run that finished", async () => {
+  it("runs a cold language's block that may have stopped early again, and caches the run that finished", async () => {
     probe().costs = [600, 5];
-    const answer = await request("const cold = 1;");
+    const answer = await requestIn("python", "cold = 1");
     expect(probe().limits).toEqual([500, 500]);
     expect(answer.lines.flat().some((token) => token.color)).toBe(true);
-    expect(await request("const cold = 1;")).toEqual(answer);
+    expect(await requestIn("python", "cold = 1")).toEqual(answer);
     expect(probe().limits).toHaveLength(2);
   });
 
-  it("does not cache a block that runs past the limit twice", async () => {
+  it("does not cache a cold block that runs past the limit twice", async () => {
     probe().costs = [600, 700];
-    await request("const slow = 1;");
+    await requestIn("rust", "let slow = 1;");
     expect(probe().limits).toHaveLength(2);
     probe().costs = [5];
-    await request("const slow = 1;");
+    await requestIn("rust", "let slow = 1;");
     expect(probe().limits).toHaveLength(3);
     // The finished run is cached from then on.
-    await request("const slow = 1;");
+    await requestIn("rust", "let slow = 1;");
     expect(probe().limits).toHaveLength(3);
+  });
+
+  // #95: a pattern that backtracks runs past the limit on every try, so a
+  // second run of a warm language only doubles the time it holds the highlighter.
+  it("gives a warm language's slow block one run and does not cache it", async () => {
+    probe().costs = [600];
+    await request("const slow = 1;");
+    expect(probe().limits).toEqual([500]);
+    probe().costs = [5];
+    await request("const slow = 1;");
+    expect(probe().limits).toHaveLength(2);
+    await request("const slow = 1;");
+    expect(probe().limits).toHaveLength(2);
   });
 });

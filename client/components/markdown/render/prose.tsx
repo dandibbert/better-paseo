@@ -12,7 +12,7 @@ import type { RenderContext } from "./context";
 import { MARKER_GAP, MOBILE_BULLET_GAP } from "./styles";
 import { BlockSelectionContext } from "./block-selection";
 import { renderInline } from "./inline";
-import { escapeProse, hasCodexInline, nativeBlockSource, nativeProseSource, type NativeProseSource, type ProseLink } from "./native-prose-source";
+import { escapeProse, hasCodexInline, nativeBlockSource, nativeProseSource, PROSE_CODE_PATH_PREFIX, type NativeProseSource, type ProseLink } from "./native-prose-source";
 import { resolveLocalLink } from "./local-path";
 import type { NativeFileLinkSource } from "../native-file-links";
 import { useFilePreview } from "../../../details/file-preview";
@@ -75,6 +75,8 @@ function nativeStyle(style: TextProps["style"], context: RenderContext, gap = 0,
     em: { fontStyle: "italic" },
     strikethrough: { color: color(styles.strike.color) },
     link: { color: color(styles.link.color), underline: false, backgroundColor: processColor("transparent") },
+    linkVariants: [{ pattern: `^${PROSE_CODE_PATH_PREFIX}`, color: color(tokens.codePath),
+      underline: false, backgroundColor: processColor("transparent") }],
     inlineImage: { size: linkFaviconSize(metrics.bodySize) },
     code: { fontFamily: styles.codeSpan.fontFamily, fontSize: styles.codeSpan.fontSize,
       color: color(styles.codeSpan.color), backgroundColor: processColor("transparent"), borderColor: processColor("transparent") },
@@ -147,7 +149,8 @@ function menuSource(link: ProseLink): NativeFileLinkSource {
     : { href: link.href ?? link.target };
 }
 function linkIndex(url: string): number {
-  return /^bc-prose:\/\/\d+$/.test(url) ? Number(url.slice("bc-prose://".length)) : -1;
+  const match = /^bc-prose:\/\/(?:path\/)?(\d+)$/.exec(url);
+  return match ? Number(match[1]) : -1;
 }
 
 function IOSProseWithPaths({ component: Component, nativeProps, source, context, onLinkLongPress }: {

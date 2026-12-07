@@ -52,7 +52,7 @@ import { TYPE, UI_SCALE, blockProseBase } from "../ui/tokens/typography";
 import { codeSurface } from "./host-font-escape";
 import { toolCopyPlan, type ResolvePath } from "../tools/copy";
 import type { CopyAction, CopyActionId, CopyPlan } from "../copy/content";
-import { ToolbarButton, ToolbarCopyButton, TooltipAlignContext } from "../ui/toolbar-button";
+import { ToolbarCopyButton, ToolbarGroup, TooltipAlignContext, ToolbarFoldButton } from "../ui/toolbar-button";
 import { readMcpName, stringifyValue, type ToolCallView, type ToolKind } from "../tools/classify";
 import { summarizeToolCall, summarizeToolGroup } from "../tools/group";
 import { toolHasDetail } from "../tools/detail";
@@ -667,8 +667,8 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
   if (questions) {
     return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={translationAgentId}
       rawBody={<ToolBody data={data} {...rest} preview raw />}
-      renderHeader={(controls) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
-        title={data.name ?? "Questions"} streaming={streaming} pager={controls} fitControls />}>
+      renderHeader={(controls, translate) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        title={data.name ?? "Questions"} streaming={streaming} pager={controls} translate={translate} fitControls />}>
       {data.error ? <PreviewError text={data.error} tokens={tokens} /> : null}
     </UserQuestions>;
   }
@@ -682,7 +682,7 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
   const content = (
     <>
       <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens} translations={raw ? {} : translations} streaming={streaming} fitControls={agentTool || subAgent || Boolean(data.agentStatus)}
-        pager={<>{pager}{markdown ? <ToolbarButton icon={raw ? "FileText" : "Code"}
+        pager={<>{pager}{markdown ? <ToolbarFoldButton icon={raw ? "FileText" : "Code"}
           label={raw ? "Render Markdown" : "Show raw text"} onPress={() => setRaw((value) => !value)} tokens={tokens} /> : null}</>}
         meta={drawsImage ? <ImageMeta file={imageFile ?? null} tokens={tokens} /> : undefined} />
       <HoverPreviewBody key={markdown && !raw ? "markdown" : "raw"} streaming={streaming}>
@@ -877,7 +877,7 @@ function CopyButtons({ actions, tokens }: { actions: CopyAction[]; tokens: Exten
  * The preview's toolbar: a merged row's pager at the left, the tool's icon
  * and name or picture size in the middle, and copies at the right.
  */
-function ToolPreviewActions({ call, resolvePath, tokens, title, pager, meta, translations, streaming = false, fitControls = false }: {
+function ToolPreviewActions({ call, resolvePath, tokens, title, pager, translate, meta, translations, streaming = false, fitControls = false }: {
   translations?: PreviewTranslations;
   call: ToolCallView;
   resolvePath: ResolvePath;
@@ -886,6 +886,8 @@ function ToolPreviewActions({ call, resolvePath, tokens, title, pager, meta, tra
   title?: string;
   /** A merged row's pager, after the line-wrap button at the left. */
   pager?: React.ReactNode;
+  /** The body's own translate button, at the right after the copies. */
+  translate?: React.ReactNode;
   /** A picture's size and weight, centred in the toolbar. */
   meta?: React.ReactNode;
   /** The call on view is still writing. */
@@ -897,6 +899,7 @@ function ToolPreviewActions({ call, resolvePath, tokens, title, pager, meta, tra
   useHostLanguageVersion();
   const agentTarget = useAgentRowTarget(summary);
   const agent = summary.agent;
+  const group = translations ? translationGroupState(translations) : undefined;
   // An agent card's preview is named in words: "Finished - tasks B" (design 3).
   const agentLabel = agent ? [toolbarLabel(summary.verb, language), agentTarget.text].filter(Boolean).join(" · ") : undefined;
   const agentColor = agent ? summary.tone === "danger" ? tokens.danger : summary.tone === "warning" ? tokens.warning :
@@ -905,16 +908,17 @@ function ToolPreviewActions({ call, resolvePath, tokens, title, pager, meta, tra
     <HoverPreviewHeader tokens={tokens} streaming={streaming} icon={meta ? "Image" : <RowIcon
       name={agent?.icon ?? toolCallIconName(call)} color={agentColor ?? tokens.foregroundMuted} />}
       iconLabel={title ?? agentLabel ?? (call.tool === "activity" ? toolbarLabel(summary.verb, language) : summary.verb)}
-      left={<>{pager}{translations && translationGroupState(translations) ? <InlineTranslateButtonWithTokens state={translationGroupState(translations)!} tokens={tokens} timeline
-        testID={call.paseo?.createAgent ? "create-agent-prompt-translate" : "detail-translate"} /> : null}</>} center={meta} fitControls={fitControls}>
-      <View style={styles.previewActions}>
+      left={pager} center={meta} fitControls={fitControls}
+      translate={group ? <InlineTranslateButtonWithTokens state={group} tokens={tokens} timeline
+        testID={call.paseo?.createAgent ? "create-agent-prompt-translate" : "detail-translate"} /> : translate}>
+      <ToolbarGroup style={styles.previewActions}>
         {call.paseo?.sendAgentPrompt ? <>
           <ToolbarCopyButton text={call.paseo.sendAgentPrompt.prompt} icon={COPY_ICON.prompt} label="Copy prompt" tokens={tokens} />
           <ToolCopyButtons call={call} resolvePath={resolvePath} tokens={tokens} />
         </> : call.tool === "paseo" && call.paseo?.createAgent ?
           <ToolbarCopyButton text={call.paseo.createAgent.initialPrompt} icon={COPY_ICON.prompt} label="Copy prompt" tokens={tokens} /> :
           <ToolCopyButtons call={call} resolvePath={resolvePath} tokens={tokens} />}
-      </View>
+      </ToolbarGroup>
     </HoverPreviewHeader>
   );
 }
@@ -957,7 +961,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "flex-end",
     alignItems: "center",
-    gap: space.xs,
   },
   // The first line of a failure, under the verb (the row's text column).
   errorLine: {

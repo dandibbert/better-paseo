@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 import { connect, createPrivateDaemon, installDirectoryPlugin, paseo, paseoBin } from "./helpers/real-daemon";
-import { connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
+import { allowPlugin, connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
 import { LINK_CARD } from "../../client/components/link-card-model";
 import { pluginCopy } from "./helpers/plugin-copy";
 
@@ -62,6 +62,7 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.goto(`${web.url}/h/${serverId}/agent/${agent.id}`);
+    await allowPlugin(page);
 
     const link = page.getByRole("link", { name: file, exact: true });
     await link.waitFor({ timeout: 60_000 });
@@ -105,7 +106,7 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     await copy.click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(displayPath);
     await card.getByRole("button", { name: "Open containing folder" }).click();
-    await expect.poll(() => fs.existsSync(opened) ? fs.readFileSync(opened, "utf8").trimEnd() : null).toBe(directory);
+    await expect.poll(() => fs.existsSync(opened) ? fs.readFileSync(opened, "utf8").trimEnd().split("\n") : null).toEqual(["-R", file]);
 
     await page.keyboard.press("Escape");
     await link.evaluate((element, style) => { element.parentElement!.style.cssText = style; }, originalStyle);
@@ -166,7 +167,7 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     ]);
     await reply.getByRole("link", { name: file, exact: true }).hover();
     await card.getByRole("button", { name: "Open containing folder" }).click();
-    await expect.poll(() => fs.readFileSync(opened, "utf8").trimEnd()).toBe(directory);
+    await expect.poll(() => fs.readFileSync(opened, "utf8").trimEnd().split("\n")).toEqual(["-R", file]);
     await reply.getByRole("link", { name: "我的工单" }).hover();
     await webCard.getByRole("button", { name: "Copy link" }).waitFor();
     await page.mouse.move(0, 0);

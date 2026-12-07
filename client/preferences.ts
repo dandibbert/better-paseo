@@ -149,6 +149,11 @@ export interface EnhancerPreferences {
    */
   selectionActions: boolean;
   /**
+   * iOS and Android: a table cell's text selects like prose, with a cursor and
+   * handles. The hold and double tap that select cells are off then.
+   */
+  tableTextSelection: boolean;
+  /**
    * The plugin's own markdown rendering for assistant replies. Off hands the
    * turn back to Paseo's renderer, which is the safety valve: the plugin
    * cannot import the host markdown pipeline, so its version is a reasonable
@@ -157,6 +162,8 @@ export interface EnhancerPreferences {
   assistantMarkdown: boolean;
   /** Leave replies containing UI fences to another renderer. */
   liveUiReplies: boolean;
+  /** The plugin's footer under a completed turn's final reply. Paseo 0.17.5 and later draw their own below it. */
+  showReplyFooter: boolean;
   /** Tool names and MCP server names whose calls stay with the host or another plugin. */
   passThroughTools: string;
   /**
@@ -256,8 +263,12 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   timelineLevel: "standard",
   enhancedUserBubble: false,
   selectionActions: true,
+  tableTextSelection: false,
   assistantMarkdown: true,
-  liveUiReplies: false,
+  // Replies with ```ui/```app fences go to genui (or another live renderer)
+  // by default; without one Paseo shows ordinary Markdown.
+  liveUiReplies: true,
+  showReplyFooter: true,
   passThroughTools: "",
   googleFavicons: false,
   linkTitles: true,

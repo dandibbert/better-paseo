@@ -154,13 +154,13 @@ describe("block details settings", () => {
     act(() => renderer.unmount());
   });
 
-  it("enables interactive reply handoff from the messages setting", async () => {
+  it("disables interactive reply handoff from the messages setting", async () => {
     updateEnhancerPreferences({ language: "en" });
     const renderer = await renderPage();
     const label = "Let genui render interactive replies";
-    expect(switchControl(renderer.root, label).props["aria-checked"]).toBe(false);
+    expect(switchControl(renderer.root, label).props["aria-checked"]).toBe(true);
     act(() => switchControl(renderer.root, label).props.onPress());
-    expect(getEnhancerPreferences().liveUiReplies).toBe(true);
+    expect(getEnhancerPreferences().liveUiReplies).toBe(false);
     act(() => renderer.unmount());
   });
 
@@ -173,7 +173,8 @@ describe("block details settings", () => {
     expect(control.props.onKeyDown).toBeUndefined();
     expect(control.props.onKeyUp).toBeUndefined();
     act(() => control.props.onPress());
-    expect(getEnhancerPreferences().liveUiReplies).toBe(false);
+    // Disabled: the press changes nothing, and the default is on.
+    expect(getEnhancerPreferences().liveUiReplies).toBe(true);
     act(() => renderer.unmount());
   });
 
@@ -240,5 +241,24 @@ describe("block details settings", () => {
     expect(toolbarLabel("Back to latest · 5 new lines", "zh")).toBe("回到最新 · 5 行新输出");
     expect(toolbarLabel("{count} new lines", "zh")).toBe("{count} 行新输出");
     expect(toolbarLabel("1 new line", "zh")).toBe("1 行新输出");
+  });
+});
+
+describe("reply footer setting", () => {
+  it.each([["en", "Reply footer"], ["zh", "回复信息栏"]] as const)("toggles the reply footer in %s and follows the markdown switch", async (language, label) => {
+    updateEnhancerPreferences({ language });
+    const renderer = await renderPage();
+    try {
+      const toggle = () => switchControl(renderer.root, label);
+      expect(toggle().props.accessibilityState.checked).toBe(true);
+      act(() => toggle().props.onPress());
+      expect(getEnhancerPreferences().showReplyFooter).toBe(false);
+      act(() => toggle().props.onPress());
+      expect(getEnhancerPreferences().showReplyFooter).toBe(true);
+      act(() => updateEnhancerPreferences({ assistantMarkdown: false }));
+      expect(toggle().props.accessibilityState.disabled).toBe(true);
+    } finally {
+      act(() => renderer.unmount());
+    }
   });
 });
