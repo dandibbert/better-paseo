@@ -22,14 +22,14 @@ import { Animated, Modal, Platform, StyleSheet, View, useWindowDimensions, type 
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { ExtendedThemeTokens } from "../../components/theme-tokens";
-import { DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
+import { DETAILS_FONT_SIZE_REFERENCE, DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
 import { SelectionTranslationScope } from "../../translation/ui";
 import { TranslationSettingsParentCloseContext } from "../../translation/navigation";
 import { useBlock, useBlockList } from "../block-registry";
 import { closeDetailsIfCurrent, detailsApi, keepFrameMemory, useDetails } from "../details-store";
 import { DETAILS_BREAKPOINTS, floatingWidth } from "../layout-model";
 import { SWIPE_DISTANCE_RATIO, swipeDecision } from "../gesture-model";
-import { HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, usePanelWrap, type PreviewActions } from "../../ui/hover-preview";
+import { DetailsBodyScrolledContext, HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, usePanelWrap, type PreviewActions } from "../../ui/hover-preview";
 import { PathContext, usePathContextValue } from "../../ui/path-text";
 import { TimelineProseContext } from "../../components/markdown/markdown-view";
 import { TextZoomContext } from "../../ui/text-zoom";
@@ -58,7 +58,6 @@ import type { Entrance } from "./bottom-panel";
 import { clampDetailsFontSize, DETAILS_FONT_SIZE_DEFAULT } from "../../../shared/preferences-settings";
 
 // Keep the scale of saved sizes when the initial and reset value changes.
-const DETAILS_FONT_SIZE_REFERENCE = 14;
 
 /** Where the open block sits among the navigable blocks: 1-based, 0 when it is not one. */
 export function navigationOf(list: readonly BlockEntry[], id: string): { index: number; count: number; first: string | null } {
@@ -452,6 +451,9 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     zoom,
     zoomControls,
   }), [agentId, entry, form, detent, fullscreenOn, pointer, nav.index, nav.count, canStep, step, close, canGoBack, back, toggleFullscreen, touch, headerPan, zoom, zoomControls]);
+  // Each block's body starts at its top: the toolbar's edge waits for its first scroll.
+  const [bodyScrolled, setBodyScrolled] = useState(false);
+  useLayoutEffect(() => setBodyScrolled(false), [entry.id]);
   const actions = useMemo<PreviewActions>(() => ({
     maximizable: true,
     maximized: fullscreenOn,
@@ -462,6 +464,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     remembered: memory,
     fill: true,
     wrap: { on: wrapOn, toggle: toggleWrap, tokens },
+    setBodyScrolled,
   }), [toggleFullscreen, fullscreenOn, close, entry.id, memory, wrapOn, toggleWrap, tokens]);
 
   const content = (
@@ -471,6 +474,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
         <HoverPreviewContext.Provider value>
           <PathContext.Provider value={paths}>
             <PreviewActionsContext.Provider value={actions}>
+              <DetailsBodyScrolledContext.Provider value={bodyScrolled}>
               <DetailsBodyContext.Provider value={bodyScroll}>
                 <TimelineProseContext.Provider value={zooms || form === "drawer"}>
                   <TextZoomContext.Provider value={textZoom}>
@@ -500,6 +504,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
                   </TextZoomContext.Provider>
                 </TimelineProseContext.Provider>
               </DetailsBodyContext.Provider>
+              </DetailsBodyScrolledContext.Provider>
             </PreviewActionsContext.Provider>
           </PathContext.Provider>
         </HoverPreviewContext.Provider>
