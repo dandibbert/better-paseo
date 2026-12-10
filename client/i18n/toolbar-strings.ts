@@ -64,6 +64,7 @@ const ZH: Readonly<Record<string, string>> = {
   "Copy result": "复制结果",
   "Copy arguments": "复制参数",
   "Copy code": "复制代码",
+  "Fill ! in composer": "填入 ! 终端模式",
   "Copy Markdown table": "复制 Markdown 表格",
   "Copy as Markdown": "复制为 Markdown",
   "Copy as image": "复制为图片",

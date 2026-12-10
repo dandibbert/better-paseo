@@ -69,6 +69,8 @@ export interface MarkdownViewProps {
   imagePaths?: readonly string[];
   /** Press on a file path in the prose. */
   onRevealPath?: (path: string, onMissing?: () => void) => void;
+  /** Prefills the chat composer in `!` terminal mode from a shell code block. */
+  onRunInTerminal?: (code: string) => boolean | void;
   /** Debug only: names this message so the perf probes can track it across chunks. */
   probeId?: string;
 }
@@ -116,6 +118,7 @@ export function MarkdownView({
   replyProseAction,
   size,
   onRevealPath,
+  onRunInTerminal,
   imagePaths,
   probeId,
 }: MarkdownViewProps) {
@@ -187,11 +190,12 @@ export function MarkdownView({
       onRevealPath,
       onOpenFileLink: openNativeFileLink ?? undefined,
       onShowLinkMenu: showNativeLinkMenu ?? undefined,
+      onRunInTerminal,
       imagePaths,
       renderText,
       links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, replyGutter, onRevealPath, openNativeFileLink, showNativeLinkMenu, imagePaths, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, replyGutter, onRevealPath, openNativeFileLink, showNativeLinkMenu, onRunInTerminal, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it

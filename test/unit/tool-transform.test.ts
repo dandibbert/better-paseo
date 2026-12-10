@@ -140,9 +140,43 @@ describe("tool_call transformer", () => {
       });
       expect(transformToolCall({ item: control, phase: "streaming" })).toBeUndefined();
     }
+
+    for (const name of [
+      "request_user_command",
+      " REQUEST_USER_COMMAND ",
+      "paseo_request_user_command",
+      "mcp__paseo__request_user_command",
+      "mcp__paseo_custom__request_user_command",
+      "paseo.request_user_command",
+      "paseo_custom.request_user_command",
+    ]) {
+      for (const status of ["running", "completed", "failed", "canceled"] as const) {
+        const commandRequest = item({
+          name,
+          status,
+          detail: { type: "unknown", input: { command: "gh auth login", reason: "Auth" }, output: null },
+        });
+        const phase = status === "running" ? "streaming" : "complete";
+        expect(transformToolCall({ item: commandRequest, phase })).toBeUndefined();
+      }
+    }
+
+    for (const name of [
+      "mcp__other__request_user_command",
+      "request_user_command_extra",
+      "paseo.request_user_command_preview",
+    ]) {
+      const transformed = data(
+        item({
+          name,
+          detail: { type: "unknown", input: {}, output: null },
+        }),
+      );
+      expect(transformed).toMatchObject({ name, status: "completed", phase: "complete" });
+    }
   });
 
-  it("preserves native GenUI, terminal control, and user shell cards at every timeline level", () => {
+  it("preserves native GenUI, terminal control, user command, and user shell cards at every timeline level", () => {
     const nativeItems = [
       item({
         name: "render_ui",
@@ -153,6 +187,11 @@ describe("tool_call transformer", () => {
         name: "request_terminal_control",
         status: "running",
         detail: { type: "unknown", input: { terminalId: "t1", reason: "Auth" }, output: null },
+      }),
+      item({
+        name: "request_user_command",
+        status: "running",
+        detail: { type: "unknown", input: { command: "gh auth login", reason: "Auth" }, output: null },
       }),
       item({
         name: "shell",

@@ -37,6 +37,10 @@ export function isNativeTerminalControlToolName(name: string): boolean {
   return matchesPaseoToolName(name, "request_terminal_control");
 }
 
+export function isNativeUserCommandToolName(name: string): boolean {
+  return matchesPaseoToolName(name, "request_user_command");
+}
+
 export function isNativeUserShellToolCall(detail: unknown): boolean {
   return (
     typeof detail === "object" &&

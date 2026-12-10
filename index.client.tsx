@@ -28,6 +28,7 @@ import { setMarkLoader } from "./client/components/marks";
 import { contributeTasks } from "./client/tasks/contribute";
 import { NativeTurnFooterItem, type NativeTurnFooterItemProps } from "./client/components/native-turn-footer";
 import { setNativeTurnFooterActive } from "./client/state/native-turn-footer";
+import { setComposersGetter, type RuntimeComposersGetter } from "./client/composer-prefill";
 import {
   LiveToolCallRenderer,
   LiveReasoningRenderer,
@@ -94,6 +95,10 @@ export default function contribute(client: PluginClientContext) {
   // Older hosts do not offer an installed-plugin update indicator.
   const indicatorHost = client as PluginClientContext & { addUpdateIndicator?: (component: typeof PluginUpdateIndicator) => () => void };
   const removeUpdateIndicator = indicatorHost.addUpdateIndicator?.(PluginUpdateIndicator);
+  // Paseo 0.20.3+ exposes runtime composer lookup on the client context;
+  // older hosts omit it and simply hide the shell `!` prefill button.
+  const composersHost = client as PluginClientContext & { composers?: RuntimeComposersGetter };
+  setComposersGetter(typeof composersHost.composers === "function" ? composersHost.composers : null);
 
   // Hosts with addTurnFooterItem draw the native turn footer (Copy, Fork,
   // Metrics, Timing) themselves and provide a plugin slot inside it, so hide
@@ -372,6 +377,7 @@ export default function contribute(client: PluginClientContext) {
     removeTimelineLevelControl();
     removeFonts();
     setMarkLoader(null);
+    setComposersGetter(null);
     removeFocusRing();
     removeChatFind();
     removeNotificationTransformer();

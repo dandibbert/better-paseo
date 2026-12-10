@@ -39,4 +39,6 @@ export interface RenderContext {
   onOpenFileLink?: NativeFileLinkActions["open"];
   /** Host-owned right-click / long-press menu. Undefined on older clients. */
   onShowLinkMenu?: NativeFileLinkActions["showMenu"];
+  /** Prefills the chat composer in `!` terminal mode from a shell code block. */
+  onRunInTerminal?: (code: string) => boolean | void;
 }

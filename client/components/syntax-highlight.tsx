@@ -12,6 +12,7 @@ import { selectionCodeSurface, selectionSurface } from "./selection-actions";
 import { useHighlightedLines } from "../highlight";
 import { perfCount } from "../debug/perf";
 import { CopyButton } from "../ui/copy-button";
+import { COPIED_MS } from "../ui/copy-controller";
 import { useHover } from "../ui/use-hover";
 import { timelineActionFill, timelineActionRadius, timelineActionSize } from "../ui/timeline-actions";
 import { SelectableSpan } from "../ui/prose-text";
@@ -19,6 +20,9 @@ import { useZoomedTokens } from "../ui/text-zoom";
 import type { HighlightLine, HighlightToken } from "../../shared/highlight-rpc";
 import { textChunks, TEXT_CHUNK_CHARS } from "../ui/text-chunks";
 import { selectionColorProps } from "./text-selection";
+import { isShellCodeLanguage } from "../composer-prefill";
+import { useEnhancerPreferences } from "../preferences";
+import { toolbarLabel } from "../i18n/toolbar-strings";
 
 interface SyntaxHighlightProps {
   code: string;
@@ -29,6 +33,8 @@ interface SyntaxHighlightProps {
   compact?: boolean;
   /** Opens the file on the daemon's machine (`file.reveal`). Omitted: plain label. */
   onRevealFile?: () => void;
+  /** Prefills Paseo's chat composer in `!` terminal mode for shell blocks. */
+  onRunInTerminal?: () => boolean | void;
   /**
    * Drawn in the header in place of the filename label, e.g. a `PathText` that
    * owns its own press, copy and relative display. `filename` still picks the
@@ -511,6 +517,7 @@ export function SyntaxHighlightBlock({
   filename,
   compact = false,
   onRevealFile,
+  onRunInTerminal,
   filenameNode,
   highlight = true,
   scrollX = false,
@@ -562,6 +569,7 @@ export function SyntaxHighlightBlock({
   const mono = tokens.typography.mono;
   const languageLabel = codeLanguageLabel(isDiff ? "diff" : language, filename);
   const hasHeader = !embedded && Boolean(filename || filenameNode !== undefined || languageLabel);
+  const canRunInTerminal = Boolean(onRunInTerminal) && !isDiff && isShellCodeLanguage(language);
   // Labelled blocks can switch from wrapping to sideways scrolling.
   const scroll = scrollX && (embedded ? !wrap : !wrapped && hasHeader);
   // A framed block without an action bar pins Copy beside its first line.
@@ -615,10 +623,10 @@ export function SyntaxHighlightBlock({
           textDecorationLine: "underline",
           ...unselectable,
         },
-        // A fixed slot: Wrap and Copy fill it once the fence closes, and the
-        // filename never re-truncates when they appear.
+        // A fixed slot: Wrap, optional Terminal prefill, and Copy fill it once
+        // the fence closes, and the filename never re-truncates when they appear.
         actions: {
-          width: ACTION_SLOT,
+          width: canRunInTerminal ? ACTION_SLOT_WITH_TERMINAL : ACTION_SLOT,
           flexShrink: 0,
           flexDirection: "row",
           alignItems: "center",
@@ -674,7 +682,7 @@ export function SyntaxHighlightBlock({
           color: tokens.foreground,
         },
       }),
-    [tokens, compact, hasHeader, bare],
+    [tokens, compact, hasHeader, bare, canRunInTerminal],
   );
 
   const largestLineNumber = useMemo(() => {
@@ -800,6 +808,9 @@ export function SyntaxHighlightBlock({
                     tokens={tokens}
                   />
                 ) : null}
+                {canRunInTerminal ? (
+                  <TerminalPrefillButton onPress={onRunInTerminal!} tokens={tokens} />
+                ) : null}
                 <CopyButton timelineAction text={code} tokens={tokens} label="Copy code" />
               </>
             ) : null}
@@ -840,9 +851,12 @@ export const FOLD_LINES = 12;
 
 /** The header's fixed action slot: two 24pt buttons and their gap, plus breathing room. */
 const ACTION_SLOT = 64;
+/** Fixed slot when a shell block also shows the terminal prefill button alongside Wrap and Copy. */
+const ACTION_SLOT_WITH_TERMINAL = ACTION_SLOT + timelineActionSize + space.xs;
 
 /** `CopyButton`'s visual box. */
 const COPY_BOX = 24;
+const TERMINAL_ICON = 14;
 /** The right padding of a headerless block: the floating Copy, its inset and a gap before the text. */
 const FLOATING_COPY_SLOT = COPY_BOX + space.xs + space.sm;
 
@@ -886,6 +900,87 @@ export function codeLanguageLabel(language: string | undefined, filename?: strin
   if (!key || key === "text" || key === "plaintext" || key === "txt") return "";
   return LANGUAGE_LABELS[key] ?? key;
 }
+
+/**
+ * A 24pt icon button beside Copy on shell blocks that prefills the composer in
+ * `!` terminal mode and confirms with a check icon for 1.2s (matching CopyButton).
+ */
+function TerminalPrefillButton({
+  onPress,
+  tokens,
+}: {
+  onPress(): boolean | void;
+  tokens: ExtendedThemeTokens;
+}) {
+  const language = useEnhancerPreferences().language;
+  const label = toolbarLabel("Fill ! in composer", language);
+  const { hovered, hoverProps } = useHover();
+  const [filled, setFilled] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
+  }, []);
+
+  const handlePress = useCallback(() => {
+    if (onPress() === false) return;
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    setFilled(true);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setFilled(false);
+    }, COPIED_MS);
+  }, [onPress]);
+
+  const color = filled ? tokens.foreground : tokens.foregroundMuted;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      onPress={handlePress}
+      {...hoverProps}
+      style={toggleStyles.button}
+    >
+      {({ pressed }) => (
+        <View
+          pointerEvents="none"
+          testID={hovered || pressed ? "terminal-prefill-icon-fill" : undefined}
+          style={
+            hovered || pressed
+              ? {
+                  width: timelineActionSize,
+                  height: timelineActionSize,
+                  borderRadius: timelineActionRadius,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: timelineActionFill(tokens, pressed),
+                }
+              : terminalButtonStyles.icon
+          }
+        >
+          <Icon
+            name={filled ? "Check" : "Terminal"}
+            size={TERMINAL_ICON}
+            color={hovered || pressed ? tokens.foreground : color}
+          />
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
+const terminalButtonStyles = StyleSheet.create({
+  icon: {
+    width: TERMINAL_ICON,
+    height: TERMINAL_ICON,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+});
 
 /** A 24pt icon button for the block's Wrap toggle. The glyph already shows which state is on, so the resting fill stays empty. */
 function ToggleIconButton({

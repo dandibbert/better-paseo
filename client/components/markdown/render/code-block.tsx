@@ -9,6 +9,7 @@ import { codeSurface } from "../../host-font-escape";
 import { codeLanguage, fenceClosed, isTextFence } from "./text";
 import { MarkdownCodePreview } from "./code-preview";
 import { selectionColorProps } from "../../text-selection";
+import { isShellCodeLanguage } from "../../../composer-prefill";
 
 function lineCount(code: string): number {
   let count = 1;
@@ -58,6 +59,10 @@ export function CodeBlock({
   }
 
   const closed = !open || token.codeBlockStyle === "indented" || fenceClosed(token.raw);
+  const runInTerminal =
+    closed && isShellCodeLanguage(lang) && context.onRunInTerminal
+      ? () => context.onRunInTerminal!(token.text)
+      : undefined;
 
   // A block the reader unfolded fades in like any expanded body (plan §3.7).
   const Frame = collapseCode && variant === "compact" ? FadeIn : View;
@@ -75,6 +80,7 @@ export function CodeBlock({
         compact={metrics.codeCompact}
         showLineNumbers={metrics.codeLineNumbersFrom > 0 && lines >= metrics.codeLineNumbersFrom}
         highlight={closed}
+        onRunInTerminal={runInTerminal}
         scrollX
       />}
     </Frame>

@@ -11,6 +11,7 @@ import { agentMessageFromDetail, agentMessageSchema, agentNoticeMessage, senderl
 import {
   isNativeGenUiToolName,
   isNativeTerminalControlToolName,
+  isNativeUserCommandToolName,
   isNativeUserShellToolCall,
 } from "./native-genui";
 import { cursorPlanTitle, showToolAtLevel } from "./timeline-level";
@@ -62,11 +63,13 @@ export function transformToolCall({ item, phase }: {
   phase: "streaming" | "complete";
 }): PluginTimelineTransformResult | undefined {
   if (item.type !== "tool_call") return undefined;
-  // The host owns GenUI, user-initiated (!) shell cards, and terminal control handoff cards:
-  // preserving the original tool call keeps native live terminal embeds and actions working.
+  // The host owns GenUI, user-initiated (!) shell cards, user command prompts,
+  // and terminal control handoff cards: preserving the original tool call keeps
+  // native live terminal embeds and actions working.
   if (
     isNativeGenUiToolName(item.name) ||
     isNativeTerminalControlToolName(item.name) ||
+    isNativeUserCommandToolName(item.name) ||
     isNativeUserShellToolCall(item.detail)
   ) {
     return undefined;
@@ -128,6 +131,7 @@ export function transformToolCallAt(input: { item: ToolCallTimelineItem; phase: 
   if (
     isNativeGenUiToolName(input.item.name) ||
     isNativeTerminalControlToolName(input.item.name) ||
+    isNativeUserCommandToolName(input.item.name) ||
     isNativeUserShellToolCall(input.item.detail)
   ) {
     return undefined;

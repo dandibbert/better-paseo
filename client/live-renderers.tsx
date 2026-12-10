@@ -87,6 +87,7 @@ import { useHeldRow } from "./ui/hidden-row";
 import { useHover } from "./ui/use-hover";
 import { useInputCapabilities } from "./ui/use-input-capabilities";
 import { useTranslationSettingsState } from "./translation/settings-store";
+import { canPrefillTerminalCommand, prefillTerminalCommand } from "./composer-prefill";
 
 type JsonValue = boolean | null | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -700,6 +701,11 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
   const onRevealPath = useCallback((path: string, onMissing?: () => void) => {
     revealWithSetting(revealPath, toast, cwd ?? "", path, onMissing);
   }, [cwd, revealPath, toast]);
+  const canPrefill = canPrefillTerminalCommand();
+  const onRunInTerminal = useMemo(
+    () => (canPrefill ? (code: string) => prefillTerminalCommand(agentId, code) : undefined),
+    [agentId, canPrefill],
+  );
   const probe = probeCard("assistant", textItemKey("assistant", item.data.text), false);
   const hostSlotKey = useRef(`assistant:${agentId}:${timestamp.getTime()}:${item.data.blockIndex ?? "block"}`).current;
   const whole = useWholeReplyTranslation(replyTranslationKey(agentId, timestamp.getTime()));
@@ -715,6 +721,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
     <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={item.data.phase === "streaming"}>
       <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
         compact={layout.compact} firstBlock={item.data.blockIndex === 0} openingRuleMargin={openingRuleMargin} onRevealPath={onRevealPath}
+        onRunInTerminal={onRunInTerminal}
         listContinuation={item.data.listContinuation} imagePaths={imagePaths}
         probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} />}</InlineReplyBlock>
     </SelectionTranslationScope>
@@ -795,6 +802,11 @@ function LiveAssistantMessageRenderer({
     },
     [cwd, revealPath, toast],
   );
+  const canPrefill = canPrefillTerminalCommand();
+  const handleRunInTerminal = useMemo(
+    () => (canPrefill ? (code: string) => prefillTerminalCommand(agentId, code) : undefined),
+    [agentId, canPrefill],
+  );
 
   const hasNativeFooter = useHasNativeTurnFooter();
   const paseo = usePaseo();
@@ -848,6 +860,7 @@ function LiveAssistantMessageRenderer({
             compact={layout.compact}
             streaming={streaming}
             onRevealPath={handleRevealPath}
+            onRunInTerminal={handleRunInTerminal}
             imagePaths={imagePaths}
             probeId={`assistant:${timestamp.getTime()}`}
           />}</InlineReplyBlock> : null}
