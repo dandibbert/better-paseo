@@ -10,8 +10,8 @@ import { onHookEvent } from "./hooks";
 import { canAutoReadTimeline } from "../shared/auto-read-timeline";
 import { isClaudeErrorReply } from "../shared/error-reply";
 import { createAntigravityDbReader, summarizeAgyTurn, type AntigravityDbReader } from "./antigravity-db";
-import { lastTurnsRpc, recordedTurnSchema, turnUsageRpc, turnUsageSchema, type LastTurn, type RecordedTurn } from "../shared/turn-usage-rpc";
-
+import { lastTurnsRpc, recordedTurnSchema, turnUsageRpc, turnUsageSchema, type LastTurn, type RecordedTurn, type SessionTurnModel } from "../shared/turn-usage-rpc";
+import { createSessionModelReader, type SessionModelReader } from "./session-turn-models";
 /** A file-name safe agent ID; anything else is neither read nor written. */
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 /** The turns kept per agent; the oldest go first. */
@@ -109,28 +109,67 @@ async function readTurnTail(timeline: PaseoAgentTimelineHandle, turnId: string):
 /** Turn starts kept in memory until their end; more than this means ends were missed. */
 const STARTS_KEPT = 1_000;
 
+interface TurnStartSnapshot {
+  at: number;
+  model?: string;
+  thinkingOptionId?: string | null;
+  ready?: Promise<void>;
+}
+
+function readModelConfig(snapshot: {
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  effectiveThinkingOptionId?: string | null;
+} | null | undefined): { model?: string; thinkingOptionId?: string | null } {
+  if (!snapshot) return {};
+  const model = typeof snapshot.model === "string" && snapshot.model.trim() ? snapshot.model.trim() : undefined;
+  const rawThinking = snapshot.effectiveThinkingOptionId !== undefined
+    ? snapshot.effectiveThinkingOptionId
+    : snapshot.thinkingOptionId;
+  const thinkingOptionId = rawThinking === undefined
+    ? undefined
+    : (typeof rawThinking === "string" && rawThinking.trim() ? rawThinking.trim() : null);
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+  };
+}
+
 /**
- * Records each turn's start and end as the daemon announces them, the usage of
- * each completed turn, and answers `turns.usage`. The daemon updates the
- * agent's `lastUsage` before it announces the end, so the refreshed agent
- * carries this turn's figure.
+ * Records each turn's start and end as the daemon announces them, the usage and
+ * active model/thinking level of each turn, and answers `turns.usage`.
  */
 export function registerTurnUsageServer(
   server: PluginServerContext,
   ledger = createTurnUsageLedger(turnUsageDir()),
   now = () => Date.now(),
+  sessionModels: SessionModelReader = createSessionModelReader(),
   agyReader: AntigravityDbReader = createAntigravityDbReader({ now }),
 ): void {
-  const starts = new Map<string, number>();
+  const starts = new Map<string, TurnStartSnapshot>();
   /** Last recorded end per agent, used to bound Antigravity SQLite windows when a start was missed. */
   const lastEnded = new Map<string, number>();
-  /** Each agent's turn end still being recorded, so `turns.last` answers with it. */
+  /** Each agent's turn end still being recorded, so `turns.last` and `turns.usage` wait for it. */
   const ending = new Map<string, Promise<void>>();
   const key = (agentId: string, turnId: string) => `${agentId}\n${turnId}`;
 
-  onHookEvent(server, "agent.turn.before", ({ agent, turnId }) => {
+  onHookEvent(server, "agent.turn.before", ({ agent, turnId }, context) => {
     if (!turnId) return;
-    starts.set(key(agent.id, turnId), now());
+    const entry: TurnStartSnapshot = { at: now() };
+    const paseo = context?.paseo;
+    if (paseo) {
+      entry.ready = (async () => {
+        try {
+          const refreshed = await paseo.agents.ref(agent.id).refresh();
+          const config = readModelConfig(refreshed?.agent);
+          if (config.model !== undefined) entry.model = config.model;
+          if (config.thinkingOptionId !== undefined) entry.thinkingOptionId = config.thinkingOptionId;
+        } catch {
+          // A failed start snapshot falls back to the end snapshot.
+        }
+      })();
+    }
+    starts.set(key(agent.id, turnId), entry);
     if (starts.size > STARTS_KEPT) starts.delete(starts.keys().next().value!);
   });
 
@@ -141,11 +180,13 @@ export function registerTurnUsageServer(
     const paseo = context?.paseo;
     if (!turnId) return;
     const endedAt = now();
-    const startedAt = starts.get(key(agent.id, turnId));
+    const startEntry = starts.get(key(agent.id, turnId));
     starts.delete(key(agent.id, turnId));
     const previousEnd = lastEnded.get(agent.id);
     if (previousEnd === undefined || endedAt > previousEnd) lastEnded.set(agent.id, endedAt);
     const done = (async () => {
+      if (startEntry?.ready) await startEntry.ready;
+      const startedAt = startEntry?.at;
       let items: readonly TurnItem[] = timeline ?? [];
       if (agent.provider === "claude" && outcome.kind === "completed" && items.length === 0) {
         try {
@@ -156,19 +197,23 @@ export function registerTurnUsageServer(
       }
       const error = turnError(agent.provider, outcome, items);
       let usage: RecordedTurn["usage"];
-      let model: string | undefined;
+      let model = startEntry?.model;
+      let thinkingOptionId = startEntry?.thinkingOptionId;
       let breakdown: RecordedTurn["breakdown"];
       const isAgy = isAntigravityProvider(agent.provider);
-      const shouldRefresh = outcome.kind === "completed" || (isAgy && outcome.kind === "failed");
-      if (shouldRefresh) {
+      if (outcome.kind === "completed" || model === undefined || (isAgy && outcome.kind === "failed")) {
         try {
           const snapshot = (await paseo?.agents.ref(agent.id).refresh())?.agent;
           if (outcome.kind === "completed") {
-            if (typeof snapshot?.model === "string" && snapshot.model.trim()) model = snapshot.model;
             const parsed = turnUsageSchema.safeParse(snapshot?.lastUsage);
             if (parsed.success && Object.keys(parsed.data).length) usage = parsed.data;
           }
-          if (isAgy) {
+          const endConfig = readModelConfig(snapshot);
+          if (model === undefined && endConfig.model !== undefined) model = endConfig.model;
+          if (thinkingOptionId === undefined && endConfig.thinkingOptionId !== undefined) {
+            thinkingOptionId = endConfig.thinkingOptionId;
+          }
+          if (isAgy && (outcome.kind === "completed" || outcome.kind === "failed")) {
             const sessionId = readAgentSessionId(snapshot);
             if (sessionId) {
               const summary = await agyReader.readTurnSummary(sessionId, {
@@ -187,16 +232,17 @@ export function registerTurnUsageServer(
           // A missed reading costs one turn's figures, never its timing.
         }
       }
-      const timing: RecordedTurn = {
+      const record: RecordedTurn = {
         turnId,
-        ...(model ? { model } : {}),
         ...(startedAt !== undefined && startedAt <= endedAt ? { startedAt } : {}),
         endedAt,
         ...(usage ? { usage } : {}),
         ...(breakdown ? { breakdown } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
         ...(error !== undefined ? { error } : {}),
       };
-      try { await ledger.record(agent.id, timing); }
+      try { await ledger.record(agent.id, record); }
       catch { /* A full disk costs the record, never the turn. */ }
     })();
     ending.set(agent.id, done);
@@ -205,52 +251,67 @@ export function registerTurnUsageServer(
   });
 
   server.handle(turnUsageRpc, async ({ agentId, since }, { paseo }) => {
+    await ending.get(agentId);
     const allTurns = await ledger.read(agentId);
     const filtered = allTurns.filter((turn) => since === undefined || turn.endedAt >= since);
-    if (filtered.some((turn) => !turn.breakdown)) {
-      try {
-        const snapshot = (await paseo?.agents.ref(agentId).refresh())?.agent;
-        const sessionId = isAntigravityProvider(snapshot?.provider) ? readAgentSessionId(snapshot) : undefined;
-        if (sessionId) {
-          const session = await agyReader.readSession(sessionId);
-          if (session) {
-            let previousEnd: number | undefined;
-            const enriched = new Map<string, RecordedTurn>();
-            for (const turn of allTurns) {
-              if (!turn.breakdown) {
-                const summary = summarizeAgyTurn(session, {
-                  startedAt: turn.startedAt,
-                  endedAt: turn.endedAt,
-                  afterTimestampMs: previousEnd !== undefined && previousEnd < turn.endedAt ? previousEnd : undefined,
-                });
-                if (summary) {
-                  enriched.set(turn.turnId, {
-                    ...turn,
-                    ...(turn.model ? {} : summary.model ? { model: summary.model } : {}),
-                    ...(turn.usage ? {} : summary.usage ? { usage: summary.usage } : {}),
-                    breakdown: summary.breakdown,
-                  });
+    let turns = filtered;
+    let recovered: SessionTurnModel[] | undefined;
+    try {
+      const snapshot = (await paseo?.agents.ref(agentId).refresh())?.agent;
+      if (snapshot) {
+        if (filtered.some((turn) => !turn.breakdown) && isAntigravityProvider(snapshot.provider)) {
+          try {
+            const sessionId = readAgentSessionId(snapshot);
+            if (sessionId) {
+              const session = await agyReader.readSession(sessionId);
+              if (session) {
+                let previousEnd: number | undefined;
+                const enriched = new Map<string, RecordedTurn>();
+                for (const turn of allTurns) {
+                  if (!turn.breakdown) {
+                    const summary = summarizeAgyTurn(session, {
+                      startedAt: turn.startedAt,
+                      endedAt: turn.endedAt,
+                      afterTimestampMs: previousEnd !== undefined && previousEnd < turn.endedAt ? previousEnd : undefined,
+                    });
+                    if (summary) {
+                      enriched.set(turn.turnId, {
+                        ...turn,
+                        ...(turn.model ? {} : summary.model ? { model: summary.model } : {}),
+                        ...(turn.usage ? {} : summary.usage ? { usage: summary.usage } : {}),
+                        breakdown: summary.breakdown,
+                      });
+                    }
+                  }
+                  previousEnd = turn.endedAt;
                 }
+                turns = filtered.map((turn) => enriched.get(turn.turnId) ?? turn);
               }
-              previousEnd = turn.endedAt;
             }
-            return { turns: filtered.map((turn) => enriched.get(turn.turnId) ?? turn) };
+          } catch {
+            // Backfill is best-effort; never fail turns.usage.
           }
         }
-      } catch {
-        // Backfill is best-effort; never fail turns.usage.
+        try {
+          const read = await sessionModels.read(snapshot, since);
+          if (read.length) recovered = read;
+        } catch {
+          // Session file recovery is best-effort; ledger turns still return.
+        }
       }
+    } catch {
+      // Agent refresh is best-effort; ledger turns still return.
     }
-    return { turns: filtered };
+    return recovered ? { turns, sessionModels: recovered } : { turns };
   });
 
   server.handle(sessionSpendRpc, async ({ agentId }, { paseo }) => {
+    await ending.get(agentId);
     const turns = await ledger.read(agentId);
     let provider: string | undefined;
     try { provider = (await paseo.agents.ref(agentId).refresh())?.agent.provider; } catch { /* Offline agent: use unambiguous models. */ }
     return sessionSpend(turns, provider);
   });
-
   server.handle(lastTurnsRpc, async ({ agentIds }, { paseo }) => {
     const turns = await Promise.all([...new Set(agentIds)].map(async (agentId): Promise<LastTurn | null> => {
       await ending.get(agentId);
