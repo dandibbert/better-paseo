@@ -30,10 +30,11 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return { Icon: () => null, ScrollView: (props: React.ComponentProps<typeof rn.ScrollView>) => <rn.ScrollView {...props} />, copyText: vi.fn(), useToast: () => ({ show() {}, error() {} }) };
 });
 vi.mock("../../client/components/markdown/markdown-view", () => ({
-  MarkdownView: () => <PathContext.Consumer>{(paths) => <span data-cwd={paths.cwd} />}</PathContext.Consumer>,
+  MarkdownView: () => <PathContext.Consumer>{(paths) => <span data-cwd={paths.cwd} data-paths={paths} />}</PathContext.Consumer>,
 }));
 import { PathContext } from "../../client/ui/path-text";
 
+import { chatTarget } from "../../client/tasks/cards/detail-chat";
 import { TaskDetailCards, type TaskDetailCardsProps } from "../../client/tasks/cards/detail-cards";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { taskTokens } from "../../client/tasks/cards/tokens";
@@ -103,6 +104,25 @@ describe("details columns", () => {
         expect(host(renderer!.root, section).findByType("span").props["data-cwd"]).toBe(cwd);
       }
     }
+  });
+
+  it.each([false, true])("uses the selected local session and ordered image batch only for replies (touch: %s)", async (touch) => {
+    const base = props(false);
+    const message = (text: string) => ({ prompt: { state: "ready" as const, text }, load() {} });
+    const first = "![Image](file:///tmp/first%20shot.png)";
+    const second = "![Image](file:///tmp/second.png)";
+    const view = (id: string, text: string, remote = false) => <TaskDetailCards {...base} tabs touch={touch}
+      card={{ ...base.card, id, provider: "codex", host: { id: "test", label: "test", online: true, local: !remote } }}
+      firstPrompt={message(first)} humanMessage={message("Follow-up")} lastMessage={message(text)} />;
+    const paths = (section = "detail-message") => host(renderer!.root, section).findByType("span").props["data-paths"];
+    await act(async () => { renderer = TestRenderer.create(view("one", first + "\n\n" + second)); });
+    expect(paths()).toMatchObject({ agentId: "one", imageBatch: ["/tmp/first shot.png", "/tmp/second.png"] });
+    expect(paths("detail-prompt").agentId).toBeUndefined();
+    await act(async () => renderer!.update(view("two", second + "\n\n" + first)));
+    expect(paths()).toMatchObject({ agentId: "two", imageBatch: ["/tmp/second.png", "/tmp/first shot.png"] });
+    await act(async () => renderer!.update(view("two", first, true)));
+    expect(paths().foreign).toBe(true);
+    expect(paths().agentId).toBeUndefined();
   });
 
   it.each([{ tabs: true, columns: false }, { tabs: false, columns: true }, { tabs: false, columns: false }])("shows and updates the plan in details ($tabs, $columns)", async (layout) => {
@@ -532,6 +552,15 @@ describe("details columns", () => {
     await act(async () => host(root, "detail-tab-info").props.onPress());
     await act(async () => info.props.onLayout());
     expect(scrollTo).toHaveBeenLastCalledWith({ y: 85, animated: false });
+  });
+
+  it("keeps the summary without a chat shortcut on hosts without AgentChat", async () => {
+    const base = props(true);
+    const chat = { host: chatTarget(base.card, "local"), preview: false, setPreview: vi.fn() };
+    await act(async () => { renderer = TestRenderer.create(<TaskDetailCards {...base} columns={false} tabs chat={chat} />); });
+    const root = renderer!.root;
+    expect(host(root, "detail-tab-messages")).toBeDefined();
+    expect(root.findAllByProps({ testID: "detail-chat-open" })).toHaveLength(0);
   });
 
   it("keeps the shared header and actions outside independently mounted tab scrollers", async () => {

@@ -129,6 +129,25 @@ describe("turn work card", () => {
     })).toEqual([width, width]);
   });
 
+  it("counts lines again for a call ID the next turn uses again", () => {
+    const store = createTurnFooterStore(() => ({ refetch: vi.fn(), subscribe: vi.fn() }));
+    const turnOf = (first: number, diff: string) => {
+      const entries = [entry({ type: "user_message", text: "fix" }, first),
+        entry(tool("e1", { type: "edit", filePath: "a.ts", unifiedDiff: diff }), first + 1),
+        entry({ type: "assistant_message", text: "done" }, first + 2)];
+      const span = splitTurns(entries, { running: false, activeTurnId: null, fromStart: true })[0]!;
+      return collectTurnWork(entries, span, `r:${(first + 2) * 1000}:done`);
+    };
+    const draw = (work: ReturnType<typeof turnOf>) => act(() => {
+      renderer.update(<TurnWorkCard agentId="agent" at={10000} work={work} store={store} tokens={tokens} compact={false} />);
+    });
+    draw(turnOf(1, "@@\n-a\n+b\n+c"));
+    expect(texts()).toContain("+2");
+    draw(turnOf(11, "@@\n+x\n+y\n+z"));
+    expect(texts()).toContain("+3");
+    expect(texts()).not.toContain("+2");
+  });
+
   it("uses the same translucent highlight for the file header", () => {
     const header = () => renderer.root.find((node) => (node.type as unknown) === "Pressable" && node.props.testID === "work-files:agent");
     act(() => header().props.onHoverIn());
@@ -561,15 +580,53 @@ describe("turn work card", () => {
       await vi.waitFor(() => expect(calls).toHaveLength(1));
       expect(calls[0]).toMatchObject({ agentId: "agent", sourceKind: "reasoning", text: INTENT });
       expect(intentText(panel).children.join("")).toBe(INTENT);
+      expect(StyleSheet.flatten(intentText(panel).props.style).opacity).toBe(0.55);
       await act(async () => resolve({ state: "done", translation: "先检查根目录，再修路径。", targetLanguageCode: "zh-CN",
         origin: "https://api.example.test", model: "test-model" }));
       await vi.waitFor(() => expect(intentText(panel).children.join("")).toBe("先检查根目录，再修路径。"));
+      expect(StyleSheet.flatten(intentText(panel).props.style).opacity).toBeUndefined();
       if (caps.hover) act(() => intent.props.onPointerLeave());
       expect(StyleSheet.flatten(slot.props.style).opacity).toBe(initialOpacity);
       if (caps.hover) act(() => intent.props.onPointerEnter());
       expect(StyleSheet.flatten(slot.props.style).opacity).toBe(1);
       await act(async () => button(panel)[0]!.props.onPress({ stopPropagation() {} }));
       expect(intentText(panel).children.join("")).toBe(INTENT);
+      act(() => panel.unmount());
+    });
+
+    it("streams partial intent translations in place and clears the pending dim on first chunk", async () => {
+      publishTranslationSettings({ ...DEFAULT_TIMELINE_TRANSLATION_SETTINGS, enabled: true, mode: "openai",
+        endpoint: "https://api.example.test/v1", endpointModel: "test-model" }, "intent-stream");
+      const calls: Array<Record<string, unknown>> = [];
+      let resolveStatus!: (value: unknown) => void;
+      translate.rpc = (input) => {
+        const request = input as Record<string, unknown>;
+        calls.push(request);
+        if (request.action === "start") {
+          return Promise.resolve({ state: "running", jobId: request.jobId, text: "先检查" });
+        }
+        return new Promise((done) => { resolveStatus = done; });
+      };
+      caps.hover = platform === "web";
+      const panel = openPanel();
+      const intent = panel.root.find((node) => (node.type as unknown) === "View" && node.props.testID === "work-intent");
+      if (caps.hover) act(() => intent.props.onPointerEnter());
+
+      await act(async () => button(panel)[0]!.props.onPress({ stopPropagation() {} }));
+      await vi.waitFor(() => expect(intentText(panel).children.join("")).toBe("先检查"));
+      expect(StyleSheet.flatten(intentText(panel).props.style).opacity).toBeUndefined();
+      const jobId = calls.find((request) => request.action === "start")?.jobId;
+      await vi.waitFor(() => expect(calls.some((request) => request.action === "status" && request.jobId === jobId)).toBe(true));
+
+      await act(async () => resolveStatus({
+        state: "done",
+        translation: "先检查根目录，再修路径。",
+        targetLanguageCode: "zh-CN",
+        origin: "https://api.example.test",
+        model: "test-model",
+      }));
+      await vi.waitFor(() => expect(intentText(panel).children.join("")).toBe("先检查根目录，再修路径。"));
+      expect(StyleSheet.flatten(intentText(panel).props.style).opacity).toBeUndefined();
       act(() => panel.unmount());
     });
 
@@ -616,6 +673,40 @@ describe("turn work card", () => {
     expect(lines()).toEqual([]);
     expect(readDetails("agent").openId).toBe("agent:work:r:10000:done:steps");
     expect(getBlock("agent", "agent:work:r:10000:done:steps")?.title).toBe("工作过程 · 7 步 · 7 次工具调用 · 读取了文件 · 编辑了文件 · 运行了命令");
+  });
+
+  it("opens a file's changes again after the card settled under another key", () => {
+    const entries = [entry({ type: "user_message", text: "fix" }, 1), entry(edit("e1", "a.ts"), 2)];
+    const span = splitTurns(entries, { running: true, activeTurnId: null, fromStart: true })[0]!;
+    const running = collectTurnWork(entries, span, "live:s1");
+    const store = createTurnFooterStore(() => ({ refetch: vi.fn(), subscribe: vi.fn() }));
+    const draw = (work: typeof running) => act(() => { renderer.update(<><Probe /><TurnWorkCard agentId="agent" at={10000} work={work}
+      store={store} tokens={tokens} compact={false} /></>); });
+    draw(running);
+    pressText("查看变更");
+    expect(openId).toBe("agent:work:live:s1:file:a.ts");
+    act(() => detailsApi.close("agent"));
+    draw(turn());
+    pressText("查看变更");
+    expect(openId).toBe("agent:work:r:10000:done:file:a.ts");
+    // The settled key's block, not the running one's: an update under another ID was dropped.
+    expect(getBlock("agent", openId!)?.title).toBe("a.ts");
+  });
+
+  it("takes over the running card's open steps when a new card settles the turn", () => {
+    // The footer drew the running card and it left before the final reply arrived.
+    const settled = turn();
+    act(() => renderer.unmount());
+    act(() => { detailsApi.open("agent", `agent:work:${settled.liveKey}:steps`, { independent: true, navigable: false }); });
+    const store = createTurnFooterStore(() => ({ refetch: vi.fn(), subscribe: vi.fn() }));
+    act(() => { renderer = TestRenderer.create(<><Probe /><TurnWorkCard agentId="agent" at={10000} work={settled} store={store} tokens={tokens} compact={false} /></>); });
+    expect(openId).toBe("agent:work:r:10000:done:steps");
+    expect(getBlock("agent", openId!)).not.toBeNull();
+    // Another turn's open steps stay where they are.
+    act(() => renderer.unmount());
+    act(() => { detailsApi.open("agent", "agent:work:live:s99:steps", { independent: true, navigable: false }); });
+    act(() => { renderer = TestRenderer.create(<><Probe /><TurnWorkCard agentId="agent" at={10000} work={settled} store={store} tokens={tokens} compact={false} /></>); });
+    expect(openId).toBe("agent:work:live:s99:steps");
   });
 
   it("closes the file card again, and keeps the choice across a remount", () => {

@@ -13,6 +13,8 @@ import { followPreference } from "./client/state/follow-preference";
 import { readPreferencesAtStartup, watchPreferenceChanges } from "./client/state/preference-sync-slot";
 import { perfSlashCommand } from "./client/debug/perf-command";
 import { installTimelineLevelControl } from "./client/timeline-level-control";
+import { chatFooterHost } from "./client/host-chat-footer";
+import { ChatFooterWork } from "./client/chat-footer-work";
 import { loadMark } from "./client/debug/load-marks";
 import { scheduleLoadTraceDump } from "./client/debug/load-trace";
 import { transformCompaction, transformToolCallAt } from "./client/tools/transform";
@@ -354,9 +356,10 @@ export default function contribute(client: PluginClientContext) {
   // Debug only: `/bp-perf on|off|reset|dump [label]` for hosts without a console.
   const removePerfCommand = client.addSlashCommand(perfSlashCommand);
 
-  // General → Agent steps from the chat: a composer pill per agent (seeded once
-  // on web, lazy on native from timeline rows), and `/bp-timeline` for any agent.
+  // General → Agent steps from the chat: a composer pill and `/bp-timeline`.
   const removeTimelineLevelControl = installTimelineLevelControl(client);
+  // Paseo 0.20.3+: the running work card under the chat when no row can hold it.
+  const removeChatFooterWork = chatFooterHost(client)?.addChatFooterItem({ id: "running-work", Component: ChatFooterWork });
   // The Tasks board: a screen, its sidebar entry and a Command Center item;
   // its options are the Tasks half of the settings page (docs/tasks-board.md).
   const removeTasks = contributeTasks(client);
@@ -375,6 +378,7 @@ export default function contribute(client: PluginClientContext) {
     removeTurnFooterItem();
     removePerfCommand();
     removeTimelineLevelControl();
+    removeChatFooterWork?.();
     removeFonts();
     setMarkLoader(null);
     setComposersGetter(null);

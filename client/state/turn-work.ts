@@ -30,6 +30,8 @@ export interface WorkFile {
 
 export interface TurnWork {
   key: string;
+  /** The key this turn's running card has, or had (`liveWorkKey`): a settled card takes over details it opened. */
+  liveKey: string;
   running: boolean;
   /** The read reached the turn's start, so its steps and files are all here. */
   complete: boolean;
@@ -120,12 +122,39 @@ function pendingStep(item: ToolCallTimelineItem): { verb: WorkVerb; target: stri
 
 /**
  * The turn's folded steps and files. `live` holds calls the subscription
- * delivered after the read, by call ID; a running turn takes them in, newer
+ * delivered after the read; a running turn takes them in, newer
  * than the entries, in arrival order. `thinking`: the subscription's newest
  * item is a thought, which the standard level does not draw.
  */
+/**
+ * The running card's key for the turn starting at `first`: the first item's
+ * place in the timeline, within the timeline's `scope` (its epoch). Not its
+ * timestamp: the host moves a call's timestamp to when it finished, and a
+ * turn without a prompt starts with a call. Not its turn ID: a provider can
+ * number turns again after its session is rebuilt.
+ */
+export function liveWorkKey(first: Entry, scope = ""): string {
+  return `live:${scope}s${first.seqStart}`;
+}
+
+/**
+ * A later update of a tool call folded into the one it follows, as the
+ * daemon's projection folds them (`mergeToolCallItems`): the newer status and
+ * fields, but a detail the update does not know keeps the one already known.
+ */
+export function mergeToolCall(existing: ToolCallTimelineItem | undefined, incoming: ToolCallTimelineItem): ToolCallTimelineItem {
+  if (!existing) return incoming;
+  const detail = incoming.detail.type === "unknown" && existing.detail.type !== "unknown" ? existing.detail : incoming.detail;
+  const metadata = existing.metadata || incoming.metadata ? { ...existing.metadata, ...incoming.metadata } : undefined;
+  const merged: ToolCallTimelineItem = { ...existing, ...incoming, detail, ...(metadata ? { metadata } : {}) };
+  if (incoming.status === "failed") merged.error = incoming.error;
+  else if (incoming.status === "completed" || incoming.status === "canceled") merged.error = null;
+  else if (incoming.error !== undefined) merged.error = incoming.error;
+  return merged;
+}
+
 export function collectTurnWork(entries: readonly Entry[], span: TurnSpan, key: string,
-  live?: ReadonlyMap<string, ToolCallTimelineItem>, thinking = false, passThroughTools = ""): TurnWork {
+  live?: ReadonlyMap<string, ToolCallTimelineItem>, thinking = false, passThroughTools = "", scope = ""): TurnWork {
   const calls = new Map<string, ToolCallTimelineItem>();
   let intent: string | null = null;
   for (let index = span.start; index <= span.end; index++) {
@@ -134,7 +163,10 @@ export function collectTurnWork(entries: readonly Entry[], span: TurnSpan, key: 
     if (item.type === "tool_call" && !isUndrawnCall(item)) calls.set(item.callId, item);
     else if (item.type === "reasoning" && intent === null && item.text.trim()) intent = item.text;
   }
-  if (span.active && live) for (const [callId, item] of live) if (!isUndrawnCall(item)) calls.set(callId, item);
+  if (span.active && live) {
+    // Keyed by turn and call ID; the span's calls are keyed by call ID.
+    for (const item of live.values()) if (!isUndrawnCall(item)) calls.set(item.callId, mergeToolCall(calls.get(item.callId), item));
+  }
   const steps: WorkStep[] = [];
   const files = new Map<string, string[]>();
   let current: TurnWork["current"] = null;
@@ -160,6 +192,7 @@ export function collectTurnWork(entries: readonly Entry[], span: TurnSpan, key: 
   const duration = span.prompt && !span.active ? lastAt - span.prompt.at : NaN;
   return {
     key,
+    liveKey: liveWorkKey(entries[span.start]!, scope),
     running: span.active,
     complete: span.whole,
     durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
@@ -178,7 +211,8 @@ export function collectTurnWork(entries: readonly Entry[], span: TurnSpan, key: 
 /** What a card's subscribers compare: members' status and kind, and the running command. */
 export function workSignature(work: TurnWork | null): string {
   if (!work) return "";
-  return [work.running, work.complete, work.durationMs, work.since, work.current?.callId ?? "", work.current?.verb ?? "",
+  return [work.key, work.running, work.complete, work.durationMs, work.since, work.current?.callId ?? "", work.current?.verb ?? "",
+    work.current?.target ?? "",
     work.thinking, work.intent?.length ?? -1, work.toolCalls,
     ...work.steps.map((step) => `${step.callId}:${step.verb}:${step.filePath ?? ""}`)].join("|");
 }

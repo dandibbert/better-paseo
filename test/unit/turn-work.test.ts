@@ -3,6 +3,7 @@ import type { PaseoAgentTimelineEvent, PaseoAgentTimelineHandle } from "@getpase
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import { createTurnFooterStore, type WorkAnchor } from "../../client/state/turn-footers";
 import { measureLineCount } from "../../client/components/turn-work-card";
+import { liveWorkKey } from "../../client/state/turn-work";
 import { timelineEntry as entry, timelinePage as page, type TimelineEntry } from "./helpers/turn-timeline";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
@@ -29,8 +30,10 @@ function setup(entries: TimelineEntry[]) {
   const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>().mockImplementation(async () => page(entries));
   const subscribe = vi.fn<PaseoAgentTimelineHandle["subscribe"]>().mockImplementation((next) => { handler = next; return release; });
   const store = createTurnFooterStore(() => ({ refetch, subscribe }));
-  const emit = (event: PaseoAgentTimelineEvent["event"]) => handler?.({ agentId: "a", event } as PaseoAgentTimelineEvent);
-  const live = (item: ToolCallTimelineItem) => emit({ type: "timeline", provider: "codex", item, turnId: "run" } as PaseoAgentTimelineEvent["event"]);
+  const emit = (event: PaseoAgentTimelineEvent["event"], seq?: number) =>
+    handler?.({ agentId: "a", event, ...(seq === undefined ? {} : { seq, epoch: "e" }) } as PaseoAgentTimelineEvent);
+  const live = (item: ToolCallTimelineItem, seq?: number) =>
+    emit({ type: "timeline", provider: "codex", item, turnId: "run" } as PaseoAgentTimelineEvent["event"], seq);
   return { store, refetch, subscribe, emit, live };
 }
 
@@ -64,6 +67,35 @@ describe("turn work store", () => {
     await flush();
     expect(store.work(liveAnchor, ownsAll)).toBeNull();
     expect(store.work(replyAnchor(4, "fine"), ownsAll)?.files ?? []).toEqual([]);
+    stop();
+  });
+
+  it("notifies nobody for streamed output that the daemon records as new rows, unless a row crosses a turn's end", async () => {
+    const entries = [prompt(1, "run"), at(shell("c1", "running", "1"), 2, "run")];
+    const { store, refetch, emit, live } = setup(entries);
+    store.setRunning(true);
+    const stop = store.retainLive();
+    await flush();
+    const notified = vi.fn();
+    const unsubscribe = store.subscribeWork(liveAnchor, notified);
+    // The first row past the first read asks for a read, which folds it into the call's row.
+    const reads = refetch.mock.calls.length;
+    refetch.mockImplementationOnce(async () => page([entries[0]!, { ...entries[1]!, seqEnd: 3 }]));
+    live(shell("c1", "running", "1\n2"), 3);
+    await flush();
+    expect(refetch.mock.calls.length).toBe(reads + 1);
+    live(shell("c1", "running", "1\n2\n3"), 4);
+    const placed = notified.mock.calls.length;
+    live(shell("c1", "running", "1\n2\n3\n4"), 5);
+    live(shell("c1", "running", "1\n2\n3\n4\n5"), 6);
+    expect(notified).toHaveBeenCalledTimes(placed);
+    expect(store.work(liveAnchor, ownsAll)?.current).toMatchObject({ callId: "c1", verb: "command" });
+    // Past the turn's end, the same call is no longer this turn's.
+    emit({ type: "turn_completed", provider: "codex", turnId: "run" } as PaseoAgentTimelineEvent["event"]);
+    const ended = notified.mock.calls.length;
+    live(shell("c1", "running", "1\n2\n3\n4\n5\n6"), 7);
+    expect(notified).toHaveBeenCalledTimes(ended + 1);
+    unsubscribe();
     stop();
   });
 
@@ -167,6 +199,16 @@ describe("turn work store", () => {
     stop();
   });
 
+  it("measures a call ID used again in another turn again", () => {
+    const { store } = setup([]);
+    const measure = vi.fn(measureLineCount);
+    expect(store.lineCount("e1", edit("e1", "a.ts"), measure, "live:e:s1")).toEqual({ added: 2, removed: 1, viewable: true });
+    const other = tool("e1", { type: "edit", filePath: "a.ts", unifiedDiff: "@@\n+x\n+y\n+z" });
+    expect(store.lineCount("e1", other, measure, "live:e:s9")).toEqual({ added: 3, removed: 0, viewable: true });
+    expect(store.lineCount("e1", { ...other }, measure, "live:e:s9")).toEqual({ added: 3, removed: 0, viewable: true });
+    expect(measure).toHaveBeenCalledTimes(2);
+  });
+
   it("measures each call's line count once, by call ID", () => {
     const { store } = setup([]);
     const measure = vi.fn(measureLineCount);
@@ -177,5 +219,15 @@ describe("turn work store", () => {
     expect(measureLineCount(tool("w", { type: "write", filePath: "b.ts", content: "x\ny\n" }, "completed", "Write")))
       .toEqual({ added: 2, removed: 0, viewable: true });
     expect(measureLineCount(tool("e", { type: "edit", filePath: "b.ts" }))).toBeNull();
+  });
+});
+
+describe("liveWorkKey", () => {
+  it("names a turn by its first item's place in the timeline and the timeline's epoch, not its turn ID or time", () => {
+    const first = entry({ type: "user_message", text: "go" }, 4, 1000, "turn-1");
+    // The host moves a call's time; a rebuilt session numbers turns again; a new epoch numbers items again.
+    expect(liveWorkKey({ ...first, timestamp: new Date(5000).toISOString() }, "e:")).toBe(liveWorkKey(first, "e:"));
+    expect(liveWorkKey(entry({ type: "user_message", text: "go" }, 9, 9000, "turn-1"), "e:")).not.toBe(liveWorkKey(first, "e:"));
+    expect(liveWorkKey(first, "f:")).not.toBe(liveWorkKey(first, "e:"));
   });
 });

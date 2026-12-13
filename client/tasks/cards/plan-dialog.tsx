@@ -1,3 +1,4 @@
+import { pluginRoot } from "../../components/focus-ring";
 import { SHEET_EDGE } from "../../ui/tokens/sheet";
 import React from "react";
 import { Platform, Pressable, View, type GestureResponderEvent } from "react-native";
@@ -25,7 +26,6 @@ export function PlanViewButton(props: {
   /** The title line's height: the button sits on its first line. */
   lineHeight: number;
   onPress(): void;
-  unifiedHover?: boolean;
   testID?: string;
 }) {
   const { hovered, hoverProps } = useHover();
@@ -42,7 +42,7 @@ export function PlanViewButton(props: {
         event.stopPropagation();
         props.onPress();
       }}
-      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: props.lineHeight, flexShrink: 0, borderRadius: 6, backgroundColor: props.unifiedHover ? hoverFill(props.tokens.card.background, props.tokens.foreground, hovered, pressed, "transparent") : "transparent" })}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: props.lineHeight, flexShrink: 0, borderRadius: 6, backgroundColor: hoverFill(props.tokens.card.background, props.tokens.foreground, hovered, pressed, "transparent") })}
       testID={props.testID}
     >
       <Icon name="FileText" size={13} color={color} />
@@ -69,7 +69,7 @@ export function TaskPlanDialog(props: {
   return (
     <Modal title={cardStrings(props.language).planRequest} open onOpenChange={(open) => { if (!open) props.onClose(); }}>
       <Modal.Content contentContainerStyle={props.touch ? { paddingHorizontal: SHEET_EDGE } : undefined}>
-        <View testID="task-plan-dialog">
+        <View {...pluginRoot} testID="task-plan-dialog">
           <HoverPreviewContext.Provider value>
             <MarkdownView text={props.text} tokens={prose} variant={preferences.markdownVariant} compact={props.touch === true} size={size} />
           </HoverPreviewContext.Provider>

@@ -32,7 +32,7 @@ const noHost: HostAccess = { available: () => false, connect: async () => null }
 async function registerHandlers(host: HostAccess = noHost): Promise<Map<string, Handler>> {
   vi.resetModules();
   const { registerTasksServer } = await import("../../server/tasks/register");
-  const { createStopMarks } = await import("../../server/tasks/stop-marks");
+  const { createStopMarks, createSubagentReads } = await import("../../server/tasks/stop-marks");
   const handlers = new Map<string, Handler>();
   const server = {
     registerSettings() {},
@@ -46,7 +46,7 @@ async function registerHandlers(host: HostAccess = noHost): Promise<Map<string, 
       handlers.set(contract.name, handler);
     },
   } as unknown as PluginServerContext;
-  registerTasksServer(server, createStopMarks(join(tempRoot, "tasks-stops.json")), undefined, host, createStopMarks(join(tempRoot, "tasks-reads.json")), undefined, undefined, createStopMarks(join(tempRoot, "tasks-unreads.json")));
+  registerTasksServer(server, createStopMarks(join(tempRoot, "tasks-stops.json")), undefined, host, createStopMarks(join(tempRoot, "tasks-reads.json")), undefined, undefined, createStopMarks(join(tempRoot, "tasks-unreads.json")), createSubagentReads(join(tempRoot, "provider-reads.json")));
   return handlers;
 }
 
@@ -101,6 +101,51 @@ afterEach(async () => {
   else process.env.PATH = originalPath;
   process.argv[1] = originalEntry!;
   await rm(tempRoot, { recursive: true, force: true });
+});
+
+describe("Tasks server session tokens subscription", () => {
+  // Sharing, change-only sends and the release are `createSessionTokenWatch`'s (session-tokens-server.test.ts).
+  it("refuses a call without a subscriber, as a host before 0.16 would make it", async () => {
+    const handlers = await registerHandlers();
+    const handler = handlers.get("tasks.session-tokens.watch") as unknown as (input: unknown, context: unknown) => void;
+    expect(() => handler({ agentId: "agent-a" }, { paseo: {} })).toThrow(/subscription/);
+    expect(() => handler({ agentId: "agent-a" }, undefined)).toThrow(/subscription/);
+  });
+
+  it("sends the figure to a subscriber at once, stops when it leaves, and starts nothing for one already gone", async () => {
+    const handlers = await registerHandlers();
+    const handler = handlers.get("tasks.session-tokens.watch") as unknown as (input: unknown, context: unknown) => void;
+    expect(handler).toBeTypeOf("function");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    try {
+      const refresh = vi.fn(async () => ({ agent: { provider: "claude", cwd: tempRoot, createdAt: "2026-10-22T13:00:00Z", persistence: null } }));
+      const paseo = { agents: { ref: () => ({ refresh }) } };
+      const push = vi.fn(async () => {});
+      const controller = new AbortController();
+      handler({ agentId: "agent-a" }, { paseo, push, signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(push).toHaveBeenCalledWith({ tokens: null });
+      // Held: the agent is asked for again every few seconds.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      // The wall clock set back ten minutes does not hold the asks.
+      vi.setSystemTime(Date.now() - 600_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(refresh).toHaveBeenCalledTimes(3);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(refresh).toHaveBeenCalledTimes(3);
+      expect(push).toHaveBeenCalledTimes(1);
+      const gone = new AbortController();
+      gone.abort();
+      handler({ agentId: "agent-b" }, { paseo, push, signal: gone.signal });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(refresh).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Tasks server stop RPC", () => {
@@ -566,6 +611,40 @@ describe("Tasks server read RPC", () => {
     };
     return { host, clearAgentAttention, close };
   }
+
+  it("persists provider failure reads without clearing parent attention", async () => {
+    const { host, clearAgentAttention } = fakeHost(async () => {});
+    const handlers = await registerHandlers(host);
+    const updatedAt = new Date().toISOString();
+    await expect(invoke(handlers, "tasks.read-subagent", { parentAgentId: "parent", id: "a", updatedAt })).resolves.toMatchObject({ ok: true });
+    expect(clearAgentAttention).not.toHaveBeenCalled();
+    await invoke(handlers, "tasks.read", { agentIds: ["parent"], failures: [{ id: "b", updatedAt }] });
+    expect(clearAgentAttention).toHaveBeenCalledWith(["parent"]);
+    const { reads } = await invoke<{ reads: { agentId: string }[] }>(await registerHandlers(host), "tasks.reads", {});
+    expect(reads.find(r => r.agentId === "parent")).toMatchObject({ failureKeys: ["parent/" + JSON.stringify(["b", updatedAt])] });
+    expect(reads.map(r => r.agentId).sort()).toEqual(["parent", ...["a", "b"].map(id => "parent/" + JSON.stringify([id, updatedAt]))]);
+  });
+
+  it("merges provider occurrences when two parent reads finish in reverse order", async () => {
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const { host, clearAgentAttention } = fakeHost(async () => {});
+    clearAgentAttention.mockImplementationOnce(() => blocked);
+    const handlers = await registerHandlers(host);
+    const times = ["2026-10-22T09:20:00.000Z", "2026-10-22T09:21:00.000Z"];
+    const read = (updatedAt: string) => invoke(handlers, "tasks.read", {
+      agentIds: ["parent"], failures: [{ id: "child", updatedAt }],
+    });
+    const first = read(times[0]!);
+    await vi.waitFor(() => expect(clearAgentAttention).toHaveBeenCalledTimes(1));
+    await read(times[1]!);
+    finish();
+    await first;
+    const { reads } = await invoke<{ reads: { agentId: string; failureKeys?: string[] }[] }>(await registerHandlers(host), "tasks.reads", {});
+    const keys = times.map(at => "parent/" + JSON.stringify(["child", at]));
+    expect(reads.find(mark => mark.agentId === "parent")?.failureKeys?.sort()).toEqual(keys);
+    expect(reads.map(mark => mark.agentId)).toEqual(expect.arrayContaining(keys));
+  });
 
   it("reports the capability and clears the agents' attention over one connection", async () => {
     const { host, clearAgentAttention, close } = fakeHost(async () => {});

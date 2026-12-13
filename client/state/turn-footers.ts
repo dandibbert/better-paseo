@@ -3,11 +3,11 @@ import type { PaseoApi, PaseoAgentTimelineHandle } from "@getpaseo/client";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import { useRpc } from "@getpaseo/plugin/client";
 import { turnUsageRpc, type RecordedTurn, type SessionTurnModel, type TurnBreakdown } from "../../shared/turn-usage-rpc";
-import { createAgentTimelinePageReader, getAgentTimelinePageReader, type AgentTimelinePageReader } from "./agent-timeline-page-reader";
+import { createAgentTimelinePageReader, getAgentTimelinePageReader, timelineRewind, type AgentTimelinePageReader } from "./agent-timeline-page-reader";
 import { completedTurnFooters, startsTurn, type CompletedTurnFooter, type Entry, type TurnMarks, type TurnTelemetry } from "./turn-duration";
 import { hostDropsItem } from "../tools/host-dropped";
 import { getEnhancerPreferences, useEnhancerPreferences } from "../preferences";
-import { collectTurnWork, liveCallSignature, splitTurns, workSignature, type TurnSpan, type TurnWork } from "./turn-work";
+import { collectTurnWork, liveCallSignature, liveWorkKey, mergeToolCall, splitTurns, workSignature, type TurnSpan, type TurnWork } from "./turn-work";
 
 type Timeline = Pick<PaseoAgentTimelineHandle, "refetch" | "subscribe">;
 interface Target { at: number; text: string }
@@ -43,6 +43,21 @@ interface TurnIndex {
  * reloads from the provider has none, so the end time does the matching.
  */
 const RECORD_EARLY_MS = 5_000;
+/** A failed read tries again after this, doubling each time up to `READ_RETRY_MAX_MS`, while anything needs it. */
+const READ_RETRY_MS = 1_000;
+const READ_RETRY_MAX_MS = 30_000;
+
+/** A live call's key: its turn, when the daemon names one, and its call ID. */
+function liveKeyOf(callId: string, turnId: string | undefined): string {
+  return turnId ? `${turnId}\u0000${callId}` : callId;
+}
+
+/** The newest row among entries `from`..`to`: the projection folds a call's later rows into its first. */
+function lastRowOf(entries: readonly Entry[], from: number, to: number): number {
+  let last = -1;
+  for (let at = from; at <= to; at++) last = Math.max(last, entries[at]!.seqEnd);
+  return last;
+}
 const RECORD_LATE_MS = 10 * 60_000;
 
 export interface RecordedTurnData {
@@ -163,7 +178,11 @@ function activeWindowIsCut(items: Entry[], atStart: boolean): boolean {
   for (let index = 1; index < items.length; index++) {
     if (startsTurn(items[index - 1]!, items[index]!)) start = index;
   }
-  return start === 0 && items[0]!.item.type !== "user_message";
+  if (start !== 0) return false;
+  // The page is one turn. It opens the turn only at a prompt the daemon named no turn for: a message the user
+  // sent mid-turn (a steer) carries the turn's ID just as its prompt does, so the turn may begin further back.
+  const first = items[0]!;
+  return first.item.type !== "user_message" || first.turnId !== undefined;
 }
 
 /** The recorded turns' starts and ends that fall in the loaded span. */
@@ -207,15 +226,48 @@ export function createTurnFooterStore(
   let generation = 0;
   let dirty = false;
   let pending: Promise<void> | null = null;
+  // A failed read tries again on its own: an agent that has stopped sends nothing else that would.
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retries = 0;
   const coverage = new WeakMap<Entry[], Map<number, Map<string, boolean>>>();
   // Turn work (`turn-work.ts`): how the last read split its entries, the
   // calls the subscription delivered since, and each card's last result.
   let split: TurnSplitState = { running: false, activeTurnId: null, fromStart: false };
-  // The entries as of the last published read: a read assigns `entries`
-  // before its footers settle, and the cards follow the footers.
+  // The entries as of the last published read, which the cards follow. A read assigns them with `entries`
+  // once its footers settle; it splits the store's entries from them nowhere else.
   let workEntries: Entry[] = [];
+  /** The timeline epoch `workEntries` came from: their sequence numbers count within it. */
+  let workScope = "";
   let index: TurnIndex | null = null;
+  // Live calls that found no running turn in the last read, each asking for one more read
+  // (`readForLive`) that a read already in flight does not satisfy.
+  // By live key, with the row the call was at: a read that holds that row has answered the call.
+  const orphanCalls = new Map<string, number | undefined>();
+  let readForLive = false;
   const live = new Map<string, ToolCallTimelineItem>();
+  // Where each live call sits in the timeline: the daemon numbers every row it records, and sends a turn's
+  // events in the order it records them. `highestSeq` is the newest row heard of, live or read. `bounds`
+  // are rows after which the turns may have changed without the read showing it: the newest row when a
+  // turn ended, and the newest row of the first read after the subscription began, which may have missed
+  // a turn change. A turn holds no row before its first, nor after the first bound at or past its last,
+  // so a live call shows on a turn's card only between the two, and a call past them asks for a read.
+  // Live calls are kept by turn and call ID (`liveKeyOf`): as in the daemon's projection, a call ID a
+  // provider uses again in another turn is another call.
+  const liveSeqs = new Map<string, number>();
+  // The turn a live call came with, when the daemon named one.
+  const liveTurns = new Map<string, string>();
+  let highestSeq = -1;
+  let bounds: number[] = [];
+  // The newest row of a call skipped while nobody drew the running card, and the newest row the last
+  // published read holds: a running card that mounts after a skip reads again if the read lacks it.
+  let missedSeq = -1;
+  let readSeq = -1;
+  // A turn began or ended while nothing retained the store, so no read followed: the last published read's
+  // running turn may be over. The running card shows nothing until a read is published.
+  let liveStale = false;
+  // A turn began or ended since the last published read: a read set aside by resuming may have held it.
+  let turnUnread = false;
+  let boundAtNextRead = true;
   let liveRevision = 0;
   let liveThinking = false;
   let liveRetains = 0;
@@ -283,8 +335,14 @@ export function createTurnFooterStore(
   }
 
   async function read(ticket: number): Promise<void> {
+    // Whether the read is still wanted. One given up because nothing retains the store any more is read
+    // afresh when something retains it next (`resume`).
+    const wanted = () => ticket === generation && retained();
     const timeline = source();
     let page = await pageReader.tail(timeline);
+    // Every row the daemon recorded before it answered: the last row drawn can end before it, when the
+    // projection folds a later row (a call's completion) into an earlier one.
+    const readTo = page.endCursor?.seq ?? page.entries.at(-1)?.seqEnd ?? -1;
     const snapshot = page.agent;
     const hasNewer = page.hasNewer;
     const epoch = page.epoch;
@@ -300,13 +358,14 @@ export function createTurnFooterStore(
       }
       items = [...page.entries, ...items];
     }
-    if (ticket !== generation || !retained()) return;
-    entries = items;
-    fromStart = !page.hasOlder;
+    if (!wanted()) return;
+    // Kept local until the read is published: a read given up after awaiting the record must leave the
+    // store as it was, or the next retainer would take the unpublished entries for a read it has.
+    const atStart = !page.hasOlder;
     const isRunning = snapshot ? snapshot.status === "running" : running === true;
     const activeTurnId = snapshot?.activeTurn?.turnId ?? null;
     const build = (marks?: TurnMarks) => {
-      const completed = completedTurnFooters(items, isRunning, activeTurnId, { marks, fromStart, dropped: droppedByHost });
+      const completed = completedTurnFooters(items, isRunning, activeTurnId, { marks, fromStart: atStart, dropped: droppedByHost });
       const latest = completed[completed.length - 1];
       // The daemon retains the latest usage even when a window missed completion.
       // Attach it only to the settled tail turn whose prompt matches its snapshot.
@@ -343,6 +402,7 @@ export function createTurnFooterStore(
       recordedSince = since;
       try {
         const loaded = await loadRecorded(since);
+        if (!wanted()) { recordedStale = true; return; }
         if (Array.isArray(loaded)) {
           recorded = loaded;
           sessionModels = [];
@@ -353,7 +413,7 @@ export function createTurnFooterStore(
       } catch {
         recordedStale = true;
       }
-      if (ticket !== generation || !retained()) return;
+      if (!wanted()) return;
     }
     const marks = Number.isFinite(firstAt) ? turnMarks(recorded, firstAt - RECORD_EARLY_MS) : undefined;
     if (marks) completed = build(marks);
@@ -375,6 +435,7 @@ export function createTurnFooterStore(
       const previous = get(footer.at, footer.text);
       const value = previous?.completedAt === footer.completedAt && previous.startedAt === footer.startedAt &&
         previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
+        previous.trailingQuestion?.callId === footer.trailingQuestion?.callId &&
         previous.usage === footer.usage && previous.model === footer.model &&
         previous.thinkingOptionId === footer.thinkingOptionId &&
         JSON.stringify(previous.telemetry) === JSON.stringify(footer.telemetry) ? previous : footer;
@@ -382,12 +443,42 @@ export function createTurnFooterStore(
       if (!at) next.set(footer.at, at = new Map());
       at.set(footer.text, value);
     }
+    entries = items;
+    fromStart = atStart;
     footers = next;
     split = { running: isRunning, activeTurnId, marks, fromStart };
     workEntries = items;
+    workScope = `${epoch}:`;
     index = null;
+    retries = 0;
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
     // The read now holds every call the subscription delivered before it.
-    if (!isRunning) live.clear();
+    highestSeq = Math.max(highestSeq, readTo);
+    readSeq = readTo;
+    turnUnread = false;
+    if (liveStale) {
+      liveStale = false;
+      liveRevision++;
+    }
+    if (boundAtNextRead) {
+      boundAtNextRead = false;
+      addBound(readTo);
+    }
+    // Only the newest turn takes live calls: a bound before its last row says nothing about it.
+    const lastRow = lastRowOf(items, 0, items.length - 1);
+    bounds = bounds.filter((bound) => bound >= lastRow);
+    if (!isRunning) clearLive();
+    else {
+      for (const [key, seq] of liveSeqs) {
+        if (seq > readTo) continue;
+        live.delete(key);
+        liveSeqs.delete(key);
+        liveTurns.delete(key);
+      }
+    }
+    // A call this read answered may ask again, should a later row of it fall outside the turn the read shows.
+    for (const [key, seq] of orphanCalls) if (seq !== undefined && seq <= readTo) orphanCalls.delete(key);
     publish();
     if (ticket === generation && !needsOlder(entries, fromStart)) dirty = false;
   }
@@ -396,23 +487,54 @@ export function createTurnFooterStore(
     dirty = true;
     if (!pending) {
       pending = Promise.resolve().then(async () => {
-        while (dirty && retained()) {
+        while ((dirty || readForLive) && retained()) {
           dirty = false;
+          readForLive = false;
           const ticket = generation;
           try { await read(ticket); }
           catch {
-            if (ticket === generation) {
+            // A read nothing retains any more fails unpublished, as it would have landed: the next retainer
+            // reads afresh (`resume`).
+            if (ticket === generation && retained()) {
               entries = [];
               workEntries = [];
               footers = new Map();
               index = null;
               publish();
+              if (retryTimer === null) {
+                retryTimer = setTimeout(() => {
+                  retryTimer = null;
+                  retries++;
+                  if (!retained()) return;
+                  pageReader.invalidate();
+                  void request();
+                }, Math.min(READ_RETRY_MS * 2 ** retries, READ_RETRY_MAX_MS));
+              }
             }
           }
         }
       }).finally(() => { pending = null; });
     }
     return pending;
+  }
+
+  /**
+   * Something retains the store again after nothing did. Meanwhile the store kept only its subscription:
+   * reads in flight went on unpublished, turn events read nothing, and the tail page other stores of the
+   * agent cached may predate both. Nothing it holds is known to be current, so it reads afresh, setting
+   * aside any read in flight. Rows mounting in the same commit share that one read.
+   */
+  function resume() {
+    // The read a turn event asked for may have been given up when nothing retained the store any more.
+    if (turnUnread) markLiveStale();
+    void refresh();
+  }
+
+  function markLiveStale() {
+    if (liveStale) return;
+    liveStale = true;
+    liveRevision++;
+    workListeners.get(workAnchorKey({ kind: "live" }))?.forEach((listener) => listener());
   }
 
   function refresh(): Promise<void> {
@@ -423,18 +545,51 @@ export function createTurnFooterStore(
 
   function connect() {
     if (unsubscribe) return;
-    unsubscribe = pageReader.observe(source(), ({ event }) => {
+    boundAtNextRead = true;
+    unsubscribe = pageReader.observe(source(), (payload) => {
+      const { event } = payload;
       if (event.type === "timeline") {
-        if (event.item.type === "tool_call") noteLiveCall(event.item);
+        const seq = "seq" in payload && typeof payload.seq === "number" ? payload.seq : undefined;
+        if (seq !== undefined) highestSeq = Math.max(highestSeq, seq);
+        if (event.item.type === "tool_call") {
+          noteLiveCall(event.item, seq, event.turnId);
+          // A read that landed before the turn's first item holds no running turn for the call to join,
+          // or still shows the turn before it: read again, once per call, after any read in flight.
+          const key = liveKeyOf(event.item.callId, event.turnId);
+          if (running === true && retained() && !joinsRunningTurn(seq, event.turnId) && !orphanCalls.has(key)) {
+            orphanCalls.set(key, seq);
+            readForLive = true;
+            pageReader.invalidate();
+            void request();
+          }
+        }
         noteLiveThinking(event.item.type === "reasoning");
         return;
       }
-      if (event.type === "replacement" || event.type === "subscription_restored") {
+      const rewind = timelineRewind(event);
+      if (rewind || event.type === "replacement" || event.type === "subscription_restored") {
+        if (rewind) {
+          // Keep live usage for earlier turns that survived the rewind.
+          for (const row of entries) {
+            if (row.turnId && row.seqStart >= rewind.retireFromSeq && row.seqStart < rewind.seq) usageByTurn.delete(row.turnId);
+          }
+          recorded = [];
+          sessionModels = [];
+          works.clear();
+          lineCounts.clear();
+        }
         entries = [];
         workEntries = [];
         footers = new Map();
         index = null;
-        live.clear();
+        clearLive();
+        orphanCalls.clear();
+        // A new epoch numbers its rows again, and the subscription may have missed a turn change.
+        highestSeq = -1;
+        bounds = [];
+        missedSeq = -1;
+        readSeq = -1;
+        boundAtNextRead = true;
         liveThinking = false;
         liveRevision++;
         if (event.type === "replacement") usageByTurn.clear();
@@ -447,11 +602,26 @@ export function createTurnFooterStore(
         if (event.type === "turn_completed" && event.turnId && event.usage) {
           usageByTurn.set(event.turnId, { ...event.usage });
         }
-        // The server records every ended turn's timing, and usage on completion.
-        if (event.type !== "turn_started") recordedStale = true;
-        else if (live.size) { live.clear(); liveRevision++; }
+        orphanCalls.clear();
+        if (event.type !== "turn_started") {
+          // The server records every ended turn's timing, and usage on completion.
+          recordedStale = true;
+          addBound(highestSeq);
+        } else {
+          // Calls placed in the timeline stay with their turn until a read holds them; the others go.
+          let dropped = false;
+          for (const key of live.keys()) {
+            if (liveSeqs.has(key)) continue;
+            live.delete(key);
+            liveTurns.delete(key);
+            dropped = true;
+          }
+          if (dropped) liveRevision++;
+        }
         noteLiveThinking(false);
+        turnUnread = true;
         if (retained()) void refresh();
+        else markLiveStale();
       }
     });
   }
@@ -467,10 +637,87 @@ export function createTurnFooterStore(
     fromStart = false;
     footers = new Map();
     index = null;
-    live.clear();
+    clearLive();
+    orphanCalls.clear();
+    readForLive = false;
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
+    retries = 0;
+    highestSeq = -1;
+    bounds = [];
+    missedSeq = -1;
+    readSeq = -1;
     liveThinking = false;
+    liveStale = false;
+    turnUnread = false;
     works.clear();
     lineCounts.clear();
+    // Turns may end unheard until the store subscribes again: their records are asked for afresh.
+    recordedStale = true;
+  }
+
+  function clearLive() {
+    live.clear();
+    liveSeqs.clear();
+    liveTurns.clear();
+  }
+
+  function addBound(seq: number) {
+    bounds.push(seq);
+    bounds.sort((a, b) => a - b);
+  }
+
+  /** The turn ID the span's entries carry, newest first: a turn's first entries can lack one. */
+  function spanTurnId(span: TurnSpan): string | undefined {
+    for (let at = span.end; at >= span.start; at--) {
+      const turnId = workEntries[at]!.turnId;
+      if (turnId) return turnId;
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a live call at row `seq` belongs to `span`: from its first row
+   * on, and up to the first bound at or past its last row. A call the daemon
+   * sent without its row goes by the turn it named, if any.
+   */
+  function inSpan(span: TurnSpan, seq: number | undefined, turnId: string | undefined): boolean {
+    // A call the daemon names another turn for is not this one's, wherever its row: a canceled turn's
+    // last update can come after the next turn has begun.
+    const own = turnId ? spanTurnId(span) : undefined;
+    if (own && own !== turnId) return false;
+    if (seq === undefined) return true;
+    if (seq < workEntries[span.start]!.seqStart) return false;
+    const last = lastRowOf(workEntries, span.start, span.end);
+    const bound = bounds.find((candidate) => candidate >= last);
+    return bound === undefined || seq <= bound;
+  }
+
+  /**
+   * The running turn of the last read. Not always the last span: a canceled turn's late update to a call ID
+   * the running turn used again lands at the end of the timeline, under the canceled turn's ID.
+   */
+  function runningSpan(): TurnSpan | undefined {
+    const { spans } = turnIndex();
+    for (let at = spans.length - 1; at >= 0; at--) if (spans[at]!.active) return spans[at];
+    return undefined;
+  }
+
+  /** Whether a live call belongs to the running turn of the last read; one that does not asks for a read. */
+  function joinsRunningTurn(seq: number | undefined, turnId: string | undefined): boolean {
+    const span = runningSpan();
+    return span !== undefined && inSpan(span, seq, turnId);
+  }
+
+  /** The live calls of the span's turn. */
+  function liveFor(span: TurnSpan): ReadonlyMap<string, ToolCallTimelineItem> {
+    let mine: Map<string, ToolCallTimelineItem> | null = null;
+    for (const key of live.keys()) {
+      if (inSpan(span, liveSeqs.get(key), liveTurns.get(key))) continue;
+      mine ??= new Map(live);
+      mine.delete(key);
+    }
+    return mine ?? live;
   }
 
   function retained(): boolean {
@@ -512,15 +759,28 @@ export function createTurnFooterStore(
     workListeners.get(workAnchorKey({ kind: "live" }))?.forEach((listener) => listener());
   }
 
-  function noteLiveCall(item: ToolCallTimelineItem) {
+  function noteLiveCall(item: ToolCallTimelineItem, seq: number | undefined, turnId: string | undefined) {
     const listeners = workListeners.get(workAnchorKey({ kind: "live" }));
-    // Nobody is drawing the running card, so the call's payload is not copied.
-    if (!item.callId || !listeners?.size) return;
-    const previous = live.get(item.callId);
-    live.set(item.callId, item);
-    if (previous && liveCallSignature(previous) === liveCallSignature(item)) return;
+    if (!item.callId) return;
+    // Nobody is drawing the running card, so the call's payload is not copied; a card that mounts later
+    // reads again for it (`retainLive`). A retained card is about to subscribe, so it keeps the call.
+    if (!listeners?.size && liveRetains === 0) {
+      if (seq !== undefined) missedSeq = Math.max(missedSeq, seq);
+      return;
+    }
+    const key = liveKeyOf(item.callId, turnId);
+    const previous = live.get(key);
+    const turn = previous ? runningSpan() : undefined;
+    const placedBefore = turn ? inSpan(turn, liveSeqs.get(key), liveTurns.get(key)) : null;
+    const merged = mergeToolCall(previous, item);
+    live.set(key, merged);
+    if (seq !== undefined) liveSeqs.set(key, seq);
+    if (turnId) liveTurns.set(key, turnId);
+    // An update is a new row, which can place the call past a turn's end; streamed output alone changes nothing.
+    if (previous && liveCallSignature(previous) === liveCallSignature(merged) &&
+      (!turn || inSpan(turn, liveSeqs.get(key), liveTurns.get(key)) === placedBefore)) return;
     liveRevision++;
-    listeners.forEach((listener) => listener());
+    listeners?.forEach((listener) => listener());
   }
 
   /**
@@ -530,15 +790,17 @@ export function createTurnFooterStore(
   function work(anchor: WorkAnchor, owns: (text: string) => boolean, passThroughTools = ""): TurnWork | null {
     const key = workAnchorKey(anchor);
     const cached = works.get(key);
-    const { spans, byReply } = turnIndex();
-    const span = anchor.kind === "reply" ? byReply.get(key) :
-      spans[spans.length - 1]?.active ? spans[spans.length - 1] : undefined;
+    const { byReply } = turnIndex();
+    const span = anchor.kind === "reply" ? byReply.get(key) : liveStale ? undefined : runningSpan();
     const dependsOnLive = anchor.kind === "live" || (span?.active ?? false);
     if (cached && cached.entries === workEntries && cached.owns === owns && cached.passThroughTools === passThroughTools &&
       (!dependsOnLive || cached.liveRevision === liveRevision)) return cached.work;
     let next: TurnWork | null = null;
     if (span && (anchor.kind === "live" || (span.reply !== null && owns(span.reply.text)))) {
-      const collected = collectTurnWork(workEntries, span, key, live, liveThinking, passThroughTools);
+      // The running card's key names its turn: details opened from one turn's card stay that turn's,
+      // and the next turn's card, under another key, never takes them over.
+      const workKey = anchor.kind === "live" ? liveWorkKey(workEntries[span.start]!, workScope) : key;
+      const collected = collectTurnWork(workEntries, span, workKey, liveFor(span), liveThinking, passThroughTools, workScope);
       if (anchor.kind === "reply") {
         const footer = get(anchor.at, anchor.text);
         if (footer && footer.durationMs !== null) collected.durationMs = footer.durationMs;
@@ -551,10 +813,12 @@ export function createTurnFooterStore(
   }
 
   /** A folded edit's added and removed lines, measured once per call. */
-  function lineCount(callId: string, item: ToolCallTimelineItem, measure: (item: ToolCallTimelineItem) => LineCount | null) {
-    if (lineCounts.has(callId)) return lineCounts.get(callId)!;
+  /** `turn`: the card's turn (`TurnWork.liveKey`); a provider can use a call ID again in another turn. */
+  function lineCount(callId: string, item: ToolCallTimelineItem, measure: (item: ToolCallTimelineItem) => LineCount | null, turn = "") {
+    const key = `${turn}\u0000${callId}`;
+    if (lineCounts.has(key)) return lineCounts.get(key)!;
     const count = item.status === "completed" ? measure(item) : null;
-    if (item.status === "completed") lineCounts.set(callId, count);
+    if (item.status === "completed") lineCounts.set(key, count);
     return count;
   }
 
@@ -581,9 +845,23 @@ export function createTurnFooterStore(
      * The product card does not call this.
      */
     retainLive() {
+      const resumed = !retained();
       liveRetains++;
       connect();
-      if (!entries.length || needsOlder(entries, fromStart)) void request();
+      // Calls went uncopied since the last read: read past them. The tail page is shared by every store of
+      // the agent and kept until a turn event, so it may predate them too, whether or not this store has read.
+      // A read in flight may have read its tail before them, and clears `dirty` once it lands: ask past it.
+      // The mark stays until a published read holds the row (`readSeq`): a read that lands while nothing
+      // retains is not published.
+      const missed = missedSeq > readSeq;
+      if (missed) {
+        readForLive = true;
+        pageReader.invalidate();
+      }
+      // A read in flight, or one given up, has not published its entries: ask, and the read that lands
+      // keeps asking only if its own entries need more (`dirty`).
+      if (resumed) resume();
+      else if (missed || pending || readForLive || !entries.length || needsOlder(entries, fromStart)) void request();
       // The running card passes from row to row as rows arrive: the row
       // giving it up releases in the same commit the next row retains. The
       // release waits for that commit to finish, so the store neither drops
@@ -615,13 +893,23 @@ export function createTurnFooterStore(
       return () => { observers--; disconnect(); };
     },
     retain(at: number, text: string) {
+      const resumed = !retained();
       const target = { at, text };
       targets.add(target);
       connect();
-      if (!entries.length || needsOlder(entries, fromStart)) void request();
+      // As for `retainLive`: the published entries say nothing of a read in flight or given up.
+      if (resumed) resume();
+      else if (pending || readForLive || !entries.length || needsOlder(entries, fromStart)) void request();
+      // As for `retainLive`: a virtualised list swaps a reply row for the next in one commit, and the store
+      // must not count itself unretained in between, or it would read afresh at each swap.
+      let released = false;
       return () => {
-        targets.delete(target);
-        disconnect();
+        if (released) return;
+        released = true;
+        queueMicrotask(() => {
+          targets.delete(target);
+          disconnect();
+        });
       };
     },
     retainCompletion(completedAt: number | null, turnId: string | null = null) {

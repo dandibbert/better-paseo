@@ -1,0 +1,285 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Browser } from "playwright-core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { pluginCopy } from "./helpers/plugin-copy";
+import { connect, createPrivateDaemon, installDirectoryPlugin, paseo, paseoBin, type PrivateDaemon } from "./helpers/real-daemon";
+import { allowPlugin, connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
+
+describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the Tasks board", () => {
+  let web: Awaited<ReturnType<typeof serveWebHost>>;
+  let daemon: PrivateDaemon;
+  let browser: Browser;
+  let plugin: string;
+  let id: string;
+  let running: string;
+  let cwd: string;
+
+  beforeAll(async () => {
+    web = await serveWebHost();
+    daemon = await createPrivateDaemon({ config: { daemon: { cors: { allowedOrigins: [web.url] } } } });
+    await daemon.start();
+    await installDirectoryPlugin(daemon, path.resolve(__dirname, "lane-provider"), "bp-lanes");
+    await installDirectoryPlugin(daemon, path.resolve(__dirname, "footer-provider"), "bp-footer");
+    plugin = pluginCopy(process.env.BP_DETAIL_CHAT_PLUGIN_REF);
+    await paseo(["plugin", "install", plugin, "--home", daemon.home], 600_000);
+    cwd = path.join(daemon.home, "work");
+    fs.mkdirSync(cwd);
+    const setup = await connect(daemon.host);
+    try {
+      id = (await setup.api.agents.create({ config: { provider: "bp-lanes/lanes" }, cwd, title: "Review export", prompt: "translation-test-echo Export ready" })).id;
+      running = (await setup.api.agents.create({ config: { provider: "bp-lanes/lanes" }, cwd, title: "Build index", prompt: "Indexing wait" })).id;
+    } finally {
+      await setup.close();
+    }
+    browser = await launchChrome();
+  }, 600_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await web?.close();
+    await daemon?.dispose();
+    if (plugin) fs.rmSync(plugin, { recursive: true, force: true });
+  });
+
+  it.each([1600, 390])("previews a real conversation without a composer at width %i", async (width) => {
+    const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width, height: 900 });
+    const client = await connect(daemon.host);
+    const capture = async (name: string) => {
+      if (process.env.BP_WEB_HOST_DEBUG) await page.screenshot({ path: path.join(process.env.BP_WEB_HOST_DEBUG, `chat-${width}-${name}.png`) });
+    };
+    try {
+      await page.getByText(/^Skip setup$/).click({ timeout: 10_000 }).catch(() => {});
+      await allowPlugin(page, 60_000);
+      await page.goto(`${web.url}/h/${serverId}/plugin/better-paseo/surface/tasks`);
+      await allowPlugin(page, 10_000);
+      const desktop = width > 600;
+      const card = page.getByTestId(`task-card-${desktop ? id : running}`);
+      const unread = async () => (await client.daemon.fetchAgent(id))?.agent.requiresAttention;
+      await card.waitFor({ timeout: 30_000 });
+      if (desktop) expect(await unread()).toBe(true);
+      await card.click();
+      const chat = page.getByTestId("detail-chat");
+      const open = page.getByTestId("detail-chat-open");
+      await open.waitFor({ timeout: 12_000 });
+      expect(await chat.count()).toBe(0);
+      await open.scrollIntoViewIfNeeded();
+      await capture("summary");
+      await open.hover();
+      const openTip = page.getByTestId("board-tip").filter({ hasText: "View full conversation" });
+      await openTip.waitFor({ timeout: 3000 });
+      await page.mouse.move(0, 0);
+      await openTip.waitFor({ state: "hidden", timeout: 3000 });
+      if (desktop) {
+        const background = () => open.evaluate((node) => getComputedStyle(node).backgroundColor);
+        const rest = await background();
+        const frame = await open.boundingBox();
+        await open.hover();
+        await expect.poll(background).not.toBe(rest);
+        expect(await open.boundingBox()).toEqual(frame);
+        await capture("open-hover");
+        await page.mouse.move(0, 0);
+        await expect.poll(background).toBe(rest);
+      }
+      const bar = page.getByTestId("detail-action-bar");
+      const originalBar = desktop ? await bar.boundingBox() : null;
+      await open.click();
+      await chat.getByText(desktop ? /Export ready/ : /Indexing/).first().waitFor({ timeout: 15_000 });
+      if (desktop) {
+        expect(originalBar).not.toBeNull();
+        expect(await bar.boundingBox()).toEqual(originalBar);
+        expect(await bar.getByTestId("detail-bar-read").isVisible()).toBe(true);
+        expect(await page.getByTestId("detail-chat-tab").count()).toBe(0);
+      }
+      await capture("preview");
+      const visibility = (hidden: boolean) => page.evaluate((hide) => {
+        if (hide) Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        else Reflect.deleteProperty(document, "visibilityState");
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await visibility(true);
+      await chat.waitFor({ state: "detached", timeout: 5000 });
+      await visibility(false);
+      await chat.getByText(desktop ? /Export ready/ : /Indexing/).first().waitFor({ timeout: 15_000 });
+      const info = page.getByTestId("detail-chat-info");
+      const hint = "Preview · Keeps unread status";
+      expect(await page.getByTestId("detail-chat-page").getByText(hint).count()).toBe(0);
+      const facts = chat.getByTestId("detail-chat-facts").or(chat.getByTestId("agent-pane-subtitle"));
+      await facts.waitFor({ timeout: 5000 });
+      expect(await facts.innerText()).toMatch(/lanes/i);
+      if (desktop) {
+        await info.hover();
+        await page.getByTestId("board-tip").getByText(hint).waitFor({ timeout: 3000 });
+        await capture("hover");
+        await page.mouse.move(0, 0);
+        await page.getByTestId("board-tip").waitFor({ state: "hidden", timeout: 3000 });
+      } else {
+        await info.click();
+        expect(await page.getByTestId("detail-chat-tip").innerText()).toBe(hint);
+        await info.click();
+        expect(await page.getByTestId("detail-chat-tip").count()).toBe(0);
+      }
+      expect(await chat.locator('textarea:visible, [contenteditable="true"]:visible').count()).toBe(0);
+      if (desktop) expect(await unread()).toBe(true);
+      const pressLink = async (action: "back" | "tab") => {
+        const button = page.getByTestId(`detail-chat-${action}`);
+        const fill = page.getByTestId(`detail-chat-${action}-fill`);
+        const background = () => fill.evaluate((node) => getComputedStyle(node).backgroundColor);
+        const frame = await button.boundingBox();
+        const rest = await background();
+        await button.hover();
+        await expect.poll(background).not.toBe(rest);
+        const hover = await background();
+        await capture(action + "-hover");
+        await page.mouse.down();
+        await expect.poll(background).not.toBe(hover);
+        expect(await background()).not.toBe(rest);
+        expect(await button.boundingBox()).toEqual(frame);
+        expect((await fill.boundingBox())!.height).toBe(32);
+        await capture(action + "-pressed");
+        await page.mouse.up();
+      };
+      if (!desktop) {
+        await page.getByTestId("detail-chat-tab").hover();
+        const tabTip = page.getByTestId("board-tip").filter({ hasText: "Open in tab" });
+        await tabTip.waitFor({ timeout: 3000 });
+        await page.mouse.move(width / 2, 450);
+        await tabTip.waitFor({ state: "hidden", timeout: 3000 });
+      }
+      const back = page.getByTestId("detail-chat-back");
+      const backTip = page.getByTestId("board-tip").filter({ hasText: "Back to messages (Backspace / Esc)" });
+      await back.hover();
+      await backTip.waitFor({ timeout: 3000 });
+      await capture("back-tip");
+      await page.mouse.move(width / 2, 450);
+      await backTip.waitFor({ state: "hidden", timeout: 3000 });
+      for (const key of ["Backspace", "Escape"]) {
+        await page.keyboard.press(key);
+        await chat.waitFor({ state: "detached", timeout: 5000 });
+        await open.waitFor({ timeout: 5000 });
+        expect(await page.getByTestId("detail-title").innerText()).toContain(desktop ? "Review export" : "Build index");
+        if (desktop) expect(await unread()).toBe(true);
+        if (key === "Backspace" || !desktop) {
+          await open.click();
+          await chat.waitFor({ timeout: 8000 });
+          if (!desktop) await page.getByRole("dialog").filter({ has: chat }).waitFor({ timeout: 5000 });
+        }
+      }
+      if (!desktop) {
+        await pressLink("back");
+        await open.waitFor({ timeout: 8000 });
+        expect(await chat.count()).toBe(0);
+      }
+      if (desktop) {
+        await page.getByTestId(`task-card-${running}`).getByTestId("task-card-title").click();
+        await page.getByTestId("detail-title").filter({ hasText: "Build index" }).waitFor();
+        const stop = bar.getByTestId("detail-bar-stop");
+        const stopFrame = await stop.boundingBox();
+        expect(stopFrame).not.toBeNull();
+        await open.click();
+        await chat.getByText(/Indexing/).first().waitFor({ timeout: 15_000 });
+        expect(await stop.boundingBox()).toEqual(stopFrame);
+        expect(await bar.getByTestId("detail-bar-open").isVisible()).toBe(true);
+        await capture("running");
+        await stop.click();
+        await stop.getByText(/Confirm/i).waitFor({ timeout: 3000 });
+        await back.click();
+        const pending = await client.api.agents.create({
+          config: { provider: "bp-lanes/lanes" }, cwd, title: "Check files", prompt: "hold:300 ask",
+        });
+        await page.getByTestId("lane-needs_input").getByTestId(`task-card-${pending.id}`).getByText("Check files", { exact: true }).click({ timeout: 15_000 });
+        await page.getByTestId("detail-title").filter({ hasText: "Check files" }).waitFor({ timeout: 8000 });
+        await open.click();
+        await chat.getByText(/echo lanes|Run echo/).first().waitFor({ timeout: 12_000 });
+        expect(await bar.getByText(/^(Deny|Reject|Allow)$/).count()).toBe(0);
+        await capture("permission");
+        await chat.getByText(/^(Deny|Reject)$/).first().click({ timeout: 5000 });
+        await chat.getByText("done", { exact: true }).first().waitFor({ timeout: 12_000 });
+        await card.getByText("Review export", { exact: true }).click();
+        await open.waitFor({ timeout: 8000 });
+        expect(await chat.count()).toBe(0);
+
+        const history = await client.api.agents.create({
+          config: { provider: "bp-lanes/lanes" }, cwd, title: "Long history",
+          prompt: "translation-test-echo\n" + Array.from({ length: 80 }, (_, i) => `Entry ${i} of the report`).join("\n"),
+        });
+        await page.getByTestId("lane-review").getByTestId(`task-card-${history.id}`).getByTestId("task-card-title").click();
+        await page.getByTestId("detail-title").filter({ hasText: "Long history" }).waitFor();
+        await page.getByTestId("detail-message-more").filter({ hasText: "Show less" }).waitFor({ timeout: 8000 });
+        const messages = page.getByTestId("detail-tab-messages-scroll");
+        await messages.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+        await open.hover();
+        await capture("bottom");
+        const frame = (await open.boundingBox())!;
+        const scroll = (await messages.boundingBox())!;
+        expect(frame.height).toBe(32);
+        expect(scroll.y + scroll.height - frame.y - frame.height).toBeCloseTo(12, 0);
+        const button = page.getByTestId("detail-bar-open");
+        expect(await button.getAttribute("data-bctip")).toBeNull();
+        await open.click();
+        await chat.getByText(/Entry 79/).first().waitFor({ timeout: 15_000 });
+        const scrollable = () => chat.evaluate((root) => Array.from(root.querySelectorAll("div")).some((node) =>
+          node.scrollHeight > node.clientHeight + 200 && ["auto", "scroll"].includes(getComputedStyle(node).overflowY)));
+        await expect.poll(scrollable).toBe(true);
+        expect((await client.daemon.fetchAgent(history.id))?.agent.requiresAttention).toBe(true);
+        await button.click();
+        await page.getByTestId("detail-chat-page").waitFor({ state: "hidden", timeout: 10_000 });
+        await expect.poll(async () => (await client.daemon.fetchAgent(history.id))?.agent.requiresAttention, { timeout: 10_000 }).toBe(false);
+        expect(await unread()).toBe(true);
+        const tab = page.getByTestId(`workspace-tab-agent_${history.id}`);
+        const returnToDetails = async () => {
+          await page.getByTestId("plugin-sidebar-better-paseo-tasks").click();
+          await page.getByTestId(`task-card-${history.id}`).getByTestId("task-card-title").click({ timeout: 15000 });
+          await page.getByTestId("detail-title").filter({ hasText: "Long history" }).waitFor({ timeout: 8000 });
+        };
+        await tab.waitFor({ timeout: 10000 });
+        await returnToDetails();
+        await button.hover();
+        await page.getByTestId("board-tip").getByText("Already open", { exact: true }).waitFor({ timeout: 3000 });
+        await capture("tab-open");
+        await button.click();
+        await tab.click({ button: "middle", timeout: 10000 });
+        await tab.waitFor({ state: "detached", timeout: 8000 });
+        await returnToDetails();
+        // Closing the agent tab archives this fixture, so its Open action goes away.
+        await page.getByTestId("detail-bar-unarchive").waitFor({ timeout: 8000 });
+        expect(await button.count()).toBe(0);
+      }
+      expect(errors).toEqual([]);
+    } catch (error) {
+      await capture("error");
+      throw new Error(`${String(error)}; ${errors.join(" | ")}; ${(await page.locator("body").innerText()).slice(-550)}`);
+    } finally {
+      await client.close();
+      await page.close();
+    }
+  }, 240_000);
+
+  it("shows work in the preview after leaving the same running agent's tab", async () => {
+    const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 1490, height: 900 });
+    const client = await connect(daemon.host);
+    try {
+      const agent = await client.api.agents.create({ config: { provider: "bp-footer/footer" }, cwd,
+        title: "Preview running work", prompt: "failcmd read:a.txt read:b.txt cmd runcmd:60000" });
+      await page.getByText(/^Skip setup$/).click({ timeout: 10_000 }).catch(() => {});
+      await allowPlugin(page, 60_000);
+      await page.goto(`${web.url}/h/${serverId}/agent/${agent.id}`);
+      await page.locator("[data-bcworkdetails]").first().waitFor({ timeout: 15_000 });
+      await page.getByTestId("plugin-sidebar-better-paseo-tasks").click();
+      await page.getByTestId(`task-card-${agent.id}`).getByTestId("task-card-title").click();
+      await page.getByTestId("detail-chat-open").click();
+      const chat = page.getByTestId("detail-chat");
+      const row = chat.getByText(/^Work · .*steps/).first();
+      await row.click({ timeout: 15_000 });
+      const steps = chat.getByTestId("work-step-list");
+      await steps.waitFor({ timeout: 5000 });
+      await chat.getByTestId("work-filter:file").click({ timeout: 5000 });
+      await expect.poll(() => steps.getByTestId("work-step-cell").filter({ visible: true }).count()).toBe(2);
+      if (process.env.BP_WEB_HOST_DEBUG) await page.screenshot({ path: path.join(process.env.BP_WEB_HOST_DEBUG, "preview-work.png") });
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+      await page.close();
+    }
+  });
+});

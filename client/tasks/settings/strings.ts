@@ -18,6 +18,8 @@ export interface TasksSettingsStrings {
   enabledConfirmHint: string;
   openBoard: string;
   openShortcut: string;
+  hostShortcutHint: string;
+  useHostShortcut: string;
   shortcutHint: string;
   shortcutRecord: string;
   shortcutRecording: string;
@@ -67,6 +69,9 @@ export interface TasksSettingsStrings {
   laneWidthHint: string;
   laneWidths: Record<LaneWidth, string>;
   sidebarTitle: string;
+  sidebarStyle: string;
+  sidebarStyleHint: string;
+  sidebarStyles: Record<"overview" | "classic", string>;
   sidebarCount: string;
   sidebarCountHint: string;
   sidebarCounts: Record<SidebarCount, string>;
@@ -94,6 +99,8 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     enabledConfirmHint: "Leave Settings to see it, or open the board from here.",
     openBoard: "Open board",
     openShortcut: "Quickly open the Tasks board",
+    hostShortcutHint: "With Tasks enabled, change or clear Open Tasks in Paseo → Settings → Shortcuts.",
+    useHostShortcut: "Manage in Paseo",
     shortcutHint: "Works while Paseo is focused and Tasks is enabled. Saved on this device only. Choose a combination not used by Paseo or your system.",
     shortcutRecord: "Change shortcut",
     shortcutRecording: "Press a key with Command, Ctrl or Option / Alt. Escape cancels.",
@@ -158,6 +165,9 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     laneWidthHint: "Saved on this device only. On desktop, web and tablets. Phones show one lane at a time.",
     laneWidths: { narrow: "Narrow", default: "Default", wide: "Wide" },
     sidebarTitle: "Sidebar",
+    sidebarStyle: "Sidebar style",
+    sidebarStyleHint: "Saved on this device only. Overview keeps task history loaded even when the board is closed.",
+    sidebarStyles: { overview: "Overview", classic: "Classic" },
     sidebarCount: "Sidebar entry count",
     sidebarCountHint: "Saved on this device only. Defaults to hidden on phones to avoid background subscriptions while the board is closed.",
     sidebarCounts: { all: "Waiting · Running · Review", "input-only": "Waiting only", none: "Hidden" },
@@ -182,6 +192,8 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     enabledConfirmHint: "退出设置即可看到，也可以直接从这里打开看板。",
     openBoard: "打开看板",
     openShortcut: "快速打开任务面板",
+    hostShortcutHint: "启用看板后，可在 Paseo 设置 → 快捷键中修改或清除「打开任务」的快捷键。",
+    useHostShortcut: "改用 Paseo 管理",
     shortcutHint: "Paseo 窗口有焦点且任务看板启用时生效，仅保存在当前设备。请选择未被 Paseo 或系统占用的组合键。",
     shortcutRecord: "修改快捷键",
     shortcutRecording: "请按下包含 Command、Ctrl 或 Option / Alt 的组合键；Esc 取消。",
@@ -246,6 +258,9 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     laneWidthHint: "用于桌面和非手机布局；仅保存在当前设备。",
     laneWidths: { narrow: "紧凑", default: "默认", wide: "宽松" },
     sidebarTitle: "侧边栏",
+    sidebarStyle: "侧边栏样式",
+    sidebarStyleHint: "仅保存在当前设备。使用新版概览时，即使看板已关闭，侧边栏仍会加载历史任务。",
+    sidebarStyles: { overview: "新版概览", classic: "旧版计数" },
     sidebarCount: "侧边栏入口计数",
     sidebarCountHint: "仅保存在当前设备。手机端默认不显示，以减少看板关闭时的后台订阅流量。",
     sidebarCounts: { all: "待输入 · 运行中 · 待查看", "input-only": "只显示待输入", none: "不显示" },

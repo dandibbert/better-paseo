@@ -1,5 +1,5 @@
 import type { TasksLanguage } from "../i18n";
-import type { PermissionKind, StatusKind, TaskPermission, WorkspaceKind } from "../model";
+import type { PermissionKind, StatusKind, TaskCard, TaskPermission, WorkspaceKind } from "../model";
 import { foldStrings } from "./fold-strings";
 
 /** The cards' own words; Chinese follows the prototype. */
@@ -36,6 +36,10 @@ const en = {
   planRequest: "Plan",
   viewPlan: "View plan",
   openTab: "Open",
+  focusHost: "Open and focus host…",
+  focusTitle: (host: string) => `Open task and focus ${host}?`,
+  focusMessage: "Paseo’s sidebar will show only this host, clear project and label filters, and save the new selection. Board filters stay unchanged.",
+  focusConfirm: "Open and focus",
   stop: "Stop",
   stopChildren: "Stop subtasks",
   confirmStop: "Confirm stop",
@@ -73,6 +77,7 @@ const en = {
   filterProject: "Only this project",
   archived: "Archived",
   workspaceArchived: "Workspace archived",
+  hostOffline: "Offline",
   parentHistory: "History",
   parentHistoryHint: (archive: string | null, archived: boolean | null) => `${archive ? `Parent: ${archive}` : archived === false ? "Parent is not currently archived" : "Parent archive status unknown"}\nThe former relationship is inferred from archive timing and may be incorrect`,
   parentUnknown: "Parent task",
@@ -85,8 +90,8 @@ const en = {
   openParentTab: "Open in the parent's tab",
   subagentLabel: "In session",
   subagent: "A subtask inside this task's session, with no tab of its own",
-  /** A provider subagent's own card: read-only, opening its parent's tab. */
-  subagentCard: "A subtask inside its parent's session: read-only, with no tab of its own, so it opens its parent's",
+  /** A provider subagent's own card, opening its parent's tab. */
+  subagentCard: "A subtask inside its parent's session with no tab of its own, so it opens its parent's",
   more: (count: number) => `${count} more`,
   showFewer: "Show fewer",
   context: "Context",
@@ -95,6 +100,7 @@ const en = {
   contextTokens: (used: string, max: string) => `${used} / ${max} tokens`,
   sessionCost: (cost: string) => `Session cost ${cost}`,
   starting: "Starting",
+  waitingOn: (count: number) => `Waiting on ${count} ${count === 1 ? "item" : "items"}`,
   todoHint: (label: string, expanded: boolean) => `${label} · ${expanded ? "Click to collapse" : "Click to expand list"}`,
   subtasks: (total: number, parts: string) => `${total} ${total === 1 ? "subtask" : "subtasks"}: ${parts}`,
   status: {
@@ -108,6 +114,10 @@ const en = {
   /** Hover hints on a desktop card: what each mark on it means. */
   hint: {
     pair: (name: string, value: string) => `${name}: ${value}`,
+    host: "Host",
+    connection: "Connection",
+    address: "Address",
+    connectionTypes: { directTcp: "Direct TCP", directSocket: "Local socket", directPipe: "Named pipe", remoteSsh: "SSH", relay: "Relay", routed: "Routed via another host" },
     project: "Project",
     workspace: "Workspace",
     status: "Status",
@@ -226,7 +236,7 @@ const en = {
     locate: "Show on board",
     copied: "Copied",
     archived: "Archived",
-    tabOpen: "Open",
+    tabOpen: "Already open",
     expand: (title: string) => `Expand ${title}`,
     collapse: (title: string) => `Collapse ${title}`,
     timeline: {
@@ -263,6 +273,8 @@ const en = {
     uncommittedNote: "uncommitted changes",
     cannotJump: "can't open",
     unarchive: "Unarchive",
+    unarchiveSwitchHost: "Switch to this task's host to restore its archived workspace and unarchive",
+    unarchiveSwitchHostGeneric: "Switch to this task's host to unarchive",
     archive: "Archive",
     offBoard: "Not on the board",
   },
@@ -303,6 +315,10 @@ const zh: CardStrings = {
   planRequest: "计划",
   viewPlan: "查看计划",
   openTab: "打开",
+  focusHost: "打开并聚焦主机…",
+  focusTitle: (host) => `打开任务并聚焦 ${host}？`,
+  focusMessage: "Paseo 侧边栏将只显示此主机，清除项目和标签筛选，并保存新范围。看板筛选不变。",
+  focusConfirm: "打开并聚焦",
   stop: "停止",
   stopChildren: "停止子任务",
   confirmStop: "确认停止",
@@ -339,6 +355,7 @@ const zh: CardStrings = {
   filterProject: "只看此项目",
   archived: "已归档",
   workspaceArchived: "工作区已归档",
+  hostOffline: "离线",
   parentHistory: "历史关联",
   parentHistoryHint: (archive, archived) => `${archive ? `父任务：${archive}` : archived === false ? "父任务当前未归档" : "父任务归档状态未知"}\n历史关联根据归档时间推测，可能有误`,
   parentUnknown: "父任务",
@@ -348,7 +365,7 @@ const zh: CardStrings = {
   openParentTab: "在父任务的 tab 中打开",
   subagentLabel: "会话内",
   subagent: "本任务会话里的子任务，没有自己的 tab",
-  subagentCard: "父任务会话里的子任务，只读，没有自己的 tab，打开的是父任务的 tab",
+  subagentCard: "父任务会话里的子任务，没有自己的 tab，打开的是父任务的 tab",
   more: (count) => `还有 ${count} 条`,
   showFewer: "收起",
   context: "上下文",
@@ -357,6 +374,7 @@ const zh: CardStrings = {
   contextTokens: (used, max) => `${used} / ${max} tokens`,
   sessionCost: (cost) => `会话费用 ${cost}`,
   starting: "启动中",
+  waitingOn: (count) => `等待 ${count} 项完成`,
   todoHint: (label, expanded) => `${label} · ${expanded ? "点按收起" : "点按展开清单"}`,
   subtasks: (total, parts) => `${total} 个子任务：${parts}`,
   status: {
@@ -369,6 +387,10 @@ const zh: CardStrings = {
   },
   hint: {
     pair: (name, value) => `${name}：${value}`,
+    host: "主机",
+    connection: "连接类型",
+    address: "地址",
+    connectionTypes: { directTcp: "TCP 直连", directSocket: "本地套接字", directPipe: "命名管道", remoteSsh: "SSH", relay: "中继", routed: "经主机转发" },
     project: "项目",
     workspace: "工作区",
     status: "状态",
@@ -518,6 +540,8 @@ const zh: CardStrings = {
     uncommittedNote: "未提交改动",
     cannotJump: "无法跳转",
     unarchive: "取消归档",
+    unarchiveSwitchHost: "需切换到该任务所属主机，才能恢复已归档的工作区并取消归档",
+    unarchiveSwitchHostGeneric: "需切换到该任务所属主机才能取消归档",
     archive: "归档",
     offBoard: "不在看板上",
   },
@@ -525,6 +549,13 @@ const zh: CardStrings = {
 
 export function cardStrings(language: TasksLanguage): CardStrings {
   return language === "zh" ? zh : en;
+}
+
+/** The count can include a subtask already listed on this card. Never add the two. */
+export function waitingHint(card: TaskCard, strings: CardStrings): string | null {
+  if (!card.waitingOn || card.stoppedManually || card.error) return null;
+  if (card.status !== "done" && card.status !== "unread" && !card.waitingOnSubtasks) return null;
+  return strings.waitingOn(card.waitingOn);
 }
 
 const STATUS_ORDER: readonly StatusKind[] = ["running", "needs_input", "unread", "failed", "done", "archived"];

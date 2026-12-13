@@ -22,6 +22,9 @@ export const imageRpc = defineRpc({
   // The host accepts lower-case, dotted RPC names only.
   name: "file.image",
   input: z.object({
+    agentId: z.string().optional(),
+    imageReplyAt: z.number().int().optional(),
+    imageBatch: z.array(z.string()).readonly().optional(),
     cwd: z.string(),
     path: z.string(),
     known: z.string().optional(),

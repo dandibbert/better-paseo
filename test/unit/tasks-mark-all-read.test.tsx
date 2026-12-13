@@ -143,49 +143,54 @@ vi.mock("../../client/tasks/data", async (importOriginal) => {
   const { LANE_ORDER } = await import("../../client/tasks/model");
   const React = await import("react");
   const cachedByApi = new WeakMap<object, { reviewCards: Card[]; doneCards: Card[]; handle: ReturnType<typeof actual.useTasks> }>();
+  const buildHandle = (api: object) => {
+    const override = host.remoteHostCards.get(api);
+    const reviewCards = override ? override.reviewCards : host.reviewCards;
+    const doneCards = override ? override.doneCards : host.doneCards;
+    const hit = cachedByApi.get(api);
+    if (hit && hit.reviewCards === reviewCards && hit.doneCards === doneCards) return hit.handle;
+    const allCards = [...reviewCards, ...doneCards];
+    const lanes = Object.fromEntries(
+      LANE_ORDER.map((id) => [
+        id,
+        {
+          id,
+          cards: id === "review" ? reviewCards : id === "done" ? doneCards : [],
+          hasMore: false,
+          loading: false,
+          initialLoading: false,
+        },
+      ]),
+    );
+    const handle = {
+      lanes,
+      counts: { needsInput: 0, running: 0, review: reviewCards.length, done: doneCards.length },
+      byId: new Map(allCards.map((card) => [card.id, card])),
+      workspaces: [{ id: "wks_1", name: "better-paseo", projectId: "prj_1", projectName: "better-paseo" }],
+      providers: [{ id: "codex", label: "Codex" }],
+      labels: [],
+      ready: true,
+      error: null,
+      refresh: vi.fn(),
+      refreshReads: vi.fn(),
+      refreshUnreads: vi.fn(),
+      loadMoreDone: vi.fn(),
+      resolveParent: vi.fn(),
+      refreshParent: vi.fn(async () => false),
+      requestProjectIcon: vi.fn(),
+    } as unknown as ReturnType<typeof actual.useTasks>;
+    cachedByApi.set(api, { reviewCards, doneCards, handle });
+    return handle;
+  };
   return {
     ...actual,
     useTasks: (api: object) => {
       const override = host.remoteHostCards.get(api);
       const reviewCards = override ? override.reviewCards : host.reviewCards;
       const doneCards = override ? override.doneCards : host.doneCards;
-      return React.useMemo(() => {
-        const hit = cachedByApi.get(api);
-        if (hit && hit.reviewCards === reviewCards && hit.doneCards === doneCards) return hit.handle;
-        const allCards = [...reviewCards, ...doneCards];
-        const lanes = Object.fromEntries(
-          LANE_ORDER.map((id) => [
-            id,
-            {
-              id,
-              cards: id === "review" ? reviewCards : id === "done" ? doneCards : [],
-              hasMore: false,
-              loading: false,
-              initialLoading: false,
-            },
-          ]),
-        );
-        const handle = {
-          lanes,
-          counts: { needsInput: 0, running: 0, review: reviewCards.length, done: doneCards.length },
-          byId: new Map(allCards.map((card) => [card.id, card])),
-          workspaces: [{ id: "wks_1", name: "better-paseo", projectId: "prj_1", projectName: "better-paseo" }],
-          providers: [{ id: "codex", label: "Codex" }],
-          labels: [],
-          ready: true,
-          error: null,
-          refresh: vi.fn(),
-          refreshReads: vi.fn(),
-          refreshUnreads: vi.fn(),
-          loadMoreDone: vi.fn(),
-          resolveParent: vi.fn(),
-          refreshParent: vi.fn(async () => false),
-          requestProjectIcon: vi.fn(),
-        } as unknown as ReturnType<typeof actual.useTasks>;
-        cachedByApi.set(api, { reviewCards, doneCards, handle });
-        return handle;
-      }, [api, reviewCards, doneCards]);
+      return React.useMemo(() => buildHandle(api), [api, reviewCards, doneCards]);
     },
+    useHostsTasks: (apis: readonly object[]) => React.useMemo(() => apis.map(buildHandle), [apis]),
     useTaskCounts: () => ({ needsInput: 0, running: 0, review: host.reviewCards.length, done: host.doneCards.length, ready: true }),
   };
 });
@@ -198,6 +203,7 @@ import {
   type ReadControl,
 } from "../../client/tasks/actions";
 import { TasksBoardScreen } from "../../client/tasks/board/board-screen";
+import { remoteApi } from "../../client/tasks/data/remote-api";
 import { resetTasksEnabled } from "../../client/tasks/board/enabled";
 import { resetBoardSessions } from "../../client/tasks/board/params";
 import { isArchivableDoneCard, isUnreadReviewCard, type TaskCard } from "../../client/tasks/model";
@@ -290,13 +296,13 @@ beforeEach(() => {
     makeCard("green-1"),
     makeCard("red-1", { status: "failed" }),
     makeCard("green-2"),
-    makeCard("subagent-1", { subagent: { subtitle: "Subagent" } }),
+    makeCard("subagent-1", { subagent: { subtitle: "Subagent" }, parent: { id: "green-1", title: "Task green-1", missing: false, archived: false } }),
     makeCard("already-done-like", { readable: false }),
   ];
   host.doneCards = [
     makeCard("done-1", { lane: "done" }),
     makeCard("done-2", { lane: "done" }),
-    makeCard("done-subagent", { lane: "done", subagent: { subtitle: "Subagent" } }),
+    makeCard("done-subagent", { lane: "done", subagent: { subtitle: "Subagent" }, parent: { id: "done-1", title: "Task done-1", missing: false, archived: false } }),
   ];
   resetBoardSessions();
 });
@@ -306,6 +312,7 @@ afterEach(() => {
     act(() => renderer!.unmount());
     renderer = undefined;
   }
+  (globalThis as { __rnMockOS?: string }).__rnMockOS = undefined;
   vi.useRealTimers();
 });
 
@@ -333,7 +340,7 @@ describe("useReadControl.pressMany", () => {
     function Harness() {
       latest = useReadControl({
         onRead,
-        isReadable: (id) => readable.has(id),
+        isReadable: (card) => readable.has(card.id),
         toast: { error: host.toastError },
       });
       return null;
@@ -526,20 +533,18 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
     expect(host.archiveRpc).toHaveBeenCalledWith("host-1", "done-2");
   });
 
-  it("supports Mark All Read for active host and Archive All across all online hosts in AllHostsBoard", async () => {
-    const client1 = makeHostApi("host-1");
+  it("supports Mark All Read for active host and Archive All across all online hosts on the unified all-hosts board", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
     const client2 = makeHostApi("host-2");
     host.configuredHosts = [
       { serverId: "host-1", label: "Mac Mini", status: "online" },
       { serverId: "host-2", label: "MacBook Pro", status: "online" },
     ];
-    host.clientsByServerId.set("host-1", client1);
+    host.clientsByServerId.set("host-1", paseo);
     host.clientsByServerId.set("host-2", client2);
-    host.remoteHostCards.set(client1, {
-      reviewCards: [makeCard("h1-green-1"), makeCard("h1-red", { status: "failed" })],
-      doneCards: [makeCard("h1-done-1", { lane: "done" })],
-    });
-    host.remoteHostCards.set(client2, {
+    host.reviewCards = [makeCard("h1-green-1"), makeCard("h1-red", { status: "failed" })];
+    host.doneCards = [makeCard("h1-done-1", { lane: "done" })];
+    host.remoteHostCards.set(remoteApi(client2 as never), {
       reviewCards: [makeCard("h2-green-1")],
       doneCards: [makeCard("h2-done-1", { lane: "done" }), makeCard("h2-done-2", { lane: "done" })],
     });
@@ -555,9 +560,10 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
         }),
       );
     });
+    layOut(renderer!, 1400);
 
-    const readAllButtons = byId("all-hosts-read-all-review");
-    const archiveAllButtons = byId("all-hosts-archive-all-done");
+    const readAllButtons = byId("lane-read-all-review");
+    const archiveAllButtons = byId("lane-archive-all-done");
     expect(readAllButtons).toHaveLength(1);
     expect(archiveAllButtons).toHaveLength(1);
 

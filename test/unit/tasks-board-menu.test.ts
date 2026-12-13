@@ -18,7 +18,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { Dimensions, StyleSheet } from "react-native";
 import { CascadeMenu, MenuBoundsContext } from "../../client/ui/menu/cascade-menu";
-import { MENU, MENU_EDGE, MENU_FOCUS, filterMenuSections, layoutMenu, menuChrome, menuRowHeight, menuWidth, menuKeyReducer, panelMaxHeight, selectableItems, submenuPlacement, type MenuItem, type MenuSection } from "../../client/ui/menu/menu-model";
+import { MENU, MENU_EDGE, MENU_FOCUS, filterMenuSections, layoutMenu, menuChrome, menuRowHeight, menuSearchHeight, menuWidth, menuKeyReducer, panelMaxHeight, selectableItems, submenuPlacement, type MenuItem, type MenuSection } from "../../client/ui/menu/menu-model";
 import { SORT_GROUPS, SORT_ICONS, projectMenuSections, sortMenuSections } from "../../client/tasks/board/board-menus";
 import { SORT_KEYS, type BoardSort } from "../../client/tasks/board/sort";
 import { BOARD_STRINGS } from "../../client/tasks/board/strings";
@@ -165,6 +165,13 @@ describe("menu geometry and keys", () => {
     expect(section!.items.map((item) => item.detail)).toEqual(["~/workspace/…/beautiful-chat", "/srv/app", "~/workspace/…/billing", undefined]);
   });
 
+  it("keeps the folder of a project only another host lists whole, not shortened with this machine's home", () => {
+    const group = { projectId: "shared", projectName: "shared", projectKey: null, projectIcon: null, projectPath: "/Users/alice/shared", projectPathForeign: true, items: [] };
+    const projects = [{ id: "shared", label: "shared", count: 0, on: false, group }];
+    const [section] = projectMenuSections({ workspaceGroups: [], projects, agents: [], labels: [] }, BOARD_STRINGS.en, "host", () => {}, "/Users/alice");
+    expect(section!.items.map((item) => item.detail)).toEqual(["/Users/alice/shared"]);
+  });
+
   it("searches the label, the detail and the group title, every word, ignoring case", () => {
     const groups: MenuSection[] = [
       {
@@ -242,6 +249,7 @@ describe("CascadeMenu", () => {
     act(() => renderer?.unmount());
     renderer = undefined;
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   const close = vi.fn();
@@ -254,7 +262,7 @@ describe("CascadeMenu", () => {
     });
   }
   const row = (label: string) =>
-    renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith(label))[0]!;
+    renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith(label))[0]!;
   const submenu = () => renderer!.root.findAll((node) => (node.type as unknown) === "View" && node.props.testID === "menu-submenu");
   const sections = (): MenuSection[] => [
     {
@@ -849,7 +857,7 @@ describe("CascadeMenu", () => {
     }
     const input = () => renderer!.root.find((node) => (node.type as unknown) === "TextInput");
     const type = (text: string) => act(() => input().props.onChangeText(text));
-    const rows = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem").map(textOf);
+    const rows = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem")).map(textOf);
     const clearButton = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.testID === "menu-search-clear");
 
     it("keeps the rows that match what is typed, says when none do, and its X empties it", () => {
@@ -865,6 +873,27 @@ describe("CascadeMenu", () => {
       expect(input().props.value).toBe("");
       expect(rows()).toHaveLength(4);
       expect(clearButton()).toHaveLength(0);
+    });
+
+    it.each(["web", "ios", "android"])("pins actions outside long lists and empty search results on %s", (os) => {
+      vi.stubGlobal("__rnMockOS", os);
+      const reset = vi.fn();
+      const footer = [{ key: "show", label: "Show all", checked: true }, { key: "reset", label: "Reset", keepOpen: true, onSelect: reset }];
+      const sections = [{ key: "all", items: Array.from({ length: 20 }, (_, at) => ({ key: String(at), label: `Row ${at}` })) }];
+      act(() => {
+        renderer = TestRenderer.create(React.createElement(CascadeMenu, { sections, footer, theme: theme(LIGHT), width: 280, top: 34, align: "left", onClose: close, search: labels }));
+      });
+      const panel = renderer!.root.findByProps({ testID: "menu-panel" });
+      const actions = panel.findByProps({ testID: "menu-footer" });
+      expect(actions.parent?.props.testID).toBe("menu-panel");
+      if (os !== "android") {
+        const list = panel.find((node) => (node.type as unknown) === "ScrollView");
+        expect(StyleSheet.flatten(list.props.style).maxHeight).toBe(MENU.maxHeight - menuSearchHeight() - MENU.rowHeight - MENU.padV * 2 - 1);
+      }
+      type("missing");
+      expect(rows()).toEqual([labels.empty, "Show all", "Reset"]);
+      act(() => row("Reset").props.onPress());
+      expect(reset).toHaveBeenCalledOnce();
     });
 
     it("holds the field above the rows' scroll, and counts it in the panel's height", () => {
@@ -899,7 +928,7 @@ describe("CascadeMenu", () => {
       try {
         act(() => {
           renderer = TestRenderer.create(
-            React.createElement(CascadeMenu, { sections: projects(), theme: theme(LIGHT), width: 300, top: 34, align: "left", onClose: close, search: labels }),
+            React.createElement(CascadeMenu, { sections: projects(), footer: [{ key: "show", label: "Show all", keepOpen: true, onSelect: () => picked("show") }], theme: theme(LIGHT), width: 300, top: 34, align: "left", onClose: close, search: labels }),
             { createNodeMock: (element) => ((element.type as unknown) === "TextInput" ? { focus } : {}) },
           );
         });
@@ -914,6 +943,12 @@ describe("CascadeMenu", () => {
         expect(picked).toHaveBeenCalledWith("html-video");
         expect(close).not.toHaveBeenCalled();
         expect(focus).toHaveBeenCalled();
+        type("missing");
+        press("Enter");
+        expect(picked).toHaveBeenCalledOnce();
+        press("ArrowDown");
+        press("Enter");
+        expect(picked).toHaveBeenLastCalledWith("show");
         expect(press("Escape").preventDefault).toHaveBeenCalled();
         expect(input().props.value).toBe("");
         expect(close).not.toHaveBeenCalled();

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import type { PaseoAgentTimelineEvent, PaseoAgentTimelineHandle, PaseoApi } from "@getpaseo/client";
+import { timelineRewind } from "../../state/agent-timeline-page-reader";
 import { isAssistantPlaceholder } from "../../assistant-text";
 import type { FirstPrompt } from "./first-prompt";
 import { turnRunning, type LaneId } from "../model";
@@ -50,6 +51,7 @@ interface Entry<V> {
 }
 
 interface Store<V extends Value = LastMessage> {
+  invalidate(agentId: string, reopening?: boolean): void;
   read(agentId: string): V;
   /** What `read` returns right after `request(agentId, version)`: the same object, without reading or changing anything. */
   readRequested(agentId: string, version: string): V;
@@ -73,6 +75,12 @@ export function createLastMessageStore<V extends Value = LastMessage>(api: Api, 
     for (const listener of [...listeners]) listener();
   };
   return {
+    invalidate(agentId, reopening = false) {
+      const entry = entries.get(agentId);
+      // Empty results already retry on open. Keep them visible until that read finishes.
+      if (reopening && entry?.value.state === "none" && !entry.pending) return;
+      if (entries.delete(agentId)) notify();
+    },
     read: (agentId) => entries.get(agentId)?.value ?? (IDLE as V),
     readRequested(agentId, version) {
       const known = entries.get(agentId);
@@ -215,6 +223,14 @@ export function createLiveLastMessageStore(api: LiveApi) {
     });
   };
   return {
+    invalidateIdle(id: string, reopening = false) {
+      const entry = entries.get(id);
+      if (!entry || entry.observers) return;
+      if (reopening && entry.value.state === "none" && !entry.pending) return;
+      entry.ticket++;
+      entries.delete(id);
+      notify();
+    },
     read: (id: string) => entryFor(id).value,
     /** What `read` returns right after `request(id, version)` (not forced): the same object, without reading or changing anything. */
     readRequested(id: string, version: string): LastMessage {
@@ -245,6 +261,14 @@ export function createLiveLastMessageStore(api: LiveApi) {
               return;
             }
             notify();
+            return;
+          }
+          if (timelineRewind(event)) {
+            entry.value = IDLE;
+            entry.cursor = null;
+            entry.tail = null;
+            entry.raw = "";
+            refresh(id);
             return;
           }
           if (event.type === "subscription_restored" || event.type === "replacement" ||
@@ -280,6 +304,10 @@ function storeFor(api: PaseoApi) {
   return store;
 }
 
+export function invalidateIdleReply(api: PaseoApi, id: string, reopening = false) {
+  stores.get(api)?.invalidateIdle(id, reopening);
+}
+
 /** The visible running reply observes live chunks. Otherwise `auto` reads the tail once, including an agent the daemon has not loaded. */
 export function useLastMessage(api: PaseoApi, agentId: string, version: string, auto: boolean, live = false): { prompt: LastMessage; load(): void } {
   const store = storeFor(api);
@@ -300,6 +328,6 @@ export function useLastMessage(api: PaseoApi, agentId: string, version: string, 
   useLayoutEffect(() => {
     if (auto && !live) store.request(agentId, version);
     asked.current = auto && !live ? { store, agentId, version } : null;
-  }, [store, agentId, version, auto, live]);
+  }, [store, agentId, version, auto, live, prompt === IDLE]);
   return { prompt, load: () => store.request(agentId, version) };
 }

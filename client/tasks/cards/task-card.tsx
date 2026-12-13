@@ -1,6 +1,7 @@
+import { HostProviderIcon } from "./host-icons";
 import { useHomeDirectory } from "../../state/home-directory";
 import React, { memo, useMemo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Modal, Platform, Pressable, StyleSheet, View, useWindowDimensions, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "react-native";
+import { Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { TaskText as Text, HOST_LINE, HOST_FONT as F, laneTitle, TASK_MONO, useTasksFontScale, taskControlHeight } from "../typography";
@@ -16,7 +17,7 @@ import { CARD_RADIUS } from "../../ui/tokens/card";
 import type { PermissionButton, StopPhase } from "../actions";
 import { activeStopChildren } from "../actions/stop-targets";
 import { useTasksLanguage, type TasksLanguage } from "../i18n";
-import { archivable, opensInPaseo, parentOpensInPaseo, turnRunning, type StatusKind, type TaskCard, type TaskChild } from "../model";
+import { archivable, archiveOnHost, hostKeyOf, opensInPaseo, openOnHost, pressOnHost, revealOnHost, taskKey, openParent, parentOpensInPaseo, remoteCard, remoteUnarchiveBlocked, turnRunning, type StatusKind, type TaskCard, type TaskChild, type TaskHost } from "../model";
 import { cardErrorReset, contextRatio, formatCardError, tildePath } from "./format";
 import { errorAction } from "./error-action";
 import { cardStart, cardTimer, cardWaitLength, startHint, timerHint, waitedHint, waitedLabel } from "./card-time";
@@ -24,10 +25,12 @@ import { CardHints, hintProps, tipProps, type CardHintTexts } from "./card-hints
 import { useTime, type TaskClock, type TimeSource } from "./clock";
 import { ContextRing, contextRingTone, formatSessionCost, formatTokenCount } from "./context-ring";
 import { CONTEXT_RING_BITMAPS } from "./context-ring-bitmaps";
-import { agentPillColors, BrandMark, branchPillColors, neutralPillColors, type AgentPillColors } from "./brand-mark";
+import { agentPillColors, BrandMark, branchPillColors, hostPillColors, neutralPillColors, type AgentPillColors } from "./brand-mark";
 import { THINKING_ICON } from "./mode-icons";
 import { subagentFacts } from "../subagent-type";
 import { identityColor, ProjectIcon, projectViewKey } from "./project-icon";
+import { DEFAULT_HOST_BADGE } from "../board/host-badges";
+import { branchHint, hostHint } from "./pill-hints";
 import { SpinnerRing, StatusIcon, StoppedMark } from "./status-icon";
 import { UnreadIcon } from "./unread-icon";
 import { TitleLoading } from "./title-loading";
@@ -35,7 +38,8 @@ import { TitleUndo } from "./title-undo";
 import { useRevealedTitle } from "./title-reveal";
 import type { TodoSummary } from "../data/todo-summary";
 import { TodoRow } from "./todo-row";
-import { SubtaskRow } from "./subtask-row";
+import { detailScrollProps } from "./detail-scrollbar";
+import { scrollingSubtaskHeight, SubtaskRow } from "./subtask-row";
 import { SubagentLabel } from "./subagent-label";
 import { prepareSubtaskToggle, SubtaskPanel } from "./subtask-panel";
 import { subtaskFinished } from "./details-format";
@@ -52,10 +56,10 @@ import type { CardFilterKind, CardFilterState } from "../board/filter-options";
 import { layoutMenu } from "../../ui/menu/menu-model";
 import { BUTTON_LINE, buttonOutline } from "../board/board-style";
 import { tipChrome } from "./panel";
-import { cardStrings, requestDividerLabel, requestTitle, subtaskSummary } from "./strings";
+import { cardStrings, requestDividerLabel, requestTitle, subtaskSummary, waitingHint } from "./strings";
 import { TagMark } from "./tag-mark";
 import { pillTint, readableOn, taskTokens, type TaskTokens } from "./tokens";
-import { mix, withAlpha } from "../../components/theme-tokens";
+import { mix, mixBorder, withAlpha } from "../../components/theme-tokens";
 import { useTitleUpdateState, type TitleUpdateControl } from "../actions/title-update";
 import { AvailabilityCorner, shownIssue } from "./availability-tag";
 import { taskOperationIssue } from "../availability";
@@ -70,14 +74,19 @@ import { highlightText, SearchHitSummary, useSearchClip } from "./search-highlig
 export interface CardCallbacks {
   titleUpdates?: TitleUpdateControl;
   onSearchPromptRetry?(card: TaskCard): void;
-  /** Jump to the agent's tab (`navigation.openAgent`). Absent on hosts without navigation: hide Open tab. */
-  onOpen?(agentId: string): void;
+  /**
+   * Jump to the agent's tab (`navigation.openAgent`). Absent on hosts without navigation: hide Open tab.
+   * `via`: the host of the card it was pressed on (the agent, or its parent, runs there); none for the board's own.
+   */
+  onOpen?(agentId: string, via?: TaskHost): void;
+  onFocusHost?(card: TaskCard): void;
   /**
    * Scroll the board to a card and highlight it (child → parent link).
    * `parentId`: a provider subagent's parent, whose tab opens instead while
-   * the subagent has no card on the board.
+   * the subagent has no card on the board. `via`: the host of the card it
+   * was pressed on (its parent link, a subtask row); none for the board's own.
    */
-  onReveal(agentId: string, parentId?: string): void;
+  onReveal(agentId: string, parentId?: string, via?: TaskHost): void;
   /**
    * Stop, if the card is stoppable and Stop is available. `dialog`: a context
    * menu's Stop, which asks in a dialog instead of arming the button.
@@ -88,10 +97,10 @@ export interface CardCallbacks {
   onRead?(card: TaskCard): void;
   /** Mark unread, for a done card: it moves to review. */
   onUnread?(card: TaskCard): void;
-  /** Unarchive an archived task, if the daemon's CLI is reachable (as for Stop). */
-  onUnarchive?(agentId: string): void;
-  /** Archive a done task, as Paseo's own Archive does. */
-  onArchive?(agentId: string, scope?: "self" | "tree"): void;
+  /** Unarchive an archived task on the card's host. */
+  onUnarchive?(agentId: string, via?: TaskHost): void;
+  /** Archive a done task, as Paseo's own Archive does. `via`: the card's host, on the all-hosts board. */
+  onArchive?(agentId: string, scope?: "self" | "tree", via?: TaskHost): void;
   onPermission?(card: TaskCard, button: PermissionButton): void;
   /** Request the details sheet or sidebar. */
   onDetails?(card: TaskCard): void;
@@ -112,7 +121,8 @@ export interface TaskCardViewProps extends CardCallbacks {
   card: TaskCard;
   todo?: TodoSummary | null;
   todoExpanded?: boolean;
-  onTodoExpandedChange?(agentId: string, expanded: boolean): void;
+  /** `key`: the task's `taskKey`, so another host's task under the id does not open expanded. */
+  onTodoExpandedChange?(key: string, expanded: boolean): void;
   searchQuery?: string;
   searchPrompt?: SearchPrompt;
   searchPromptUnavailable?: boolean;
@@ -125,7 +135,7 @@ export interface TaskCardViewProps extends CardCallbacks {
   compact: boolean;
   /** Board-owned so virtualisation, lane changes and animation copies keep the same expansion. */
   subtasksExpanded?: boolean;
-  onSubtasksExpandedChange?(agentId: string, expanded: boolean): void;
+  onSubtasksExpandedChange?(key: string, expanded: boolean): void;
   /** The permission buttons for `card.permission` (from `permissionButtons`). */
   permissionButtons: PermissionButton[];
   stopPhase: StopPhase;
@@ -160,6 +170,12 @@ export interface TaskCardViewProps extends CardCallbacks {
   copyable?: boolean;
   /** The host's id: with the project id it keys the project icon's colour, as Paseo's sidebar does. */
   hostId?: string;
+  /**
+   * True while a card of the ring's details or the warning corner's hint opens past the card's edges.
+   * The card's own zIndex counts only inside the slot that holds it, so the slot rises instead,
+   * over what the lane draws after it (the next cards, the filter hint).
+   */
+  onOverlayChange?(open: boolean): void;
 }
 
 const WEB = Platform.OS === "web";
@@ -399,7 +415,7 @@ export function cardLayout(card: TaskCard, fields: CardSettings, compact: boolea
   const projectAvatar = project && fields.projectIcon;
   return {
     modelPill: compact || fields.provider || fields.model,
-    brand: card.providerMark !== null && (compact || fields.provider),
+    brand: (card.providerMark !== null || !!HostProviderIcon) && (compact || fields.provider),
     model: !!card.modelLabel && (compact || fields.model),
     thinking: !!card.thinkingLabel && (compact || fields.thinking),
     project,
@@ -582,16 +598,47 @@ function ErrorDismissButton(props: { label: string; size: number; iconSize: numb
   );
 }
 
+const VISIBLE_SUBTASKS = 8;
+
+function CardSubtasks({ style, rowHeight, rightBleed, children }: {
+  style: StyleProp<ViewStyle>;
+  rowHeight?: number;
+  rightBleed: number;
+  children: ReactNode;
+}) {
+  return (
+    <View style={style} testID="task-card-subtasks">
+      {rowHeight ? (
+        <ScrollView
+          testID="task-card-subtasks-scroll"
+          nestedScrollEnabled
+          {...detailScrollProps("inset")}
+          style={{ flexGrow: 0, marginLeft: -6, marginRight: -rightBleed, maxHeight: rowHeight * VISIBLE_SUBTASKS }}
+          contentContainerStyle={{ paddingLeft: 6, paddingRight: rightBleed }}
+        >
+          {children}
+        </ScrollView>
+      ) : children}
+    </View>
+  );
+}
+
 // --- The card -----------------------------------------------------------------
 
 function TaskCardViewImpl(given: TaskCardViewProps) {
-  const home = useHomeDirectory();
+  // Another host's task runs under that machine's home, not this one's: its paths stay whole.
+  const localHome = useHomeDirectory();
+  const home = remoteCard(given.card) ? undefined : localHome;
   // An archived task has no Open, here or on its subtasks: Paseo would show another tab.
-  // A provider subagent's card is read-only: no Stop, Mark read or Archive. It
+  // A provider subagent's card supports Mark read but has no Stop or Archive. It
   // shows its details as any card; Open opens its parent's tab (the board's `onOpen`).
-  const props = given.card.subagent
-    ? { ...given, onStop: undefined, onRead: undefined, onUnread: undefined, onArchive: undefined, onUnarchive: undefined, onPermission: undefined }
+  const opened = given.card.subagent
+    ? { ...given, onStop: undefined, onUnread: undefined, onArchive: undefined, onUnarchive: undefined, onPermission: undefined }
     : opensInPaseo(given.card) ? given : { ...given, onOpen: undefined };
+  // Another host's task: Stop, the marks and titles go through this plugin's server, which only knows its own host.
+  const props = remoteCard(given.card)
+    ? { ...opened, onStop: undefined, onCancelStop: undefined, onRead: undefined, onUnread: undefined, titleUpdates: undefined }
+    : opened;
   const { card, fields, compact, theme } = props;
   const scale = useTasksFontScale();
   const fontScale = useWindowDimensions().fontScale;
@@ -600,6 +647,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const preferred = useTasksLanguage();
   const language = props.language ?? preferred;
   const strings = cardStrings(language);
+  const waiting = waitingHint(card, strings);
   const toast = useToast();
   const [errorDismissed, dismissError] = useErrorDismissal(card);
   const titleUpdate = useTitleUpdateState(props.titleUpdates, card.id);
@@ -654,17 +702,26 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const [ringOpen, setRingOpen] = useState(false);
   // The warning corner's hint is open (hovered, focused or pinned): the card rises over the next one.
   const [cornerOpen, setCornerOpen] = useState(false);
+  const overlayOpen = ringOpen || cornerOpen;
+  const { onOverlayChange } = props;
+  useEffect(() => {
+    if (!overlayOpen || !onOverlayChange) return;
+    onOverlayChange(true);
+    return () => onOverlayChange(false);
+  }, [overlayOpen, onOverlayChange]);
   // The meta row's widths while a context ring shares it: the row, its text, and the archived tag.
   const [metaFit, setMetaFit] = useState({ row: 0, text: 0, tag: 0 });
   // Right click and tablet long press keep their window point.
-  const [menuAt, setMenuAt] = useState<{ x: number; y: number; shortcut?: string } | "touch" | null>(null);
+  // Opened for one task (`taskKey`): a card that now shows another host's task under the id has it closed.
+  const [menu, setMenu] = useState<{ at: { x: number; y: number; shortcut?: string } | "touch"; key: string } | null>(null);
+  const menuAt = menu && menu.key === taskKey(card) ? menu.at : null;
   // "View plan": the plan request it was opened on, so a newer plan closes it.
   const [planOpen, setPlanOpen] = useState<string | null>(null);
   useLayoutEffect(
     () =>
       bindContextMenu(rootRef.current, (point, target, shortcut) => {
         if ((target as Element | null)?.closest?.('[data-testid="task-card-menu"]')) return;
-        setMenuAt(shortcut ? { ...point, shortcut } : point);
+        setMenu({ at: shortcut ? { ...point, shortcut } : point, key: taskKey(latest.current.card) });
       }),
     [],
   );
@@ -857,15 +914,18 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   if (layout.project && location.projectName) metaParts.push(location.projectName);
   if (layout.workspace && location.workspaceName) metaParts.push(location.workspaceName);
   const metaText = query ? searchBreadcrumb(layout.project ? location.projectName ?? "" : "", layout.workspace ? location.workspaceName ?? "" : "", query, metaWidth ? Math.floor(metaWidth / (m.metaSize * scale * 0.65)) : 35) : metaParts.join(SEPARATOR);
-  const hasMeta = metaText !== "" || card.parent !== null;
+  // On the all-hosts board the host pill keeps the meta row even without a location.
+  const hasMeta = metaText !== "" || card.parent !== null || card.host !== undefined;
   const corner = cornerLayout(m, scale, borderWidth);
   const hit = issue ? warningHit(m, hasMeta ? m.metaLine : m.titleLine, scale) : null;
 
-  // The context ring at the top right: on the meta row, or on the title row
-  // when the meta row has nothing to say. Its details card opens downwards
-  // over the rows below, so the ring's row is raised above them while it shows.
+  // The context ring at the end of the agent pill; without that pill, at the
+  // top right: on the meta row, or on the title row when the meta row has
+  // nothing to say. Its details card opens downwards over the rows below, so
+  // the ring's row is raised above them while it shows.
   const ratio = contextRatio(card.context);
-  const ringFor = (line: number, hasHistory = false) =>
+  const ringInPill = layout.modelPill && layout.context && ratio !== null && card.context !== null;
+  const ringFor = (line: number, hasHistory = false, inPill = false) =>
     layout.context && ratio !== null && card.context ? (
       <ContextMeter
         tokens={tokens}
@@ -873,6 +933,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         compact={compact}
         line={line}
         nudge={hasHistory ? 0 : ringNudge(m, line, scale)}
+        inPill={inPill}
         context={card.context}
         ratio={ratio}
         cost={card.usage?.totalCostUsd ?? null}
@@ -896,7 +957,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const historySize = CONTEXT_RING_BITMAPS.card.size;
   // Beside a context ring the text fades out before it instead of ending in
   // an ellipsis: clipped, with the fade only once the text no longer fits.
-  const metaRing = hasMeta ? ringFor(m.metaLine, historyTip !== null) : null;
+  const metaRing = hasMeta && !ringInPill ? ringFor(m.metaLine, historyTip !== null) : null;
   const clip = metaRing !== null;
   const fit = (key: keyof typeof metaFit) =>
     clip
@@ -908,6 +969,15 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const tagSpace = shownParentTag !== null ? metaFit.tag + ARCHIVED_TAG_GAP : 0;
   const metaCut = clip && metaFit.row > 0 && metaFit.text + tagSpace >= metaFit.row - 0.5;
   const clipText = clip ? CLIP_TEXT : null;
+  // A pill that copies takes the touch, so it carries the card's long press too.
+  const longPress = compact || TOUCH ? (event: GestureResponderEvent) => {
+    if (props.onLongPress?.() === false) return;
+    const at = compact ? "touch" as const : { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY };
+    setMenu({ at, key: taskKey(card) });
+  } : undefined;
+  const copyOn = props.copyable !== false;
+  const copyOf = (text: string, toast: string) => (copyOn ? { text, toast } : undefined);
+  const host = card.host;
   const metaRow = hasMeta ? (
     <View
       style={{ flexDirection: "row", alignItems: "center", gap: GAP, minHeight: metaLine, zIndex: ringZ }}
@@ -919,7 +989,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
           style={{ width: iconSlot, alignItems: "center" }}
           {...hintProps(location.projectName ? hint("project", () => pair(strings.hint.project, location.projectName!)) : undefined)}
         >
-          <ProjectIcon location={location} size={m.icon} hostId={props.hostId} />
+          <ProjectIcon location={location} size={m.icon} hostId={host?.id ?? props.hostId} />
         </View>
       ) : null}
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" }} onLayout={query ? (event) => { fit("row")?.(event); setMetaWidth(event.nativeEvent.layout.width); } : fit("row")} testID="task-card-meta-body">
@@ -952,7 +1022,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={strings.revealParent}
-              onPress={() => props.onReveal(card.parent!.id)}
+              onPress={() => revealOnHost(card.parent!.id, card, props.onReveal)}
               {...parentHover.hoverProps}
               style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: PARENT_SHRINK, minWidth: 0, overflow: "hidden" }}
               testID="task-card-meta-parent"
@@ -978,6 +1048,18 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
           </View>
         ) : null}
       </View>
+      {host ? (
+        <HostPill
+          host={host}
+          tokens={tokens}
+          compact={compact}
+          strings={strings}
+          language={language}
+          copy={copyOf(host.label, "Copy host name")}
+          onLongPress={longPress}
+          hint={hint("host", () => hostHint(host, strings))}
+        />
+      ) : null}
       {metaRing}
       {historyTip !== null ? (
         <View
@@ -1008,7 +1090,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
     >
       <View
         style={{ width: iconSlot, alignItems: "center" }}
-        {...hintProps(hint("status", () => lines(pair(strings.hint.status, card.stoppedManually ? strings.hint.stopped : strings.status[card.status]), card.subagent && strings.subagentCard)))}
+        {...hintProps(hint("status", () => lines(pair(strings.hint.status, card.stoppedManually ? strings.hint.stopped : strings.status[card.status]), waiting, card.subagent && strings.subagentCard)))}
       >
         <StatusIcon
           kind={card.stoppedManually ? "stopped" : card.status}
@@ -1041,7 +1123,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       >
         {mark(shownTitle)}
       </Text>}
-      {hasMeta ? null : ringFor(m.titleLine)}
+      {hasMeta || ringInPill ? null : ringFor(m.titleLine)}
       <View pointerEvents="box-none" style={{ position: "absolute", right: -6, top: 0 }}>
         <TitleUndo agentId={card.id} control={props.titleUpdates} tokens={tokens} language={language} touch={compact || TOUCH} fadeColor={background} />
       </View>
@@ -1049,15 +1131,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   );
 
   // Pills ------------------------------------------------------------------
-  // A pill that copies takes the touch, so it carries the card's long press too.
-  const longPress = compact || TOUCH ? (event: GestureResponderEvent) => {
-    if (props.onLongPress?.() === false) return;
-    setMenuAt(compact ? "touch" : { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY });
-  } : undefined;
   const pill = { tokens, compact, language, searchQuery: query };
-  // Model, branch and folder copy what they show.
-  const copyOn = props.copyable !== false;
-  const copyOf = (text: string, toast: string) => (copyOn ? { text, toast } : undefined);
   const pills: ReactNode[] = [];
   // Model and thinking in one item, in the brand's borderless status-pill colours:
   // the mark and the model, a middle dot, then the Brain icon and the thinking level. With the model
@@ -1079,8 +1153,10 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         key="model"
         {...pill}
         testID="pill-model"
+        // The row rises above the footer, but wrapped siblings stack inside that row.
+        style={ringOpen ? { zIndex: 1 } : undefined}
         solid={agentColors}
-        lead={layout.brand ? <BrandMark provider={card.provider} size={m.pillIcon} tokens={tokens} /> : undefined}
+        lead={layout.brand ? <BrandMark provider={card.provider} hostId={card.host?.id} size={m.pillIcon} tokens={tokens} /> : undefined}
         icon={subagent?.icon ?? undefined}
         label={model}
         accessibilityLabel={thinking && !facts ? `${name} ${thinking}` : name}
@@ -1107,6 +1183,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
             </Text>
           </>
         ) : null}
+        {ringInPill ? ringFor(m.pillLine, true, true) : null}
       </Pill>,
     );
   } else if (thinking) {
@@ -1135,15 +1212,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         mono
         copy={copyOf(location.branch, "Copy branch name")}
         onLongPress={longPress}
-        hint={hint("branch", () => {
-          const git = location.git;
-          return lines(
-            pair(strings.hint.branch, location.branch!),
-            git?.dirty && strings.details.dirty,
-            git?.ahead ? strings.hint.ahead(git.ahead) : null,
-            git?.behind ? strings.hint.behind(git.behind) : null,
-          );
-        })}
+        hint={hint("branch", () => branchHint(location, strings))}
       >
         {layout.gitStatus && location.git ? (
           <GitStatus git={location.git} tokens={tokens} size={m.pillText} line={m.pillLine} />
@@ -1246,7 +1315,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
     pills.push(<PillButton key="todo" {...pill} icon="ListTodo" label={label} tabular testID="pill-todo" accessibilityLabel={label} accessibilityHint={todoHint} hitSlop={compact ? { top: 10, bottom: 10 } : undefined} hint={hint("todo", () => todoHint)} expanded={todoExpanded} onPress={() => {
       const next = !todoExpanded;
       if (!reducedMotion && props.animated !== false) prepareSubtaskToggle(next);
-      if (props.onTodoExpandedChange) props.onTodoExpandedChange(card.id, next);
+      if (props.onTodoExpandedChange) props.onTodoExpandedChange(taskKey(card), next);
       else setLocalTodoExpanded(next);
     }} />);
   }
@@ -1270,7 +1339,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         onPress={() => {
           const next = !expanded;
           if (!reducedMotion && props.animated !== false) prepareSubtaskToggle(next);
-          if (props.onSubtasksExpandedChange) props.onSubtasksExpandedChange(card.id, next);
+          if (props.onSubtasksExpandedChange) props.onSubtasksExpandedChange(taskKey(card), next);
           else setLocalExpanded(next);
         }}
       >
@@ -1286,7 +1355,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const pillRow =
     pills.length > 0 ? (
       <View
-        style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 4, rowGap: 6, marginTop: m.rowGap }}
+        style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 4, rowGap: 6, marginTop: m.rowGap, zIndex: ringInPill ? ringZ : undefined }}
         testID="task-card-pills"
       >
         {pills}
@@ -1315,17 +1384,24 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   // A desktop request's answers take a row of their own under it. Its wait sits
   // on the divider; only a minimal card's search summary leaves it here, after them.
   const answerRow = layout.permission && card.permission !== null && !compact && props.permissionButtons.length > 0;
+  const remoteUnarchiveBlock = remoteUnarchiveBlocked(card);
+  const remoteUnarchiveHint = remoteUnarchiveBlock === "archived"
+    ? strings.details.unarchiveSwitchHost
+    : remoteUnarchiveBlock === "missing_workspace"
+      ? strings.details.unarchiveSwitchHostGeneric
+      : null;
   const unarchiveButton = (onPhone: boolean) => (
     <CardButton
       label={strings.details.unarchive}
       look="plain"
       icon="ArchiveRestore"
       busy={unarchivePending}
-      disabled={!!taskOperationIssue(card, "unarchive")}
-      hint={hint("action-unarchive", () => strings.details.unarchive)}
+      disabled={remoteUnarchiveBlock !== null || !!taskOperationIssue(card, "unarchive")}
+      hint={hint("action-unarchive", () => remoteUnarchiveHint ?? strings.details.unarchive)}
+      alwaysHint={remoteUnarchiveHint !== null}
       tokens={tokens}
       compact={onPhone}
-      onPress={() => props.onUnarchive?.(card.id)}
+      onPress={() => pressOnHost(card.id, card, props.onUnarchive)}
       testID="task-card-unarchive"
     />
   );
@@ -1349,7 +1425,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       compact={onPhone} hug={hug} line={buttonHeight} menuOpen={archiveMenuOpen} count={archiveChildren.length} theme={theme}
       menuLeft={canOpen} hint={hint("action-archive", () => strings.details.archive)}
       onToggleMenu={() => setArchiveMenuOpen((open) => !open)} onCloseMenu={() => setArchiveMenuOpen(false)}
-      onPick={(scope) => { setArchiveMenuOpen(false); props.onArchive?.(card.id, scope); }}
+      onPick={(scope) => { setArchiveMenuOpen(false); archiveOnHost(card, props.onArchive, scope); }}
       closeMenuLabel={toolbarLabel("Close menu", language)} />
   ) : (
     <CardButton
@@ -1362,7 +1438,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       tokens={tokens}
       compact={onPhone}
       hug={hug}
-      onPress={() => props.onArchive?.(card.id)}
+      onPress={() => archiveOnHost(card, props.onArchive)}
       testID="task-card-archive"
     />
   );
@@ -1374,7 +1450,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       hint={hint("action-open-parent", () => strings.openParent)}
       tokens={tokens}
       compact={onPhone}
-      onPress={() => props.onOpen?.(card.parent!.id)}
+      onPress={() => openParent(card, props.onOpen)}
       testID="task-card-open-parent"
     />
   );
@@ -1393,7 +1469,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
           hint={hint("action-open", () => strings.openTab)}
           tokens={tokens}
           compact={false}
-          onPress={() => props.onOpen?.(card.id)}
+          onPress={() => openOnHost(card.id, card, props.onOpen)}
           testID="task-card-open-tab"
         />
       ) : null}
@@ -1509,7 +1585,8 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         <Text numberOfLines={3} style={text(m.blockSize, m.blockLine, failureColor)}>{formatCardError(card.error!, card.provider, language, errorNow)}</Text>
         {failureAction ? <Text testID="task-card-error-action" style={[text(m.blockSize, m.blockLine, muted), { marginTop: 4 }]}>{failureAction}</Text> : null}
       </View>
-      {!card.stoppedManually && !card.subagent ? (
+      {/* Dismissals are this plugin's server's, which knows its own host's agents only. */}
+      {!card.stoppedManually && !card.subagent && !remoteCard(card) ? (
         // The cross sits with the error text. The phone keeps a 44 target through hit slop.
         <ErrorDismissButton label={strings.dismissTaskError} size={taskControlHeight(compact ? 36 : 24, scale)} hitSlop={compact ? 4 : 8} iconSize={m.icon} color={failureColor} background={background} tokens={tokens} onPress={(event) => {
           event.stopPropagation();
@@ -1556,7 +1633,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       // as any block keeps around its rule (the block's gap adds 8 below).
       <View style={[block, { paddingTop: 0, marginTop: m.rowGap, gap: 8, zIndex: answerRow ? footerZ : undefined }]} testID="task-card-permission">
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: m.rowGap - 8 }} testID="task-card-question-divider">
-          <View style={{ flex: 1, ...(WEB ? { height: 1, transform: [{ scaleY: BUTTON_LINE }], transformOrigin: "center" } : { height: BUTTON_LINE }), backgroundColor: mix(look.border, tokens.status.warning, 0.12) }} />
+          <View style={{ flex: 1, ...(WEB ? { height: 1, transform: [{ scaleY: BUTTON_LINE }], transformOrigin: "center" } : { height: BUTTON_LINE }), backgroundColor: mixBorder(look.border, tokens.status.warning, 0.12) }} />
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}>
             <Text numberOfLines={1} ellipsizeMode="tail" style={[text(11, 16, tokens.status.warning, "600"), { flexShrink: 1 }]}>{requestDividerLabel(permission.kind, strings)}</Text>
             {dividerWait ? <Text style={text(11, 16, tokens.status.warning)}>·</Text> : null}
@@ -1566,7 +1643,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
               </View>
             ) : null}
           </View>
-          <View style={{ flex: 1, ...(WEB ? { height: 1, transform: [{ scaleY: BUTTON_LINE }], transformOrigin: "center" } : { height: BUTTON_LINE }), backgroundColor: mix(look.border, tokens.status.warning, 0.12) }} />
+          <View style={{ flex: 1, ...(WEB ? { height: 1, transform: [{ scaleY: BUTTON_LINE }], transformOrigin: "center" } : { height: BUTTON_LINE }), backgroundColor: mixBorder(look.border, tokens.status.warning, 0.12) }} />
         </View>
         {/* The divider names the request, so its text starts at the card's edge, over its answers. */}
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: GAP }}>
@@ -1607,10 +1684,13 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   ) : null;
 
   const mixedChildren = card.children.some((child) => !subtaskFinished(child));
+  const rowHeight = card.children.length > VISIBLE_SUBTASKS ? scrollingSubtaskHeight(compact || TOUCH, scale, fontScale) : undefined;
+  // Extend the clip and scroller together, then restore the row inset inside the scroller.
+  const rightBleed = m.padH - 1;
   const subtaskList =
     layout.subtasks ? (
-      <SubtaskPanel expanded={expanded} animated={props.animated}>
-        <View style={[block, { paddingTop: m.rowGap - 4 }, topRule(failed ? look.failedBorder : sectionBorder)]} testID="task-card-subtasks">
+      <SubtaskPanel expanded={expanded} animated={props.animated} rightBleed={rowHeight ? rightBleed : undefined}>
+        <CardSubtasks rowHeight={rowHeight} rightBleed={rightBleed} style={[block, { paddingTop: m.rowGap - 4 }, topRule(failed ? look.failedBorder : sectionBorder)]}>
           {card.children.map((child) => (
             <SubtaskRow
               key={child.id}
@@ -1619,6 +1699,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
               theme={theme}
               tokens={tokens}
               touch={compact || TOUCH}
+              minHeight={rowHeight}
               muted={mixedChildren && child.status === "done"}
               openLabel={child.kind === "provider" ? strings.openParentTab : strings.openInWorkspace}
               accessibilityLabel={`${child.title} ${strings.status[child.status]}`}
@@ -1631,11 +1712,11 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
               language={language}
               now={props.now}
               clock={props.clock}
-              onPress={() => props.onReveal(child.id, card.id)}
-              onOpen={props.onOpen ? () => props.onOpen?.(child.kind === "provider" ? card.id : child.id) : undefined}
+              onPress={() => revealOnHost(child.id, card, props.onReveal, card.id)}
+              onOpen={props.onOpen ? () => openOnHost(child.kind === "provider" ? card.id : child.id, card, props.onOpen) : undefined}
             />
           ))}
-        </View>
+        </CardSubtasks>
       </SubtaskPanel>
     ) : null;
 
@@ -1668,7 +1749,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
             hint={hint("action-open", () => strings.openTab)}
             tokens={tokens}
             compact
-            onPress={() => props.onOpen?.(card.id)}
+            onPress={() => openOnHost(card.id, card, props.onOpen)}
             testID="task-card-open-tab"
           />
         ) : null}
@@ -1683,11 +1764,13 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         // nothing here; Enter on a focused card counts 0 and only chooses it.
         const clicks = (event?.nativeEvent as { detail?: number } | undefined)?.detail ?? 0;
         if (WEB && clicks >= 2) return;
-        if (WEB && clicks === 1 && props.onOpen) armDoubleClick(card.id, props.onOpen);
+        // The host and the tab to open are taken from this card: by the second click it may have left the board.
+        const open = props.onOpen;
+        if (WEB && clicks === 1 && open) armDoubleClick(card.id, () => openOnHost(card.id, card, open));
         props.onSelect?.(card);
       }
     : props.onOpen
-      ? () => props.onOpen?.(card.id)
+      ? () => openOnHost(card.id, card, props.onOpen)
       : undefined;
 
   const hiddenHitsRow = hasHiddenHits && !minimalSummary ? <SearchHitSummary hits={searchHits} query={query} tokens={tokens} theme={theme} language={language} phone={compact} minimal={false} onOpenChange={setSearchOpen} promptNote={promptNote} onRetry={props.searchPrompt?.state === "error" && !props.searchPrompt.unavailable && !searchPromptUnavailable && props.onSearchPromptRetry ? () => props.onSearchPromptRetry?.(card) : undefined} /> : null;
@@ -1762,9 +1845,9 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
       <Pressable
         {...CONTAINER_ROLE}
         nativeID={props.focusId}
-        {...(WEB ? { dataSet: { bctaskcard: card.id } } : null)}
+        {...(WEB ? { dataSet: { bctaskcard: card.id, bctaskhost: hostKeyOf(card) ?? "" } } : null)}
         accessibilityLabel={card.title}
-        accessibilityHint={[card.subagent ? strings.subagentCard : null, query && searchHits.length ? `${strings.searchHits.count(searchHits.length, query)}: ${searchHits.map((hit) => `${strings.searchHits.fields[hit.field]}: ${hit.snippet}`).join("; ")}` : null].filter(Boolean).join(". ") || undefined}
+        accessibilityHint={[waiting, card.subagent ? strings.subagentCard : null, query && searchHits.length ? `${strings.searchHits.count(searchHits.length, query)}: ${searchHits.map((hit) => `${strings.searchHits.fields[hit.field]}: ${hit.snippet}`).join("; ")}` : null].filter(Boolean).join(". ") || undefined}
         onPress={cardPress.guard(pressBody)}
         onPressIn={cardPress.onPressIn}
         onPressOut={cardPress.onPressOut}
@@ -1820,9 +1903,10 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
           actions={{
             autoTitle: props.titleUpdates ? () => props.titleUpdates?.start(card.id) : undefined,
             autoTitlePending: updatingTitle,
-            open: props.onOpen && ownTab ? () => props.onOpen?.(card.id) : undefined,
-            openParent: parentOpens ? () => props.onOpen?.(card.parent!.id) : undefined,
-            revealParent: card.parent ? () => props.onReveal(card.parent!.id) : undefined,
+            open: props.onOpen && ownTab ? () => openOnHost(card.id, card, props.onOpen) : undefined,
+            focusHost: props.onFocusHost ? () => props.onFocusHost?.(card) : undefined,
+            openParent: parentOpens ? () => openParent(card, props.onOpen) : undefined,
+            revealParent: card.parent ? () => revealOnHost(card.parent!.id, card, props.onReveal) : undefined,
             // Stop asks in a dialog first: there is no button to arm.
             stop: canStop && props.stopPhase !== "stopping"
               ? (withChildren) => {
@@ -1835,11 +1919,11 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
             stopAllLeading: <StopTreeGlyph tokens={tokens} color={tokens.danger} />,
             read: canRead && !readPending ? () => props.onRead?.(card) : undefined,
             unread: canUnread && !unreadPending ? () => props.onUnread?.(card) : undefined,
-            unarchive: canUnarchive && !unarchivePending ? () => props.onUnarchive?.(card.id) : undefined,
-            archive: canArchive && !archivePending ? () => props.onArchive?.(card.id) : undefined,
+            unarchive: canUnarchive && remoteUnarchiveBlock === null && !unarchivePending ? () => pressOnHost(card.id, card, props.onUnarchive) : undefined,
+            archive: canArchive && !archivePending ? () => archiveOnHost(card, props.onArchive) : undefined,
             filters: props.onFilter && props.filterState ? { state: props.filterState(card), select: (by) => props.onFilter?.(card, by) } : undefined,
           }}
-          onClose={() => setMenuAt(null)}
+          onClose={() => setMenu(null)}
         />
       ) : null}
     </>
@@ -1852,6 +1936,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
 interface PillProps {
   tokens: TaskTokens;
   compact: boolean;
+  style?: StyleProp<ViewStyle>;
   /** The pill's text; a pill of icons and counts passes children instead. */
   label?: string;
   searchQuery?: string;
@@ -1886,6 +1971,63 @@ interface PillProps {
   copy?: { text: string; toast: string };
   /** The card's own long press, kept on a pill that takes the touch. */
   onLongPress?(event: GestureResponderEvent): void;
+}
+
+/**
+ * The host pill on the all-hosts board, at the meta row's right end: the
+ * host's name in its identity colour, a stronger tint than an agent pill's so
+ * the host reads first. An offline host's is outlined and muted, and says so.
+ */
+/** Widest a host pill gets before its name truncates. */
+const HOST_PILL_MAX = { desktop: 150, phone: 200 } as const;
+
+/**
+ * The card's host, drawn as Paseo draws the host's badge (`host-badges.ts`):
+ * its icon and name, its icon alone, or nothing, in its colour. An offline
+ * host's pill is outlined and muted, and says so in words.
+ */
+function HostPill(props: Pick<PillProps, "tokens" | "compact" | "language" | "copy" | "onLongPress" | "hint"> & {
+  host: TaskHost;
+  strings: ReturnType<typeof cardStrings>;
+}) {
+  const { host, tokens, compact } = props;
+  const scale = useTasksFontScale();
+  const badge = host.badge ?? DEFAULT_HOST_BADGE;
+  if (badge.display === "hidden") return null;
+  const m = compact ? PHONE : DESKTOP;
+  const colors = host.online ? hostPillColors(tokens, badge.color) : null;
+  const color = colors?.text ?? tokens.foregroundMuted;
+  const named = badge.display === "name";
+  return (
+    <Pill
+      tokens={tokens}
+      compact={compact}
+      language={props.language}
+      copy={props.copy}
+      onLongPress={props.onLongPress}
+      hint={props.hint}
+      solid={colors ?? undefined}
+      clear={!host.online}
+      style={[
+        { flexShrink: 0, marginLeft: GAP, maxWidth: (compact ? HOST_PILL_MAX.phone : HOST_PILL_MAX.desktop) * scale },
+        named || !host.online ? null : { justifyContent: "center", paddingHorizontal: 0 },
+      ]}
+      accessibilityLabel={host.online ? host.label : `${host.label} ${props.strings.hostOffline}`}
+      testID="task-card-host"
+    >
+      <Icon name={badge.glyph} size={m.pillIcon} color={colors?.icon ?? color} />
+      {named ? (
+        <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: m.pillText, lineHeight: m.pillLine, color, fontWeight: host.online ? "500" : "400", flexShrink: 1, minWidth: 0 }}>
+          {host.label}
+        </Text>
+      ) : null}
+      {host.online ? null : (
+        <Text numberOfLines={1} style={{ fontSize: m.pillText, lineHeight: m.pillLine, color, flexShrink: 0 }} testID="task-card-host-offline">
+          {props.strings.hostOffline}
+        </Text>
+      )}
+    </Pill>
+  );
 }
 
 /**
@@ -1949,7 +2091,7 @@ function Pill(props: PillProps) {
   if (props.copy) return <CopyPill {...props} copy={props.copy} />;
   return (
     <View
-      style={[pillStyle(props.tokens, props.compact, props.tint ?? null, props.solid, scale), props.clear ? { backgroundColor: "transparent" } : null]}
+      style={[pillStyle(props.tokens, props.compact, props.tint ?? null, props.solid, scale), props.clear ? { backgroundColor: "transparent" } : null, props.style]}
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       {...hintProps(props.hint)}
@@ -1987,6 +2129,7 @@ function CopyPill(props: PillProps & { copy: NonNullable<PillProps["copy"]> }) {
         return [
           base,
           props.clear ? { backgroundColor: "transparent" } : null,
+          props.style,
           pillLift(props, lift),
           scaleStyle(lift.scale),
           webTransition,
@@ -2114,6 +2257,7 @@ function ContextMeter(props: {
   compact: boolean;
   line: number;
   nudge: number;
+  inPill?: boolean;
   context: NonNullable<TaskCard["context"]>;
   ratio: number;
   cost: number | null;
@@ -2133,24 +2277,30 @@ function ContextMeter(props: {
   const color = tone === "danger" ? tokens.danger : tone === "warning" ? tokens.warning : tokens.foregroundMuted;
   const percent = Math.round(props.ratio * 100);
   const cost = formatSessionCost(props.cost);
+  const lineHeight = Math.round(props.line * scale);
+  // On web the model pill starts the row. Anchor to it so a long label
+  // moves the tip left under the ring without crossing either lane edge.
+  const anchorToPill = WEB && props.inPill;
+  const tipWidth = 180;
   return (
     <Pressable
       accessibilityRole="image"
       accessibilityLabel={`${strings.contextWindow} ${strings.contextUsed(percent)}`}
       focusable={false}
       {...hoverProps}
-      style={{ height: Math.round(props.line * scale), justifyContent: "center", marginRight: -props.nudge }}
+      style={{ position: anchorToPill ? "static" : "relative", height: lineHeight, justifyContent: "center", marginRight: -props.nudge }}
       testID="task-card-context"
     >
-      <ContextRing ratio={props.ratio} color={color} track={withAlpha(tokens.foregroundMuted, 0.25)} />
+      {/* In the pill it takes the pill icons' size: the card's ring outweighs the text beside it. */}
+      <ContextRing ratio={props.ratio} color={color} track={withAlpha(tokens.foregroundMuted, 0.25)} variant={props.inPill ? "subtask" : "card"} />
       {open ? (
         <View
           pointerEvents="none"
           style={{
             position: "absolute",
-            right: -8,
-            top: Math.round(props.line * scale) + 6,
-            minWidth: 180,
+            ...(anchorToPill
+              ? { left: `max(0px, 100% - ${tipWidth}px)`, width: tipWidth, top: "50%", marginTop: lineHeight / 2 + 6 }
+              : { ...(props.inPill ? { left: -8 } : { right: -8 }), top: lineHeight + 6, minWidth: tipWidth }),
             paddingHorizontal: 8,
             paddingVertical: 8,
             gap: 4,

@@ -1,3 +1,4 @@
+import { pluginRoot } from "../../components/focus-ring";
 import { SHEET_SURFACE_INSET, SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
 import React, { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
@@ -9,7 +10,7 @@ import { TaskText as Text, TasksTypography, HOST_FONT as F, HOST_LINE, useTasksF
 import { getEnhancerPreferences } from "../../preferences";
 import { copiedToast, toolbarLabel } from "../../i18n/toolbar-strings";
 import { COPY_FAILED_MESSAGE } from "../../ui/copy-controller";
-import type { TaskCard } from "../model";
+import { canFocusHost, remoteCard, type TaskCard } from "../model";
 import type { CardFilterKind, CardFilterState } from "../board/filter-options";
 import { cardStrings } from "./strings";
 import { TaskRenameDialog } from "./rename-dialog";
@@ -23,6 +24,7 @@ export const CARD_MENU_WIDTH = 280;
 
 export interface CardMenuActions {
   open?(): void;
+  focusHost?(): void;
   rename?(): void;
   autoTitle?(): void;
   autoTitlePending?: boolean;
@@ -60,7 +62,10 @@ export interface CardMenuActions {
  * Mark unread, Unarchive, Archive). A copy whose value the card lacks is left out, so
  * is a write the task cannot take, and so is an empty group.
  */
-export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, actions: CardMenuActions): MenuSection[] {
+export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, given: CardMenuActions): MenuSection[] {
+  // Another host's task on the all-hosts board: renames, titles and marks
+  // go through this plugin's server, which only knows its own host.
+  const actions = remoteCard(card) ? { ...given, rename: undefined, autoTitle: undefined, read: undefined, unread: undefined, stop: undefined } : given;
   const location = card.location;
   const copies: [key: string, label: string, toast: string, icon: string, shortcut: string, text: string | null][] = [
     // A provider subagent's id is its tool call's, not a session's.
@@ -89,6 +94,9 @@ export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof card
       key: "open",
       items: [
         ...(actions.open ? [{ key: "open", label: strings.openTab, icon: "ArrowUpRight", shortcut: "Enter", onSelect: actions.open }] : []),
+        ...(actions.open && actions.focusHost && canFocusHost(card)
+          ? [{ key: "focus-host", label: strings.focusHost, detail: card.host.label, icon: "LocateFixed", onSelect: actions.focusHost }]
+          : []),
         ...(!card.subagent && actions.rename ? [{ key: "rename", label: strings.renameTitle, icon: "Pencil", shortcut: "R", keepOpen: true, onSelect: actions.rename }] : []),
         ...(!card.subagent && actions.autoTitle ? [{ key: "auto-title", label: actions.autoTitlePending ? strings.autoTitlePending : strings.autoTitle, icon: "Sparkles", shortcut: "T", leading: actions.autoTitleLeading, disabled: actions.autoTitlePending, onSelect: actions.autoTitle }] : []),
         ...(actions.openParent ? [{ key: "open-parent", label: strings.openParent, icon: "CornerLeftUp", shortcut: "O", onSelect: actions.openParent }] : []),
@@ -223,7 +231,7 @@ export function CardContextMenu(props: {
       <Modal title={props.card.title} open onOpenChange={(open) => !open && props.onClose()}>
         <Modal.Content contentContainerStyle={{ paddingVertical: 8, paddingHorizontal: SHEET_SURFACE_INSET, gap: 0 }}>
           <TasksTypography theme={props.theme}>
-            <View testID="task-card-menu">
+            <View {...pluginRoot} testID="task-card-menu">
               {sections.map((section, index) => (
                 <View key={section.key} style={index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, marginTop: 6, paddingTop: 6, marginHorizontal: -SHEET_SURFACE_INSET, paddingHorizontal: SHEET_SURFACE_INSET } : undefined}>
                   {section.items.flatMap((item) => item.submenu ? item.submenu.flatMap((group) => group.items) : [item]).map((item) => {

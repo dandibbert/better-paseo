@@ -1,6 +1,7 @@
 import React from "react";
 import TestRenderer, { act, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PathContext } from "../../client/ui/path-context";
 import type { ImageFile } from "../../client/image-file";
 
 type ImageRpcInput = { cwd: string; path: string; known?: string };
@@ -26,7 +27,7 @@ vi.mock("@getpaseo/plugin/client", async () => {
   };
 });
 
-import { KEPT_IMAGE_CHARS, resetKeptImages, useImageFile } from "../../client/image-file";
+import { KEPT_IMAGE_CHARS, readShownImage, resetKeptImages, useImageFile } from "../../client/image-file";
 import { disablePerf, enablePerf, perfSnapshot, resetPerf } from "../../client/debug/perf";
 import "./helpers/quiet-renderer";
 
@@ -383,6 +384,49 @@ describe("useImageFile", () => {
     expect(fileFor(renderer, "first")).toEqual(firstFile);
     await advanceFrame();
     expect(fileFor(renderer, "second")).toEqual(firstFile);
+  });
+
+  it("isolates the same image path across agents in one workspace", async () => {
+    mockLoad.mockResolvedValueOnce({ ...firstResult, version: "v1" }).mockResolvedValueOnce(secondResult);
+    const view = (agentId: string) => React.createElement(PathContext.Provider, {
+      value: { agentId, cwd: "/workspace", roots: [], mode: "relative" },
+    }, consumers([{ id: "shot", cwd: "/workspace", path: "/tmp/shot.png" }]));
+    let renderer!: ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(view("a")); });
+    renderers.add(renderer);
+    await flushResolvedReads();
+    expect(fileFor(renderer, "shot")).toEqual(firstFile);
+    act(() => renderer.update(view("b")));
+    expect(fileFor(renderer, "shot")).toBeNull();
+    await flushResolvedReads();
+    expect(mockLoad).toHaveBeenLastCalledWith({ agentId: "b", cwd: "/workspace", path: "/tmp/shot.png" });
+    expect(fileFor(renderer, "shot")).toEqual(secondFile);
+  });
+
+  it.each([
+    ["different galleries", undefined, undefined],
+    ["identical galleries", 10000, 23000],
+  ] as const)("keeps previews and quoted bytes separate for replies with %s", async (_, timeA, timeB) => {
+    const path = "/tmp/shot.png";
+    const before = [path, "/tmp/detail.png"];
+    const after = timeA === undefined ? [...before].reverse() : before;
+    mockLoad.mockResolvedValueOnce({ ...firstResult, version: "v1" }).mockResolvedValueOnce(secondResult);
+    const view = (imageBatch: string[], imageReplyAt?: number) => React.createElement(PathContext.Provider, {
+      value: { agentId: "a", imageBatch, imageReplyAt, cwd: "/workspace", roots: [], mode: "relative" },
+    }, consumers([{ id: "shot", cwd: "/workspace", path }]));
+    let renderer!: ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(view(before, timeA)); });
+    renderers.add(renderer);
+    await flushResolvedReads();
+    expect(fileFor(renderer, "shot")).toEqual(firstFile);
+    act(() => renderer.update(view(after, timeB)));
+    expect(fileFor(renderer, "shot")).toBeNull();
+    await flushResolvedReads();
+    expect(mockLoad).toHaveBeenLastCalledWith({ agentId: "a", cwd: "/workspace", path, imageBatch: after, imageReplyAt: timeB });
+    expect(fileFor(renderer, "shot")).toEqual(secondFile);
+    await expect(readShownImage(mockLoad, "/workspace", path, "a", before, timeA)).resolves.toEqual(firstFile);
+    await expect(readShownImage(mockLoad, "/workspace", path, "a", after, timeB)).resolves.toEqual(secondFile);
+    expect(mockLoad).toHaveBeenCalledTimes(2);
   });
 
   it("keeps different cwd and path pairs separate, including delimiter collisions", async () => {

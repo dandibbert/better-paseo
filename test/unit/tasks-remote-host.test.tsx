@@ -2,6 +2,7 @@ import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import { describe, expect, it, vi } from "vitest";
 import {
+  markRemoteTasksApi,
   setLabelDefinitionsLoader, setLastTurnLoader, setParentOriginsLoader,
   setProjectIconsLoader, setReadMarksLoader, setSubagentLoader, useTasks,
   type TasksHandle,
@@ -34,11 +35,12 @@ describe("cross-host task store isolation", () => {
       })],
       workspaces: [makeWorkspace({ id: "remote-ws" })],
     });
+    markRemoteTasksApi(fake.paseo);
 
     let latest!: TasksHandle;
     function Probe() {
       latest = useTasks(fake.paseo, {
-        doneWindow: "all", includeDone: true, remoteHost: true,
+        doneWindow: "all", includeDone: true,
       });
       return null;
     }

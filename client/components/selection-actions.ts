@@ -559,7 +559,7 @@ ${SYNCED_LOADER_FRAMES[0].map((opacity, index) => `.activity-dot:nth-child(${ind
 .btn:hover { background-color: var(--bc-bar-hover); }
 .btn:active { background-color: var(--bc-bar-pressed); }
 .btn:focus { outline: none; }
-.btn:focus-visible { box-shadow: 0 0 0 2px var(--bc-bar-ring); }
+.btn:focus-visible { outline: 1px solid var(--bc-bar-icon); outline-offset: 2px; }
 .btn svg {
   width: ${FLOAT.iconSize}px;
   height: ${FLOAT.iconSize}px;
@@ -976,7 +976,7 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
   let releaseScroll: (() => void) | null = null;
 
   /** Rebuilds the panel for the current translation and display mode. */
-  const renderPanel = () => {
+  const renderPanel = (scrollTop = 0) => {
     releaseScroll?.();
     releaseScroll = null;
     panel.replaceChildren();
@@ -1017,6 +1017,7 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
       if (showingRaw) body.textContent = text;
       else renderMarkdownDom(body, text);
       panel.appendChild(body);
+      body.scrollTop = scrollTop;
       releaseScroll = watchPreviewScroll(body, row);
     }
     if (message) {
@@ -1137,8 +1138,8 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
     separator.hidden = Boolean(view) || !canTranslate;
   };
 
-  const refreshPanel = () => {
-    renderPanel();
+  const refreshPanel = (scrollTop?: number) => {
+    renderPanel(scrollTop);
     if (anchor && !hidden() && !bar.classList.contains("leaving")) place(anchor, false);
   };
 
@@ -1164,7 +1165,6 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
       host.style.setProperty("--bc-bar-done", tokens.success);
       host.style.setProperty("--bc-bar-hover", floatHover(tokens));
       host.style.setProperty("--bc-bar-pressed", floatPressed(tokens));
-      host.style.setProperty("--bc-bar-ring", tokens.accent);
       host.style.setProperty("--bc-bar-accent", tokens.accent);
       host.style.setProperty("--bc-bar-border", tokens.v2.border);
       host.style.setProperty("--bc-panel-mono", tokens.fontMono);
@@ -1222,6 +1222,9 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
     },
     setPanel(next) {
       if (next === view) return;
+      const scrollTop = view?.status === "running" && next && selectionViewText(next)
+        ? panel.querySelector<HTMLElement>(".panel-body")?.scrollTop
+        : undefined;
       view = next;
       if (!next || next.status !== "done") showingOriginal = false;
       if (!next) geometry = null;
@@ -1234,7 +1237,7 @@ function createBar(actions: BarActions, standalone = false, original = ""): Bar 
       }
       settingsButton.title = toolbarLabel("Translation settings", readLanguage());
       window.clearTimeout(copiedTimer);
-      refreshPanel();
+      refreshPanel(scrollTop);
     },
     pin() {
       geometry = {

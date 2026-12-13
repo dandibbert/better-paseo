@@ -8,6 +8,7 @@
  * Pure: no React, no host hooks.
  */
 import { mcpServiceIcon } from "./mcp-service-icon";
+import { readPaseoTool } from "./paseo-activity";
 import { skillIcon } from "./skill-icon";
 import { readTaskNotification } from "./task-notification";
 
@@ -39,6 +40,16 @@ export interface ActivityData {
   /** The failure to show in place of the host's, or null when the row already says it. */
   error?: string | null;
   sections: ActivitySection[];
+  /** The call as it came, for a "Show raw text" view: its arguments and the tool's own answer. */
+  raw?: ActivityRaw;
+}
+
+export interface ActivityRaw {
+  /** The arguments as JSON, absent when there were none. */
+  input?: string;
+  /** The answer as the tool gave it; JSON is laid out, other text is kept as is. */
+  output?: string;
+  outputLanguage?: "json";
 }
 
 export interface ActivityInput {
@@ -446,93 +457,6 @@ function readAntigravityTask(input: Record<string, unknown>, output: unknown): A
     case "list": return { verb: "List tasks", meta: [], icon: "List", sections };
     default: return action ? { verb: "Task", target: [action, target].filter(Boolean).join(" "), meta: [], icon: "SquareTerminal", sections } : undefined;
   }
-}
-
-/* ------------------------------------------------------------------ Paseo */
-
-/** Paseo's tool as Claude (`mcp__paseo__x`), Codex and Antigravity (`paseo.x`) or OpenCode (`paseo_x`) name it. */
-function paseoToolName(name: string): string | undefined {
-  return /^(?:mcp__paseo__|paseo[._])([a-z_]+)$/.exec(name)?.[1];
-}
-
-/** A Paseo answer: structured, wrapped (`{ output }`), or JSON text after `key=value` lines. */
-function paseoAnswer(output: unknown): { result?: Record<string, unknown>; text?: string } {
-  const envelope = record(output);
-  const structured = record(envelope?.structuredContent) ?? (envelope && Object.keys(envelope).length === 1 ? record(envelope.output) : undefined);
-  if (structured) return { result: structured };
-  const body = typeof output === "string" ? output : text(envelope?.output) ?? contentText(output);
-  if (!body) return {};
-  for (const start of [0, body.search(/^[{]/m)]) {
-    if (start < 0) continue;
-    try {
-      const parsed = record(JSON.parse(body.slice(start)));
-      if (parsed) return { result: parsed };
-    } catch { /* not JSON from here */ }
-  }
-  return { text: body };
-}
-
-function count(text: string | undefined, key: string): number | undefined {
-  const value = text?.match(new RegExp(`^${key}=(\\d+)$`, "m"))?.[1];
-  return value ? Number(value) : undefined;
-}
-
-/** Paseo's schedule and workspace tools, which have no card of their own. */
-function readPaseoTool({ name, status, detail, input }: ActivityInput): ActivityData | undefined {
-  const tool = paseoToolName(name);
-  if (!tool || detail.type !== "unknown") return undefined;
-  const { result, text: body } = paseoAnswer(detail.output);
-  const raw = body ?? (result ? JSON.stringify(result, null, 2) : undefined);
-  const running = status === "running";
-  switch (tool) {
-    case "list_schedules": {
-      const schedules = Array.isArray(result?.schedules) ? result.schedules.map(record).filter(Boolean) as Record<string, unknown>[] : undefined;
-      return {
-        verb: "Schedules", meta: schedules ? [plural(schedules.length, "schedule")] : [], icon: "CalendarClock",
-        sections: schedules ? section(undefined, schedules.map((entry) => {
-          const label = text(entry.name) ?? text(entry.id) ?? "";
-          const state = [text(entry.status), text(entry.id) ? `\`${text(entry.id)}\`` : undefined].filter(Boolean).join(" · ");
-          return `- ${label}${state ? ` · ${state}` : ""}`;
-        }).join("\n"), "markdown") : section(undefined, raw, "code"),
-      };
-    }
-    case "inspect_schedule": {
-      const schedule = record(result?.schedule) ?? result;
-      const runs = Array.isArray(schedule?.runs) ? schedule.runs.length : count(body, "runs_count");
-      return {
-        verb: "Inspect schedule", target: text(schedule?.name) ?? text(input.id), meta: runs !== undefined ? [plural(runs, "run")] : [],
-        icon: "CalendarClock", sections: section(undefined, raw, "code"),
-      };
-    }
-    case "schedule_logs":
-      return { verb: "Schedule logs", target: text(input.id), meta: [], icon: "ScrollText", sections: section(undefined, raw, "code") };
-    case "create_schedule": case "update_schedule": case "delete_schedule": case "pause_schedule": case "resume_schedule": case "run_schedule_once": {
-      const verbs: Record<string, [string, string]> = {
-        create_schedule: ["Creating schedule", "Created schedule"], update_schedule: ["Updating schedule", "Updated schedule"],
-        delete_schedule: ["Deleting schedule", "Deleted schedule"], pause_schedule: ["Pausing schedule", "Paused schedule"],
-        resume_schedule: ["Resuming schedule", "Resumed schedule"], run_schedule_once: ["Running schedule", "Ran schedule"],
-      };
-      return { verb: verbs[tool]![running ? 0 : 1], target: text(input.name) ?? text(input.id) ?? text(result?.id), meta: [],
-        icon: "CalendarClock", sections: section(undefined, raw, "code") };
-    }
-    case "list_workspaces": {
-      const workspaces = Array.isArray(result?.workspaces) ? result.workspaces.length : undefined;
-      return { verb: "Workspaces", meta: workspaces !== undefined ? [plural(workspaces, "workspace")] : [], icon: "FolderTree",
-        sections: section(undefined, raw, "code") };
-    }
-    case "create_workspace":
-      return { verb: running ? "Creating workspace" : "Created workspace", target: text(input.name) ?? text(input.path) ?? text(result?.workspaceId),
-        meta: [], icon: "FolderPlus", sections: section(undefined, raw, "code") };
-    case "archive_workspace": {
-      const agents = Array.isArray(result?.archivedAgentIds) ? result.archivedAgentIds.length : 0;
-      return {
-        verb: running ? "Archiving workspace" : "Archived workspace", target: text(input.workspaceId) ?? text(result?.workspaceId),
-        meta: [...(agents ? [plural(agents, "agent")] : []), ...(result?.removedDirectory === true ? ["directory removed"] : [])],
-        icon: "Archive", sections: section(undefined, raw, "code"),
-      };
-    }
-  }
-  return undefined;
 }
 
 /* --------------------------------------------------------------------- OMP */

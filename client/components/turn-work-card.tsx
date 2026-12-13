@@ -20,7 +20,7 @@ import React, { createContext, memo, useCallback, useContext, useDeferredValue, 
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { ExtendedThemeTokens } from "./theme-tokens";
-import { mix, space, withAlpha } from "./theme-tokens";
+import { mix, mixBorder, space, withAlpha } from "./theme-tokens";
 import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon } from "../ui/disclosure-header";
 import { useHover } from "../ui/use-hover";
 import { hairline } from "../ui/tokens/platform";
@@ -34,6 +34,7 @@ import { useEnhancerPreferences } from "../preferences";
 import { useDisclosure } from "../state/disclosure-store";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { resolveLanguage, type SettingsLanguage } from "../i18n/settings-strings";
+import { mcpIdentity } from "../tools/mcp-identity";
 import { classifyTool, REJECTED_TEXT, type ToolCallView } from "../tools/classify";
 import { toolErrorText } from "../tools/error-text";
 import { isQuestionTool, readUserQuestions, timelineQuestionData } from "../tools/user-questions";
@@ -49,7 +50,7 @@ import { getBlock, registerBlock, type BlockRegistration } from "../details/bloc
 import { detailsApi, readDetails, useMarkerPhase } from "../details/details-store";
 import { rowPressAction } from "../details/click-model";
 import { SelectionTranslationScope } from "../translation/ui";
-import { inlineTranslationLoading, InlineTranslation, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState } from "../translation/inline";
+import { inlineTranslationLoading, inlineTranslationPending, inlineTranslationText, InlineTranslation, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState } from "../translation/inline";
 import { useTranslationSettingsState } from "../translation/settings-store";
 import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
 import { selectionSurface } from "./selection-actions";
@@ -148,7 +149,7 @@ export function workFilterKey(agentId: string, work: Pick<TurnWork, "key" | "cal
 
 /** A folded call as its own row would read it, a question's structured form included. */
 function viewOf(item: ToolCallTimelineItem): ToolCallView {
-  return classifyTool({ name: item.name, status: item.status, detail: item.detail as unknown as Record<string, unknown>,
+  return classifyTool({ name: item.name, mcp: mcpIdentity(item), status: item.status, detail: item.detail as unknown as Record<string, unknown>,
     callId: item.callId, error: toolErrorText(item.error), questionData: timelineQuestionData(item) });
 }
 
@@ -214,7 +215,7 @@ interface CardProps {
 export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, store, tokens, compact, flushBottom = false }: CardProps) {
   const { language } = useEnhancerPreferences();
   const text = STRINGS[resolveLanguage(language)] ?? STRINGS.en;
-  const registration = useRef<{ id: string; handle: BlockRegistration } | null>(null);
+  const registration = useRef<{ id: string; liveKey: string; handle: BlockRegistration } | null>(null);
   // A settled turn names the card, then says how many steps folded into it and how many tools it called.
   const label = !work.running && work.complete
     ? `${text.work} \u00b7 ${text.steps(work.steps.length)} \u00b7 ${text.calls(work.toolCalls)}`
@@ -236,11 +237,18 @@ export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, stor
   // same card under a new id (the running card settling, `live` → the reply's
   // key) takes the open panel along: it registers the new id and opens it in
   // the old one's place, so the panel keeps following the card.
+  // A card settling in a row that did not draw the running card (the footer did, or the running card
+  // left before the reply arrived) takes over the running card's open steps by the turn's key.
+  // Only the same turn's card does: a row whose card goes on to another turn's leaves the panel with the
+  // turn it was opened from.
   useLayoutEffect(() => {
     const held = registration.current;
     if (held?.id === entry.id) return;
-    const carry = held !== null && readDetails(agentId).openId === held.id;
-    registration.current = carry || getBlock(agentId, entry.id) ? { id: entry.id, handle: registerBlock(entry) } : null;
+    const openId = readDetails(agentId).openId;
+    const carry = held !== null ? openId === held.id && held.liveKey === work.liveKey
+      : work.key !== work.liveKey && openId === `${agentId}:work:${work.liveKey}:steps`;
+    registration.current = carry || getBlock(agentId, entry.id)
+      ? { id: entry.id, liveKey: work.liveKey, handle: registerBlock(entry) } : null;
     if (carry) detailsApi.open(agentId, entry.id, { independent: true, navigable: false });
     held?.handle.release();
   }, [agentId, entry.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -256,7 +264,7 @@ export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, stor
     if (action === "close") { detailsApi.close(agentId); return; }
     if (action !== "details") return;
     if (registration.current) registration.current.handle.update(entry);
-    else registration.current = { id: entry.id, handle: registerBlock(entry) };
+    else registration.current = { id: entry.id, liveKey: work.liveKey, handle: registerBlock(entry) };
     detailsApi.open(agentId, entry.id, { independent: true, navigable: false });
   };
   return (
@@ -495,8 +503,9 @@ function IntentBlock({ agentId, text, inline, tokens, compact, desktopSide }: {
   const inset = useContext(DetailsShellContext)?.form === "drawer" ? SHEET_EDGE : space.md;
   const settings = useTranslationSettingsState();
   const enabled = settings.status !== "ready" || settings.values.enabled;
-  const shown = inline.active && inline.view?.status === "done" ? inline.view.result.translation : text;
+  const shown = inlineTranslationText(inline) ?? text;
   const loading = inlineTranslationLoading(inline);
+  const pending = inlineTranslationPending(inline);
   const { visible, focusProps } = useTimelineActionVisibility(hovered || input.touch || loading);
   const web = Platform.OS === "web";
   const line = tokens.typography.block.label.lineHeight;
@@ -510,7 +519,7 @@ function IntentBlock({ agentId, text, inline, tokens, compact, desktopSide }: {
       size={web ? INTENT_WEB_TRANSLATE_SIZE : INTENT_TRANSLATE_GUTTER} />
   </View> : null;
   const paragraph = <SelectionTranslationScope agentId={agentId} kind="reasoning" streaming={false}>
-    <IntentText text={shown} style={[styles.intent, web ? styles.intentWebText : { paddingHorizontal: inset }, loading && { opacity: 0.55 }]} />
+    <IntentText text={shown} style={[styles.intent, web ? styles.intentWebText : { paddingHorizontal: inset }, pending && { opacity: 0.55 }]} />
   </SelectionTranslationScope>;
   return <View testID="work-intent" style={desktopSide ? styles.intentSidebar : undefined}
     onPointerEnter={hoverProps.onHoverIn} onPointerLeave={hoverProps.onHoverOut}>
@@ -665,7 +674,7 @@ function FileCard({ agentId, at, work, store, text, tokens, compact }: {
   const placement = useMemo(() => ({ agentId, at, kind: "tool" as const }), [agentId, at]);
   const items = useMemo(() => new Map(work.steps.map((step) => [step.callId, step.item])), [work.steps]);
   // Counted only while the header is mounted, once per call (the store keeps them by call ID).
-  const counts = useMemo(() => work.files.map((file) => fileCount(file, items, store)), [work.files, items, store]);
+  const counts = useMemo(() => work.files.map((file) => fileCount(file, items, store, work.liveKey)), [work.files, work.liveKey, items, store]);
   const total = work.complete && counts.every((count) => count !== null)
     ? counts.reduce((sum, count) => ({ added: sum.added + count!.added, removed: sum.removed + count!.removed }), { added: 0, removed: 0 })
     : null;
@@ -686,7 +695,7 @@ function FileCard({ agentId, at, work, store, text, tokens, compact }: {
     }
     const id = `${agentId}:work:${work.key}:file:${file.path}`;
     const calls = file.callIds.map((callId) => items.get(callId)).filter((item): item is ToolCallTimelineItem => Boolean(item));
-    const count = fileCount(file, items, store);
+    const count = fileCount(file, items, store, work.liveKey);
     const entry: BlockEntry = {
       id, agentId, at, kind: "tool", seq: 0, mounted: true, navigable: false, hasBody: true,
       title: shortenHome(file.path, pathContext.home), titleMono: true, subtitle: count ? [`+${count.added} −${count.removed}`] : [],
@@ -695,9 +704,10 @@ function FileCard({ agentId, at, work, store, text, tokens, compact }: {
       render: () => <FileChanges agentId={agentId} at={at} calls={calls} tokens={tokens} compact={compact} />,
       copies: () => [],
     };
-    const existing = registrations.current.get(file.path);
+    // By ID: the card's key changes as it settles, and an update under another ID is ignored.
+    const existing = registrations.current.get(id);
     if (existing) existing.update(entry);
-    else registrations.current.set(file.path, registerBlock(entry));
+    else registrations.current.set(id, registerBlock(entry));
     detailsApi.open(agentId, id, { navigable: false });
   }, [agentId, at, blockDetails, compact, items, pathContext.home, setOpen, store, tokens, work.key]);
 
@@ -745,13 +755,13 @@ function FileCard({ agentId, at, work, store, text, tokens, compact }: {
   );
 }
 
-function fileCount(file: WorkFile, items: ReadonlyMap<string, ToolCallTimelineItem>, store: TurnFooterStore): LineCount | null {
+function fileCount(file: WorkFile, items: ReadonlyMap<string, ToolCallTimelineItem>, store: TurnFooterStore, turn: string): LineCount | null {
   let added = 0;
   let removed = 0;
   let viewable = false;
   for (const callId of file.callIds) {
     const item = items.get(callId);
-    const count = item ? store.lineCount(callId, item, measureLineCount) : null;
+    const count = item ? store.lineCount(callId, item, measureLineCount, turn) : null;
     if (!count) return null;
     added += count.added;
     removed += count.removed;
@@ -959,7 +969,7 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     // The border comes out of the padding.
     chip: { justifyContent: "center", paddingVertical: space.xs - StyleSheet.hairlineWidth,
       paddingHorizontal: space.sm + 2 - StyleSheet.hairlineWidth, borderRadius: 999,
-      borderWidth: StyleSheet.hairlineWidth, borderColor: mix(tokens.border, tokens.foreground, tokens.isDark ? 0.08 : 0.05) },
+      borderWidth: StyleSheet.hairlineWidth, borderColor: mixBorder(tokens.border, tokens.foreground, tokens.isDark ? 0.08 : 0.05) },
     chipSelected: { backgroundColor: tokens.v2.surface2, borderColor: tokens.v2.surface2 },
     chipLabel: { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: block.button.size,
       lineHeight: block.button.lineHeight, fontVariant: ["tabular-nums"] },

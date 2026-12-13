@@ -35,7 +35,7 @@ import { selectionColorProps } from "../../text-selection";
 import { FILE_ICON_BOX, FILE_ROW_PADDING, FOLLOWUP_HEIGHT, THREAD_NOTE_HEIGHT, WRITING_HEADER_HEIGHT } from "./codex-metrics";
 import { ProseSpan } from "../../../ui/prose-text";
 import { lexBlock } from "../lex";
-import { InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, MarkdownCardTranslation, type InlineTranslationState } from "../../../translation/inline";
+import { inlineTranslationText, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, MarkdownCardTranslation, type InlineTranslationState } from "../../../translation/inline";
 
 type Zh = boolean;
 const pick = (zh: Zh, cn: string, en: string) => (zh ? cn : en);
@@ -141,8 +141,9 @@ export function CodexWritingCard({ token, context, open, renderTokens }: {
   const onLayout = (event: LayoutChangeEvent) => setHeight(event.nativeEvent.layout.height);
   const fades = FADE_ALPHAS.map((alpha) => withAlpha(tokens.surface0, alpha));
   const renderCard = (inline?: InlineTranslationState) => {
-    const visibleTokens = inline?.active && inline.view?.status === "done"
-      ? lexBlock(inline.view.result.translation, false, false)
+    const translated = inlineTranslationText(inline);
+    const visibleTokens = translated !== null
+      ? lexBlock(translated, false, false)
       : section?.tokens;
     const titled = hasTitle && visibleTokens ? writingTitle(visibleTokens) : null;
     return <View testID="codex-writing" accessibilityLabel={`${pick(zh, kind.zh, kind.en)}${titled ? `：${titled.title}` : ""}`}
@@ -290,7 +291,7 @@ function FileRow({ token, context, first, layout, pointer }: {
   const { tokens, metrics } = context;
   const zh = useZh();
   const paths = useContext(PathContext);
-  const fallbackHome = useHomeDirectory(paths.home === undefined);
+  const fallbackHome = useHomeDirectory(paths.home === undefined && !paths.foreign);
   const home = paths.home ?? fallbackHome;
   const { copy } = useCopy();
   const rowRef = useRef<View>(null);
@@ -307,7 +308,8 @@ function FileRow({ token, context, first, layout, pointer }: {
   const image = useImageFile(absolute !== null && kind.id === "image" && isImagePath(absolute) ? absolute : undefined, paths.cwd ?? null);
   const preview = useFilePreview(context);
   const missing = stat?.exists === false;
-  const reveal = context.onRevealPath ?? paths.reveal;
+  // Another machine's file: nothing reveals it here; the row copies its path.
+  const reveal = paths.foreign ? undefined : context.onRevealPath ?? paths.reveal;
   const phone = layout === "phone";
   const desktop = layout === "desktop";
   const stacked = layout === "narrow-tablet";

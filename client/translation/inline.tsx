@@ -8,7 +8,7 @@ import { CopyOverflowContext, TimelineToolbarContext, ToolbarItem, ToolbarMetric
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { resolveLanguage } from "../i18n/settings-strings";
 import { useEnhancerPreferences } from "../preferences";
-import { SelectionTranslationContext, selectionViewLoading, selectionViewMessage, selectionViewRetryable, createSelectionTranslation, type SelectionTranslationView } from "./selection";
+import { SelectionTranslationContext, selectionViewLoading, selectionViewMessage, selectionViewRetryable, selectionViewText, createSelectionTranslation, type SelectionTranslationView } from "./selection";
 import { translationOffered, useTranslationSettingsState } from "./settings-store";
 import { useTranslateCaller, type TranslationSourceKind } from "./store";
 import { SHOW_ORIGINAL_ICON, TRANSLATE_ICON } from "./ui";
@@ -22,6 +22,18 @@ export type InlineTranslationState = { view: SelectionTranslationView | null; ac
 
 export function inlineTranslationLoading(state: InlineTranslationState | undefined): boolean {
   return Boolean(state?.active && selectionViewLoading(state.view));
+}
+
+export function inlineTranslationText(state: InlineTranslationState | undefined): string | null {
+  return state?.active && state.view ? selectionViewText(state.view) || null : null;
+}
+
+export function inlineTranslationStreaming(state: InlineTranslationState | undefined): boolean {
+  return inlineTranslationText(state) !== null && state?.view?.status === "running";
+}
+
+export function inlineTranslationPending(state: InlineTranslationState | undefined): boolean {
+  return inlineTranslationLoading(state) && inlineTranslationText(state) === null;
 }
 
 export function MarkdownCardTranslation({ text, streaming, children }: {
@@ -62,14 +74,22 @@ export function useInlineTranslation({ agentId, kind, text, streaming, initialAc
   const [choice, setChoice] = useState({ translation, active: initialActive });
   useEffect(() => { if (initialActive) translation?.start(); }, []);
   const active = choice.translation === translation && choice.active;
-  const setActive = (active: boolean) => setChoice({ translation, active });
-  const start = translation?.start;
-  const toggle = () => {
-    if (!active) { setActive(true); if (view?.status !== "done") start?.(); return; }
-    if (view && selectionViewRetryable(view) && view.status !== "done") { start?.(); return; }
-    setActive(false);
-  };
-  return { view, active, toggle };
+  const stateRef = React.useRef({ translation, active, view });
+  stateRef.current = { translation, active, view };
+  const toggle = useMemo(() => () => {
+    const current = stateRef.current;
+    if (!current.active) {
+      setChoice({ translation: current.translation, active: true });
+      if (current.view?.status !== "done") current.translation?.start();
+      return;
+    }
+    if (current.view && selectionViewRetryable(current.view) && current.view.status !== "done") {
+      current.translation?.start();
+      return;
+    }
+    setChoice({ translation: current.translation, active: false });
+  }, []);
+  return useMemo(() => ({ view, active, toggle }), [view, active, toggle]);
 }
 
 /** `action`: the hint's verb when there is nothing to retry or restore, "Translate" by default. */

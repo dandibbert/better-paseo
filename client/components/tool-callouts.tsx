@@ -41,6 +41,7 @@ import { readUserQuestions } from "../tools/user-questions";
 import { UserQuestions } from "./user-questions";
 import { readStepList } from "../tools/step-list";
 import { StepListView } from "./step-list-view";
+import { RawToggleView } from "./raw-toggle-view";
 import { PreviewLines } from "../ui/preview-lines";
 import { CommandBand, PreviewPath } from "../ui/command-band";
 import { CommandFontProbe } from "../debug/font-probe";
@@ -52,7 +53,7 @@ import { TYPE, UI_SCALE, blockProseBase } from "../ui/tokens/typography";
 import { codeSurface } from "./host-font-escape";
 import { toolCopyPlan, type ResolvePath } from "../tools/copy";
 import type { CopyAction, CopyActionId, CopyPlan } from "../copy/content";
-import { ToolbarCopyButton, ToolbarGroup, TooltipAlignContext, ToolbarFoldButton } from "../ui/toolbar-button";
+import { ToolbarButton, ToolbarCopyButton, ToolbarGroup, TooltipAlignContext, ToolbarFoldButton } from "../ui/toolbar-button";
 import { readMcpName, stringifyValue, type ToolCallView, type ToolKind } from "../tools/classify";
 import { summarizeToolCall, summarizeToolGroup } from "../tools/group";
 import { toolHasDetail } from "../tools/detail";
@@ -60,7 +61,7 @@ import { mcpServiceIcon } from "../tools/mcp-service-icon";
 import { commandIcon } from "../tools/command-icon";
 import { BlockPlacementContext, DetailsShellContext, type CopyItem } from "../details/contracts";
 import { previewsAsText, useFilePreview } from "../details/file-preview";
-import { inlineTranslationLoading, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState, useInlineTranslation } from "../translation/inline";
+import { inlineTranslationLoading, inlineTranslationPending, inlineTranslationText, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState, useInlineTranslation } from "../translation/inline";
 import { translationGroupState, type TranslationFields } from "../translation/group";
 import { toolTitleTranslationText, toolTranslationTargets, translatedTool, translatedToolTitle, type ToolTranslationTarget } from "../translation/tool-preview";
 import { translationOffered, useTranslationSettingsState } from "../translation/settings-store";
@@ -114,6 +115,12 @@ export function toolIconName(tool: ToolKind): string {
     default:
       return "Wrench";
   }
+}
+
+/** Arguments worth a block: not absent, and not an empty object. */
+function hasInput(input: unknown): boolean {
+  if (input && typeof input === "object" && !Array.isArray(input) && Object.keys(input).length === 0) return false;
+  return stringifyValue(input) !== undefined;
 }
 
 /** The icon a settled call shows: a question's, its MCP service's or shell program's, else its kind's. */
@@ -346,15 +353,26 @@ function ToolCalloutContent({
     result: translatedToolField(translations.result),
   }) : data;
   const copies = useMemo(() => previewCopyActions(toolCopyPlan(data, resolvePath)), [data, resolvePath]);
-  const actionCount = copies.length + Number(Boolean(translationAction));
+  // A laid-out Paseo row or a step list swaps for the call as it came; the
+  // switch sits in the opened card's header, as it does in a preview's toolbar.
+  const stepList = useMemo(() => groupCalls ? undefined : readStepList(data), [data, groupCalls]);
+  const rawToggle = expanded && !groupCalls && Boolean(data.activity?.raw || stepList);
+  const [rawView, setRawView] = useState(false);
+  const showsRaw = rawToggle && rawView;
+  const toggleRaw = useCallback(() => setRawView((value) => !value), []);
+  const rawButton = rawToggle ? <ToolbarButton timelineAction checked={showsRaw} onPress={toggleRaw} tokens={tokens}
+    icon={stepList ? (showsRaw ? "ListChecks" : "FileJson") : showsRaw ? "LayoutList" : "Code"}
+    label={stepList ? (showsRaw ? "Show steps" : "Show raw data") : showsRaw ? "Show formatted view" : "Show raw text"} /> : null;
+  const actionCount = copies.length + Number(Boolean(translationAction)) + Number(rawToggle);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const { shown, folded } = timelineCard && actionCount > TIMELINE_CARD_ACTION_SLOTS
-    ? foldCopies(copies, TIMELINE_CARD_ACTION_SLOTS - Number(Boolean(translationAction))) : { shown: copies, folded: [] };
+    ? foldCopies(copies, TIMELINE_CARD_ACTION_SLOTS - Number(Boolean(translationAction)) - Number(rawToggle)) : { shown: copies, folded: [] };
   const overflowItems = folded.map(({ id, label, text }) => ({
     label, icon: COPY_ICON[id], text, copy: () => void copy(text, { feedback: "toast", label }),
   }));
   const actionsOnTouch = Boolean(translationAction);
   const actions = actionCount ? <>
+    {rawButton}
     <CopyButtons actions={shown} tokens={tokens} />
     {overflowItems.length ? <CopyOverflowMenu timeline items={overflowItems} tokens={tokens} onOpenChange={setCopyMenuOpen} /> : null}
     {translationAction ? <InlineTranslateButtonWithTokens state={translationAction} tokens={tokens} testID="tool-card-translate" timeline /> : null}
@@ -460,7 +478,7 @@ function ToolCalloutContent({
       metaLead={metaLead}
       actions={actions}
       actionsOnTouch={actionsOnTouch}
-      actionsActive={inlineTranslationLoading(translationAction) || copyMenuOpen}
+      actionsActive={inlineTranslationLoading(translationAction) || copyMenuOpen || rawToggle}
       onLongPress={viewsImage ? openViewer : capabilities.touch ? onLongPress : undefined}
       accessibilityLabel={[verb, displayTarget, ...summaryMeta].filter(Boolean).join(" ")}
       onPreviewOpen={requestImage}
@@ -506,6 +524,8 @@ function ToolCalloutContent({
         ) : (
           <ToolBody
             data={bodyData}
+            inToggle={rawToggle}
+            raw={showsRaw}
             questionTranslationAgentId={timelineCard ? selectionScope?.agentId : undefined}
             tokens={tokens}
             compact={compact}
@@ -577,7 +597,7 @@ function ToolCalloutContent({
 const TRANSLATING = { opacity: 0.55 };
 
 function translatedToolField(state: InlineTranslationState | undefined): string | undefined {
-  return state?.active && state.view?.status === "done" ? state.view.result.translation : undefined;
+  return inlineTranslationText(state) ?? undefined;
 }
 
 /**
@@ -664,13 +684,13 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
   const streaming = data.status === "running";
   const values: Partial<Record<ToolTranslationTarget["id"], string>> = {};
   for (const id of ["prompt", "result"] as const) {
-    const state = translations[id];
-    if (state?.active && state.view?.status === "done") values[id] = state.view.result.translation;
+    const translated = translatedToolField(translations[id]);
+    if (translated !== undefined) values[id] = translated;
   }
   const bodyData = translatedTool(data, values);
-  // While a translation runs the text it will replace steps back, as a block's does.
+  // While a translation runs the text it will replace steps back until the first chunk arrives.
   const group = raw ? undefined : translationGroupState(translations);
-  const translating = Boolean(group?.active && selectionViewLoading(group.view));
+  const translating = Boolean(group && inlineTranslationPending(group)) && Object.keys(values).length === 0;
   const questions = useMemo(() => readUserQuestions(data), [data]);
   if (questions) {
     return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={translationAgentId}
@@ -679,6 +699,14 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
         title={data.name ?? "Questions"} streaming={streaming} pager={controls} translate={translate} fitControls />}>
       {data.error ? <PreviewError text={data.error} tokens={tokens} /> : null}
     </UserQuestions>;
+  }
+  if (data.tool === "activity" && data.activity?.raw) {
+    const error = data.error && !drawsOwnError(data) ? <PreviewError text={data.error} tokens={tokens} quiet={data.rejected} /> : null;
+    return <RawToggleView key={data.callId ?? data.id} tokens={tokens} running={streaming}
+      body={<>{<ToolBody data={data} {...rest} preview inToggle />}{error}</>}
+      rawBody={<>{<ToolBody data={data} {...rest} preview inToggle raw />}{error}</>}
+      renderHeader={(controls) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        streaming={streaming} pager={<>{pager}{controls}</>} fitControls />} />;
   }
   const steps = readStepList(data);
   if (steps) {
@@ -1012,6 +1040,8 @@ interface ToolBodyProps {
   preview?: boolean;
   /** Keeps the existing tool body for the raw-data view. */
   raw?: boolean;
+  /** Drawn inside a raw-text toggle already, so it does not add another. */
+  inToggle?: boolean;
   /** Opens the full-screen viewer for an image drawn in a preview panel. */
   onViewImage?: () => void;
 }
@@ -1108,7 +1138,17 @@ function PreviewError({ text, tokens, quiet }: { text: string; tokens: ExtendedT
   return <PreviewLines text={text} lines={lines} style={style} tokens={tokens} />;
 }
 
-function ToolBody({ data, tokens: given, compact, imageFile, revealFile, displayPath, preview = false, raw = false, onViewImage, questionTranslationAgentId }: ToolBodyProps) {
+function ToolBody(props: ToolBodyProps) {
+  const { data, tokens, inToggle = false, raw = false } = props;
+  // A Paseo tool's laid-out row keeps the call as it came behind a toggle.
+  if (data.tool === "activity" && data.activity?.raw && !inToggle && !raw) {
+    return <RawToggleView key={data.callId ?? data.id} tokens={tokens}
+      body={<ToolBodyInner {...props} inToggle />} rawBody={<ToolBodyInner {...props} inToggle raw />} />;
+  }
+  return <ToolBodyInner {...props} />;
+}
+
+function ToolBodyInner({ data, tokens: given, compact, imageFile, revealFile, displayPath, preview = false, raw = false, inToggle = false, onViewImage, questionTranslationAgentId }: ToolBodyProps) {
   // In the phone drawer, its pinch zoom: the styles and every child below read these.
   const tokens = useZoomedTokens(given);
   const styles = useBodyStyles(tokens, compact);
@@ -1122,7 +1162,7 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
   }
   const steps = raw ? undefined : readStepList(data);
   if (steps) {
-    return <StepListView key={data.callId ?? data.id} steps={steps} tokens={tokens} compact={compact}
+    return <StepListView key={data.callId ?? data.id} steps={steps} tokens={tokens} compact={compact} bare={inToggle}
       translationAgentId={questionTranslationAgentId}
       rawBody={<ToolBody data={data} tokens={tokens} compact={compact} preview={preview} raw />} />;
   }
@@ -1445,7 +1485,18 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
           <Text style={styles.silentText}>No text.</Text>
         ))}
 
-      {data.tool === "activity" && data.activity ? (
+      {data.tool === "activity" && data.activity && raw && data.activity.raw ? (
+        <View style={styles.section}>
+          {data.activity.raw.input ? <>
+            <Text style={styles.sectionTitle}>Input</Text>
+            <SyntaxHighlightBlock code={data.activity.raw.input} language="json" tokens={tokens} compact bare />
+          </> : null}
+          {data.activity.raw.output ? <>
+            <Text style={styles.sectionTitle}>Output</Text>
+            <SyntaxHighlightBlock code={data.activity.raw.output} language={data.activity.raw.outputLanguage ?? "text"} tokens={tokens} compact bare />
+          </> : null}
+        </View>
+      ) : data.tool === "activity" && data.activity ? (
         <View style={styles.section}>
           {data.activity.sections.map((section, index) => (
             <View key={`${index}:${section.label ?? ""}`} style={styles.section}>
@@ -1464,7 +1515,8 @@ function ToolBody({ data, tokens: given, compact, imageFile, revealFile, display
 
       {data.tool === "unknown" && (
         <View style={styles.section}>
-          {stringifyValue(data.input) ? (
+          {/* A call without arguments draws no `{}` block. */}
+          {hasInput(data.input) ? (
             <>
               <Text style={styles.sectionTitle}>Input</Text>
               <SyntaxHighlightBlock code={stringifyValue(data.input) ?? ""} language="json" tokens={tokens} compact bare />

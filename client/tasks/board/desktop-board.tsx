@@ -1,11 +1,11 @@
-import React, { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import React, { createContext, memo, useCallback, useContext, useDeferredValue, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { Animated, findNodeHandle, PanResponder, Platform, Pressable, ScrollView, View, type GestureResponderEvent, type FlatList as NativeFlatList, type TextInput as NativeTextInput } from "react-native";
 import { FlatList, Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE, laneTitle, TasksTypography, TasksTypographyScale, useTasksFontScale, taskControlHeight } from "../typography";
 import { StatusIcon, taskTokens, type CardCallbacks } from "../cards";
-import { LANE_ORDER, LANE_STATUS, isArchivableDoneCard, isHistoryLane, isUnreadReviewCard, type LaneId, type LaneModel, type TaskCard } from "../model";
+import { LANE_ORDER, LANE_STATUS, hostKeyOf, isArchivableDoneCard, isHistoryLane, isUnreadReviewCard, openOnHost, taskKey, taskKeyOn, type LaneId, type LaneModel, type TaskCard, type TaskHost } from "../model";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { HAIRLINE, MOTION, PANEL_RADIUS, boardPalette } from "./board-style";
@@ -14,7 +14,7 @@ import { LANE_EMPTY_ICON } from "./strings";
 import { LANE_SCROLLBAR_WIDTH, laneScrollProps, useLaneScrollbar } from "./lane-scrollbar";
 import { followPointer, ResizeLine, resizeHandleProps, setResizing, useResizeLine } from "../../ui/resize-line";
 import { liftStyle, surfaceLift } from "../cards/surface-lift";
-import { ArchiveAllButton, BoardNoticeBanner, CardCell, HoverPressable, LaneFilterHint, LoadMoreRow, MarkAllReadButton, NewCardsDot, NewCardsPill, RollingCount, SkeletonCard, VerticalLabel, laneHue, useBreathing, useFreshIds, useTap } from "./board-parts";
+import { ArchiveAllButton, BoardNoticeBanner, CardCell, HoverPressable, LaneFilterHint, LoadMoreRow, MarkAllReadButton, NewCardsDot, NewCardsPill, RaiseCell, RaisableCell, RaisedCellKey, RollingCount, SkeletonCard, VerticalLabel, laneHue, useBreathing, useFreshIds, useTap } from "./board-parts";
 import { CollapsedArrivalMarker, createCollapsedArrivals, useCollapsedArrivals, type CollapsedArrivals } from "./collapsed-arrivals";
 import { pillDirection, useSeenCards, useTrackNewCards, useUnseenCards } from "./new-cards";
 import { useFlash } from "./breathing";
@@ -23,8 +23,10 @@ import { TabletToolbar } from "./tablet-toolbar";
 import { buildFilterOptions } from "./filter-options";
 import { SWITCH_MS } from "../../ui/switch-track";
 import { LANES, boardKeyReducer, clampFocus, boardLaneLayout, type BoardFocus, type LaneShape } from "./navigation";
+import { BoardNavigationHandlers, hostOwnsNavigation, isBoardMoveKey, useBoardNavigationReady } from "./navigation-shortcuts";
 import { menuChrome } from "../../ui/menu/menu-model";
 import { DetailsSidebar } from "./details-sidebar";
+import { selectedCard, selectionReady, useSelectionGone } from "./selected-card";
 import { SidebarFileBleed } from "../../details/file-preview";
 import { BoardTips } from "../cards/card-hints";
 import { LaneMotionLayer, LaneMotionProvider, scrollNode, useLaneCovered, useLaneMotion, useLaneTarget } from "./lane-motion";
@@ -49,11 +51,12 @@ import {
   type SidebarPreference,
 } from "./sidebar-model";
 import { BoardSheet, type BoardSheetHandle } from "./board-sheet";
+import { useSidebarLane } from "./sidebar-lane";
 import { activeFilterCount, rememberCollapsed, rememberedCollapsed } from "./params";
 import { FilterSheetBody } from "./filter-sheet";
 import { sortsLoadedOnly } from "./sort";
 import { findCard, type BoardController, type BoardLayoutHandlers } from "./use-board";
-import { MENU_SHORTCUT, focusedTaskCardId, focusTaskBoard, type MenuShortcutEvent } from "../../web";
+import { MENU_SHORTCUT, focusedTaskCard, focusedTaskCardId, focusTaskBoard, type MenuShortcutEvent } from "../../web";
 import { KEY_OWNER_DATA } from "../../ui/key-owner";
 import { tasksSettingsOpener } from "./enabled";
 import { sidebarShadow, sidebarSurface } from "../../ui/tokens/sidebar-shadow";
@@ -329,21 +332,28 @@ export function DesktopBoard(props: {
   useEffect(() => {
     if (shown === "card" && selection.id === null) setShown(null);
   }, [shown, selection.id]);
-  // A card that left the data (deleted, archived away) leaves the sidebar to the overview.
-  const selectedGone = selection.id !== null && tasks.ready && !board.cardById(selection.id);
+  // A card that left the data (deleted, archived away, or its host reconnecting) leaves the sidebar to the overview.
+  // Read from the live board: the lanes' deferred copy may not have the card yet, or still have it.
+  const selectedGone = useSelectionGone(selectedCard(live, selection), selection, selectionReady(live.tasks, selection));
   useEffect(() => {
     if (selectedGone) dispatch({ type: "clear" });
   }, [selectedGone]);
 
   const floatWidth = touch ? tabletSidebarWidth(boardWidth, preference.floatingWidth) : sidebarWidth(boardWidth, preference.width, "floating");
   const latest = useRef({ board, live, emptyLanesSwitch, focus, shapes, menu, searchExpanded, selection, floating, open, narrow, preferred: preference.open, toggleSidebar, boardWidth, lanesWidth, inSheet, floatWidth, laneWidth: layout.laneWidth, collapsed });
-  latest.current = { board, live, emptyLanesSwitch, focus, shapes, menu, searchExpanded, selection, floating, open, narrow, preferred: preference.open, toggleSidebar, boardWidth, lanesWidth, inSheet, floatWidth, laneWidth: layout.laneWidth, collapsed };
+  const rendered = { board, live, emptyLanesSwitch, focus, shapes, menu, searchExpanded, selection, floating, open, narrow, preferred: preference.open, toggleSidebar, boardWidth, lanesWidth, inSheet, floatWidth, laneWidth: layout.laneWidth, collapsed };
+  latest.current = rendered;
+  // What the keys act on: the lanes, focus ring and selection on screen (the
+  // last commit). A deferred render may already hold the next lanes, where the
+  // focused row is another host's task under the same id, before it commits.
+  const onScreen = useRef(rendered);
+  useInsertionEffect(() => { onScreen.current = rendered; });
   const sheetMode = mode === "sheet";
   const sheetModeRef = useRef(sheetMode);
   sheetModeRef.current = sheetMode;
   // Built only where they show: the wide filter bar, or the panel while open.
   const optionsShown = !(touch || sheetMode) || filtersOpen;
-  const options = useMemo(() => (optionsShown ? buildFilterOptions(live.tasks, live.params) : null), [optionsShown, live.tasks, live.params]);
+  const options = useMemo(() => (optionsShown ? buildFilterOptions(live.tasks, live.params, live.hosts.options) : null), [optionsShown, live.tasks, live.params, live.hosts.options]);
   const rowScrollX = useRef(0);
   // The lanes the row shows now: one out of view waits to draw its cards (`DesktopLane`'s `inView`).
   const viewWidth = lanesWidth - coverRoom;
@@ -395,7 +405,7 @@ export function DesktopBoard(props: {
     dragView.current = view;
     setDragWidth(width);
   }, []);
-  const highlightedLane = board.highlighted ? findCard(lanes, board.highlighted)?.lane ?? null : null;
+  const highlightedLane = board.highlighted ? findCard(lanes, board.highlighted.id, board.highlighted.host)?.lane ?? null : null;
 
   // A floating panel lands on the lanes' right side, where the card just
   // clicked may sit: the row scrolls that card's lane out from under it. A
@@ -434,19 +444,36 @@ export function DesktopBoard(props: {
     [setCollapsed, uncover, laneSizing],
   );
 
+  useSidebarLane(hostId, board.visible && boardWidth > 0, laneOrder, showLane, () => {
+    setFlash((was) => ({ lane: null, inView, key: (was?.key ?? 0) + 1, delay: 0 }));
+  });
+
+  const flashFor = (id: LaneId) => {
+    if (!flash) return null;
+    const active = flash.lane === null ? flash.inView.includes(`|${id}|`) : flash.lane === id;
+    return active ? flash : null;
+  };
+
+  // `via`: the host of the card that asked; none for the board's own. Another host's same-id card is not the one asked for.
   const reveal = useCallback(
-    (agentId: string) => {
+    (agentId: string, via?: TaskHost) => {
       const { board: current } = latest.current;
-      const location = findCard(current.lanes, agentId);
+      const host = hostKeyOf({ host: via });
+      const location = findCard(current.lanes, agentId, host);
       if (!location) {
-        if (current.tasks.byId.has(agentId)) current.toastMessage(current.strings.hiddenByFilters);
+        if (current.cardOn(agentId, host)) current.toastMessage(current.strings.hiddenByFilters);
+        else if (via) current.tasks.resolveParent(agentId, via);
         else current.tasks.resolveParent(agentId);
         return;
       }
       const wasCollapsed = latest.current.collapsed.includes(location.lane);
       if (wasCollapsed) setCollapsed((lanesNow) => lanesNow.filter((id) => id !== location.lane));
-      setTimeout(() => scrollTo(location.lane, location.index), wasCollapsed ? 50 : 0);
-      current.highlight(agentId);
+      // Scrolled to where the task is by then, on its host: another host's task may have taken its id meanwhile.
+      setTimeout(() => {
+        const now = findCard(latest.current.board.lanes, agentId, host);
+        if (now) scrollTo(now.lane, now.index);
+      }, wasCollapsed ? 50 : 0);
+      current.highlight(agentId, host);
     },
     [setCollapsed, scrollTo],
   );
@@ -464,7 +491,7 @@ export function DesktopBoard(props: {
   const showCard = useCallback(
     (card: TaskCard, preview = false, parent?: string) => {
       if (!preview) setFocus(null);
-      dispatch({ type: "click", id: card.id, parent });
+      dispatch({ type: "click", id: card.id, host: hostKeyOf(card), parent });
       const now = latest.current;
       if (!now.open) setShown("card");
       if (!now.narrow && now.preferred) return;
@@ -514,29 +541,69 @@ export function DesktopBoard(props: {
     },
   };
 
+  const navigationReady = useBoardNavigationReady();
+  const keyTarget = useCallback(() => {
+    const root = rootRef.current as unknown as HTMLElement | null;
+    const active = document.activeElement as HTMLElement | null;
+    if (root?.querySelector?.('[data-testid="task-card-menu"]')) return;
+    if (active && active !== document.body && root && !root.contains(active)) return;
+    if (isTyping(active)) return;
+    const now = onScreen.current;
+    const domCard = focusedTaskCard(root);
+    // The card in focus, on its host: once another host's task holds its id, the keys act on nothing.
+    const keyFocus = domCard ? findCard(now.board.lanes, domCard.id, domCard.host) : now.focus;
+    if (domCard && !keyFocus) return;
+    return { root, active, now, domCardId: domCard?.id, keyFocus };
+  }, [rootRef]);
+
+  const navigate = useCallback((key: string, target: NonNullable<ReturnType<typeof keyTarget>>) => {
+    const { root, now, keyFocus } = target;
+    const origin = keyFocus ?? (now.selection.id ? findCard(now.board.lanes, now.selection.id, now.selection.host ?? null) : null);
+    const result = boardKeyReducer(origin, key, now.shapes);
+    if (!result.handled) return false;
+    if (result.focus && result.effect !== "search") focusTaskBoard(root);
+    setFocus(result.focus);
+    if (now.open && now.selection.id && result.focus && result.effect === null && ["j", "k", "h", "l", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(key)) {
+      const card = now.board.lanes[result.focus.lane].cards[result.focus.index];
+      if (card) dispatch({ type: "click", id: card.id, host: hostKeyOf(card) });
+    }
+    if (result.effect === "search") {
+      if (now.boardWidth < 960 * Math.max(1, scale)) setSearchOpen(true);
+      if (searchRef.current) searchRef.current.focus();
+    }
+    if (result.effect === "open" && result.focus) {
+      const card = now.board.lanes[result.focus.lane].cards[result.focus.index];
+      if (card) openOnHost(card.id, card, now.board.callbacks.onOpen);
+    }
+    if (result.effect === "cancel") {
+      for (const id of LANE_ORDER) {
+        for (const card of now.board.lanes[id].cards) if (now.board.stop.phase(card.id) === "confirming") now.board.stop.cancel(card.id);
+      }
+    }
+    return true;
+  }, [scale]);
+
   // Keys on web: navigation, preview, search and the toolbar's switches. Only
   // while the board is on screen and focus is not somewhere else in the app.
   useEffect(() => {
     if (Platform.OS !== "web" || typeof document === "undefined" || !board.visible) return;
     const onKey = (event: KeyboardEvent, ownsActivation = false) => {
       if (event.metaKey || event.ctrlKey || event.altKey || (event.defaultPrevented && !ownsActivation)) return;
-      const root = rootRef.current as unknown as HTMLElement | null;
-      const active = document.activeElement as HTMLElement | null;
-      if (root?.querySelector?.('[data-testid="task-card-menu"]')) return;
-      if (active && active !== document.body && root && !root.contains(active)) return;
-      if (isTyping(active)) return;
-      const now = latest.current;
-      const domCardId = focusedTaskCardId(root);
-      const keyFocus = domCardId ? findCard(now.board.lanes, domCardId) : now.focus;
+      if (isBoardMoveKey(event.key) && (hostOwnsNavigation() || event.isComposing)) return;
+      const target = keyTarget();
+      if (!target) return;
+      const { root, active, now, domCardId, keyFocus } = target;
       // ".", Shift+F10 and ContextMenu open the card's menu; a letter of the
       // menu (U, N, A, R, ...) runs that row on the card in hand without it.
       const menuKey = (event.key === "." && !event.shiftKey) || (event.key === "F10" && event.shiftKey) || event.key === "ContextMenu";
       const shortcut = !event.shiftKey && CARD_MENU_KEYS.has(event.key.toLowerCase()) ? event.key.toLowerCase() : undefined;
       if (!event.isComposing && !now.menu && (menuKey || shortcut)) {
-        const card = keyFocus ? now.board.lanes[keyFocus.lane].cards[keyFocus.index] : now.selection.id ? now.board.cardById(now.selection.id) : null;
+        const card = keyFocus ? now.board.lanes[keyFocus.lane].cards[keyFocus.index] : now.selection.id ? selectedCard(now.board, now.selection) ?? null : null;
         if (!card) return;
         const node = document.getElementById(`task-card-${card.id}`);
         if (!node || !root?.contains(node)) return;
+        // The node drawn under the id is this host's card, not another host's task under it.
+        if ((node.getAttribute?.("data-bctaskhost") ?? "") !== (hostKeyOf(card) ?? "")) return;
         event.preventDefault();
         if (event.repeat) return;
         const rect = node.getBoundingClientRect();
@@ -558,7 +625,16 @@ export function DesktopBoard(props: {
         event.preventDefault();
         return;
       }
-      if (event.key === "Escape" && now.open) {
+      if (now.open && (event.key === "Escape" || event.key === "Backspace")) {
+        if (event.isComposing || event.repeat || event.shiftKey) return;
+        if (event.key === "Backspace" && (now.menu || now.searchExpanded || root?.querySelector('[data-testid="sidebar-file-panel"]'))) return;
+        const back = root?.querySelector<HTMLElement>('[data-testid="detail-chat-back"]');
+        if (back) {
+          event.preventDefault();
+          back.click();
+          return;
+        }
+        if (event.key === "Backspace") return;
         const step = escapeStep(now.selection, now.floating);
         if (step) {
           event.preventDefault();
@@ -603,41 +679,19 @@ export function DesktopBoard(props: {
       if (event.key === " " && !event.shiftKey && !event.isComposing && !now.menu) {
         const card = keyFocus
           ? now.board.lanes[keyFocus.lane].cards[keyFocus.index]
-          : now.selection.id ? now.board.cardById(now.selection.id) : null;
+          : now.selection.id ? selectedCard(now.board, now.selection) ?? null : null;
         if (!card) return;
         event.preventDefault();
         if (!event.repeat) {
-          if (now.open && now.selection.id === card.id) {
+          if (now.open && now.selection.id === card.id && (now.selection.host ?? null) === hostKeyOf(card)) {
             focusTaskBoard(root);
-            setFocus(findCard(now.board.lanes, card.id));
+            setFocus(findCard(now.board.lanes, card.id, hostKeyOf(card)));
             dispatch({ type: "clear" });
           } else showCard(card, true);
         }
         return;
       }
-      const origin = keyFocus ?? (now.selection.id ? findCard(now.board.lanes, now.selection.id) : null);
-      const result = boardKeyReducer(origin, event.key, now.shapes);
-      if (!result.handled) return;
-      event.preventDefault();
-      if (result.focus && result.effect !== "search") focusTaskBoard(root);
-      setFocus(result.focus);
-      if (now.open && now.selection.id && result.focus && result.effect === null && ["j", "k", "h", "l", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) {
-        const card = now.board.lanes[result.focus.lane].cards[result.focus.index];
-        if (card) dispatch({ type: "click", id: card.id });
-      }
-      if (result.effect === "search") {
-        if (now.boardWidth < 960 * Math.max(1, scale)) setSearchOpen(true);
-        if (searchRef.current) searchRef.current.focus();
-      }
-      if (result.effect === "open" && result.focus) {
-        const card = now.board.lanes[result.focus.lane].cards[result.focus.index];
-        if (card) now.board.callbacks.onOpen?.(card.id);
-      }
-      if (result.effect === "cancel") {
-        for (const id of LANE_ORDER) {
-          for (const card of now.board.lanes[id].cards) if (now.board.stop.phase(card.id) === "confirming") now.board.stop.cancel(card.id);
-        }
-      }
+      if (navigate(event.key, target)) event.preventDefault();
     };
     // The host's global shortcuts run at window capture and may cancel Space
     // before it reaches document. A card or the composite board owns its
@@ -645,7 +699,7 @@ export function DesktopBoard(props: {
     const onActivationKey = (event: KeyboardEvent) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       const root = rootRef.current as unknown as HTMLElement | null;
-      if (!root || !(focusedTaskCardId(root) || (document.activeElement === root && (latest.current.focus || latest.current.selection.id)))) return;
+      if (!root || !(focusedTaskCardId(root) || (document.activeElement === root && (onScreen.current.focus || onScreen.current.selection.id)))) return;
       onKey(event, true);
       if (event.defaultPrevented) event.stopPropagation();
     };
@@ -676,7 +730,7 @@ export function DesktopBoard(props: {
       document.removeEventListener("keydown", onCaptureKey, true);
       document.removeEventListener("keydown", onKey);
     };
-  }, [board.visible, rootRef, showCard, scale]);
+  }, [board.visible, rootRef, showCard, keyTarget, navigate]);
 
   const breathing = useBreathing(!tasks.ready && board.visible);
   const reduced = useReducedMotion();
@@ -684,10 +738,10 @@ export function DesktopBoard(props: {
   // a lane out of the row's view shows its cards as they were for a moment,
   // so only the cards on screen mount in the switch's frame. A lane wanted in
   // view takes the board at once. The lane motion follows what the lanes show.
-  const wantedLanes = `${inView}${focus ? `|${focus.lane}|` : ""}${flash ? `|${flash.lane}|` : ""}${highlightedLane ? `|${highlightedLane}|` : ""}`;
+  const wantedLanes = `${inView}${focus ? `|${focus.lane}|` : ""}${flash?.lane ? `|${flash.lane}|` : ""}${highlightedLane ? `|${highlightedLane}|` : ""}`;
   const shownLanes = useOffscreenLanes(lanes, wantedLanes, { on: OFFSCREEN_LAG, churnLimit: LANE_CHURN_LIMIT ?? 0 });
   // The live lookup can advance before the deferred lanes on screen do.
-  const selectedLane = selection.id === null ? null : findCard(shownLanes, selection.id)?.lane;
+  const selectedLane = selection.id === null ? null : findCard(shownLanes, selection.id, selection.host ?? null)?.lane;
   // Filters, sort and search are the user's: lanes that change with them take their new order at once.
   const motion = useLaneMotion(shownLanes, { enabled: board.visible && tasks.ready && !reduced, scope: board.scope, flights: true, churnLimit: LANE_CHURN_LIMIT });
   useTrackNewCards(board.hostId, shownLanes, tasks.ready);
@@ -699,7 +753,8 @@ export function DesktopBoard(props: {
     (card: TaskCard) => <CardCell board={board} card={card} theme={theme} compact={false} fresh={false} copy callbacks={callbacks} />,
     [board, theme, callbacks],
   );
-  const unfilteredEmpty = tasks.ready && LANE_ORDER.every((id) => tasks.lanes[id].cards.length === 0);
+  // Empty once every lane has read: on the all-hosts board a host slow to answer may still bring cards.
+  const unfilteredEmpty = tasks.ready && tasks.settled !== false && LANE_ORDER.every((id) => tasks.lanes[id].cards.length === 0) && board.laneOrder.every((id) => tasks.lanes[id].initialLoading !== true);
   const sidebarToggle = useMemo(() => ({ open, onToggle: toggleSidebar, floating, sheet: mode === "sheet" }), [open, toggleSidebar, floating, mode]);
   const filterCount = sheetMode ? activeFilterCount(live.params, live.defaults) : 0;
   const sheetFilters = useMemo(() => (sheetMode ? { count: filterCount, onPress: () => setFiltersOpen(true) } : undefined), [sheetMode, filterCount]);
@@ -753,6 +808,11 @@ export function DesktopBoard(props: {
         if (searchRef.current?.isFocused() && String(event.nativeEvent.target) !== String(findNodeHandle(searchRef.current))) searchRef.current.blur();
         return false;
       } : undefined}>
+      {navigationReady ? <BoardNavigationHandlers active={live.visible && !menu && !filtersOpen} move={(key) => {
+        const target = keyTarget();
+        if (!target || target.root?.querySelector?.('[data-testid="desktop-more-menu"]')) return false;
+        return navigate(key, target);
+      }} /> : null}
       {touch ? <TabletToolbar
         board={live}
         theme={theme}
@@ -826,7 +886,7 @@ export function DesktopBoard(props: {
                 contentContainerStyle={{ width: layout.contentWidth + coverRoom, gap: touch ? 0 : LANES.gap, paddingLeft: LANES.edge, paddingRight: LANES.edge + coverRoom, paddingTop: 4, paddingBottom: 12 }}
               >
                 {archivedSwitch.drawn.map((id, index) => (
-                  <React.Fragment key={id}>
+                  <LaneFlashContext.Provider key={id} value={flashFor(id)}>
                     {/* On touch the gap between two lanes is a blank to tap too, inside the scroll row. */}
                     {touch && index > 0 ? <LaneGap onPress={letGo} /> : null}
                     <DesktopLane
@@ -842,16 +902,15 @@ export function DesktopBoard(props: {
                       callbacks={callbacks}
                       theme={theme}
                       focusIndex={focus?.lane === id ? focus.index : null}
-                      currentId={open && selectedLane === id ? selection.id : null}
+                      currentId={open && selectedLane === id && selection.id !== null ? taskKeyOn(selection.id, selection.host ?? null) : null}
                       listRef={publishList[id]}
                       breathing={breathing}
                       room={laneRoom}
                       onBlank={touch ? letGo : undefined}
-                      flash={flash?.lane === id ? flash : null}
                       inView={wantedLanes.includes(`|${id}|`)}
                       hidden={board.hidden[id]}
                     />
-                  </React.Fragment>
+                  </LaneFlashContext.Provider>
                 ))}
               </ScrollView>
             ) : null}
@@ -1526,12 +1585,22 @@ const LANE_FILL_MS = MOTION.slideMs + MOTION.enterDelayMs;
  */
 const LANE_BATCH = 4;
 
-interface LaneFlash {
-  lane: LaneId;
+type LaneFlash = ({ lane: LaneId } | { lane: null; inView: string }) & {
   /** A new key flashes again. */
   key: number;
   /** Wait for the row's scroll before flashing. */
   delay: number;
+};
+
+// Only the background reads the flash, so pulsing every visible lane leaves its list alone.
+const LaneFlashContext = createContext<LaneFlash | null>(null);
+
+function LaneFlashFill({ id, color }: { id: LaneId; color: string }) {
+  const flash = useContext(LaneFlashContext);
+  // A lane mounted again (e.g. archived toggled back on) must not replay the last click.
+  const initialKey = useRef(flash?.key).current;
+  const opacity = useFlash(flash && flash.key !== initialKey ? flash.key : 0, flash?.delay ?? 0);
+  return <Animated.View pointerEvents="none" testID={`lane-flash-${id}`} style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: color, opacity }} />;
 }
 
 const LANE_FLASH = {
@@ -1563,8 +1632,6 @@ interface DesktopLaneProps {
   room: LaneRoom;
   /** Touch only: a tap on the header or under the cards lets go of the selection (see `letGo`). */
   onBlank?(): void;
-  /** A stat pressed for this lane: its background flashes. */
-  flash: LaneFlash | null;
   /** In the row's view, or wanted there (focused, flashed, a card revealed): its cards draw now, not later. */
   inView: boolean;
   /** Its cards the filters leave out (`board.hidden`), passed alone so another lane's count does not draw this one again. */
@@ -1641,7 +1708,6 @@ function DesktopLaneView(props: DesktopLaneProps) {
   const [refreshing, setRefreshing] = useState(false);
   const scale = useTasksFontScale();
   const colors = theme.colors;
-  const flashOpacity = useFlash(props.flash?.key ?? 0, props.flash?.delay ?? 0);
   const palette = boardPalette(theme);
   const strings = board.strings;
   const ready = board.tasks.ready;
@@ -1698,6 +1764,9 @@ function DesktopLaneView(props: DesktopLaneProps) {
     () => ({ focusIndex, highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields, currentId }),
     [focusIndex, highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields, currentId],
   );
+  // The task whose cell rises while its card's details or corner hint shows (`RaisableCell`).
+  const [raisedCell, setRaisedCell] = useState<string | null>(null);
+  const raiseCell = useCallback((key: string, open: boolean) => setRaisedCell((current) => (open ? key : current === key ? null : current)), []);
   const renderItem = useCallback(
     ({ item, index }: { item: TaskCard; index: number }) => (
       <CardCell
@@ -1706,7 +1775,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
         theme={theme}
         compact={false}
         focused={focusIndex === index}
-        current={currentId === item.id}
+        current={currentId === taskKey(item)}
         fresh={isFresh(item.id)}
         callbacks={callbacks}
       />
@@ -1723,7 +1792,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
   const unreadReviewCards = lane.id === "review" ? lane.cards.filter(isUnreadReviewCard) : [];
   const readAllPending = Boolean(board.readAllPending || unreadReviewCards.some((card) => board.read?.pending(card.id)));
   const archivableDoneCards = lane.id === "done" ? lane.cards.filter(isArchivableDoneCard) : [];
-  const archiveAllPending = Boolean(board.archiveAllPending || archivableDoneCards.some((card) => board.archive?.pending(card.id)));
+  const archiveAllPending = Boolean(board.archiveAllPending || archivableDoneCards.some((card) => board.archive?.pending(card.id, card.host)));
   const drawn = useDrawnOnce(props.inView);
   const shown = props.collapsed ? LANES.collapsed : props.width;
   const resized = useLaneWidth(shown, props.sizing);
@@ -1739,6 +1808,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
       style={{ width: resized.width, flexShrink: 0, minHeight: 0, borderRadius: PANEL_RADIUS, overflow: "hidden" }}
     >
       <Animated.View testID={`lane-surface-${lane.id}`} style={{ width: shown, flex: 1, minHeight: 0, borderRadius: PANEL_RADIUS, backgroundColor: palette.panel, overflow: "hidden", transform: [{ translateX: slide }] }}>
+        <LaneFlashFill id={lane.id} color={colors.accent} />
         <LaneSwap key={props.collapsed ? "strip" : "list"} fade={resized.moving} width={shown}>
           {content}
         </LaneSwap>
@@ -1761,7 +1831,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
           gap: 10,
           paddingVertical: 11,
           borderRadius: PANEL_RADIUS,
-          backgroundColor: pressed ? palette.panelHover : palette.panel,
+          backgroundColor: pressed ? palette.panelHover : undefined,
           boxShadow: surfaceLift(hovered, false).shadow ? taskTokens(theme).card.buttonShadowHover : undefined,
         })}
       >
@@ -1776,9 +1846,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
 
   const loadingFirst = !ready || !drawn || (lane.initialLoading && count === 0);
   return clip(
-    <View style={{ width: props.width, minHeight: 0, borderRadius: PANEL_RADIUS, backgroundColor: palette.panel, overflow: "hidden" }}>
-      {/* Under the header and the cards: only the lane's own fill flashes. */}
-      <Animated.View pointerEvents="none" testID={`lane-flash-${lane.id}`} style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.accent, opacity: flashOpacity }} />
+    <View style={{ width: props.width, minHeight: 0, borderRadius: PANEL_RADIUS, overflow: "hidden" }}>
       <Pressable
         accessible={false}
         disabled={!props.onBlank}
@@ -1849,8 +1917,11 @@ function DesktopLaneView(props: DesktopLaneProps) {
           ))}
         </View>
       ) : (
+        <RaiseCell.Provider value={raiseCell}>
+        <RaisedCellKey.Provider value={raisedCell}>
         <FlatList<TaskCard>
           {...laneScrollProps}
+          CellRendererComponent={RaisableCell}
           {...(Platform.OS === "ios" ? {
             refreshing,
             alwaysBounceVertical: true,
@@ -1864,7 +1935,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
           style={covered ? HIDDEN : undefined}
           viewabilityConfigCallbackPairs={seen.viewabilityConfigCallbackPairs}
           data={lane.cards}
-          keyExtractor={(card) => card.id}
+          keyExtractor={taskKey}
           extraData={extraData}
           renderItem={renderItem}
           ItemSeparatorComponent={Separator}
@@ -1912,6 +1983,8 @@ function DesktopLaneView(props: DesktopLaneProps) {
             </>
           }
         />
+        </RaisedCellKey.Provider>
+        </RaiseCell.Provider>
       )}
       {loadingFirst ? null : (
         <RoomPill
@@ -1924,7 +1997,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
           theme={theme}
           strings={strings}
           onPress={() => {
-            const index = lane.cards.findIndex((card) => card.id === unseen[0]);
+            const index = lane.cards.findIndex((card) => taskKey(card) === unseen[0]);
             if (index < 0) return;
             try {
               listRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: !reduced });

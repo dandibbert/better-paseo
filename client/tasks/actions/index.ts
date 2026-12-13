@@ -1,14 +1,15 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, Platform } from "react-native";
-import { tasksCapabilitiesRpc, tasksReadRpc, tasksStopRpc, tasksStoppedRpc, tasksUnarchiveRpc, tasksUnreadRpc } from "../../../shared/tasks-rpc";
-import { isArchivableDoneCard, type TaskCard, type TaskPermission, type TaskPermissionAction } from "../model";
+import { tasksCapabilitiesRpc, tasksReadRpc, tasksReadSubagentRpc, tasksStopRpc, tasksStoppedRpc, tasksUnarchiveRpc, tasksUnreadRpc } from "../../../shared/tasks-rpc";
+import { isArchivableDoneCard, readKey, taskKeyOn, type TaskCard, type TaskPermission, type TaskPermissionAction } from "../model";
 import { useTasksLanguage, type TasksLanguage } from "../i18n";
 import { confirmDialog } from "../../components/confirm-dialog";
 import { activeStopChildren, stopTargets } from "./stop-targets";
 import { archiveScope, type ArchiveScope } from "./archive-scope";
+import { ownerApi } from "../data/route-owner";
 
 /** One permission button the card draws. `open` jumps to the tab instead of answering. */
 export interface PermissionButton {
@@ -592,13 +593,14 @@ const READ_BATCH_SIZE = 25;
  * (per `isReadable`) within READ_VERIFY_MS. Either failure is an error toast.
  */
 export function useReadControl(options: {
-  isReadable?: (agentId: string) => boolean;
+  isReadable?: (card: TaskCard) => boolean;
   /** The server took the read: the board reads its marks again, so a failed card moves too. */
   onRead?: (agentId: string) => void;
   toast?: Pick<ReturnType<typeof useToast>, "error">;
 }): ReadControl {
   const capabilitiesRpc = useRpc(tasksCapabilitiesRpc);
   const readRpc = useRpc(tasksReadRpc);
+  const readSubagent = useRpc(tasksReadSubagentRpc);
   const hostToast = useToast();
   const toast = options.toast ?? hostToast;
   const language = useTasksLanguage();
@@ -610,11 +612,11 @@ export function useReadControl(options: {
   const [batchPending, setBatchPending] = useState(false);
   const batchCountRef = useRef(0);
   /** Reads the daemon accepted, until their card leaves review. */
-  const verifyingRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const verifyingRef = useRef(new Map<string, { card: TaskCard; timer: ReturnType<typeof setTimeout> }>());
   const lastVerifyErrorRef = useRef(0);
   const mountedRef = useRef(false);
-  const latest = useRef({ capabilitiesRpc, readRpc, toast, language, isReadable: options.isReadable, onRead: options.onRead });
-  latest.current = { capabilitiesRpc, readRpc, toast, language, isReadable: options.isReadable, onRead: options.onRead };
+  const latest = useRef({ capabilitiesRpc, readRpc, readSubagent, toast, language, isReadable: options.isReadable, onRead: options.onRead });
+  latest.current = { capabilitiesRpc, readRpc, readSubagent, toast, language, isReadable: options.isReadable, onRead: options.onRead };
 
   const setPendingMany = useCallback((agentIds: readonly string[], pending: boolean) => {
     let next: Set<string> | null = null;
@@ -638,7 +640,7 @@ export function useReadControl(options: {
     const verifying = verifyingRef.current;
     return () => {
       mountedRef.current = false;
-      for (const timer of verifying.values()) clearTimeout(timer);
+      for (const { timer } of verifying.values()) clearTimeout(timer);
       verifying.clear();
     };
   }, []);
@@ -652,72 +654,88 @@ export function useReadControl(options: {
     latest.current.toast.error(zh ? `标为已读失败：${detail}` : `Could not mark as read: ${detail}`);
   }, []);
 
-  const settle = useCallback((agentId: string, coalesceError = false) => {
-    const timer = verifyingRef.current.get(agentId);
-    if (timer === undefined) return;
-    clearTimeout(timer);
-    verifyingRef.current.delete(agentId);
+  const settle = useCallback((key: string, coalesceError = false) => {
+    const check = verifyingRef.current.get(key);
+    if (!check) return;
+    clearTimeout(check.timer);
+    verifyingRef.current.delete(key);
     if (!mountedRef.current) return;
-    if (latest.current.isReadable?.(agentId) === true) {
+    if (latest.current.isReadable?.(check.card) === true) {
       const now = Date.now();
       if (!coalesceError || now - lastVerifyErrorRef.current > 500) {
         lastVerifyErrorRef.current = now;
         failed(latest.current.language === "zh" ? "任务仍在待查看。" : "the task is still to review.");
       }
     }
-    setPending(agentId, false);
+    setPending(key, false);
   }, [failed, setPending]);
 
   const reconcile = useCallback(() => {
-    for (const agentId of [...verifyingRef.current.keys()]) {
-      if (latest.current.isReadable?.(agentId) !== true) settle(agentId);
+    for (const [key, check] of verifyingRef.current) {
+      if (latest.current.isReadable?.(check.card) !== true) settle(key);
     }
   }, [settle]);
 
   const press = useCallback((card: TaskCard) => {
-    if (!available || card.readable !== true || pendingRef.current.has(card.id)) return;
+    if (!available || card.readable !== true) return;
+    const key = readKey(card);
+    if (pendingRef.current.has(key)) return;
     const agentId = card.id;
-    setPending(agentId, true);
+    setPending(key, true);
     const timeoutMessage = latest.current.language === "zh" ? "请求没有响应。" : "The request did not answer.";
-    void withTimeout(Promise.resolve().then(() => latest.current.readRpc({ agentIds: [agentId] })), READ_RPC_TIMEOUT_MS, timeoutMessage)
+    const send = () => {
+      if (card.subagent) {
+        return latest.current.readSubagent({ parentAgentId: card.parent!.id, id: agentId, updatedAt: card.timing.updatedAt });
+      }
+      const failures = card.children.flatMap(child => child.kind === "provider" && child.status === "failed" && child.timing
+        ? [{ id: child.id, updatedAt: child.timing.updatedAt }] : []);
+      return latest.current.readRpc({ agentIds: [agentId], failures });
+    };
+    void withTimeout(Promise.resolve().then(send), READ_RPC_TIMEOUT_MS, timeoutMessage)
       .then((result) => {
         if (!mountedRef.current) return;
         if (!result.ok) {
           failed(result.error ?? (latest.current.language === "zh" ? "未知错误。" : "Unknown error."));
-          setPending(agentId, false);
+          setPending(key, false);
           return;
         }
         latest.current.onRead?.(agentId);
-        if (latest.current.isReadable?.(agentId) !== true) {
-          setPending(agentId, false);
+        if (latest.current.isReadable?.(card) !== true) {
+          setPending(key, false);
           return;
         }
         // Accepted, but the card is still in review: wait for its update.
-        verifyingRef.current.set(agentId, setTimeout(() => settle(agentId), READ_VERIFY_MS));
+        verifyingRef.current.set(key, { card, timer: setTimeout(() => settle(key), READ_VERIFY_MS) });
       })
       .catch((error: unknown) => {
         if (!mountedRef.current) return;
         failed(shortError(error));
-        setPending(agentId, false);
+        setPending(key, false);
       });
   }, [available, failed, setPending, settle]);
 
   const pressMany = useCallback((cards: readonly TaskCard[]) => {
     if (!available) return;
-    const agentIds = [...new Set(
-      cards
-        .filter((card) => card.readable === true && card.status !== "failed" && !card.subagent && !pendingRef.current.has(card.id))
-        .map((card) => card.id),
-    )];
-    if (agentIds.length === 0) return;
+    const seen = new Set<string>();
+    const eligible: TaskCard[] = [];
+    for (const card of cards) {
+      if (card.readable !== true || card.status === "failed" || card.subagent) continue;
+      const key = readKey(card);
+      if (seen.has(key) || pendingRef.current.has(key)) continue;
+      seen.add(key);
+      eligible.push(card);
+    }
+    if (eligible.length === 0) return;
+    const agentIds = eligible.map((card) => card.id);
     setPendingMany(agentIds, true);
     batchCountRef.current += 1;
     setBatchPending(true);
     const timeoutMessage = latest.current.language === "zh" ? "请求没有响应。" : "The request did not answer.";
     void (async () => {
       try {
-        for (let offset = 0; offset < agentIds.length; offset += READ_BATCH_SIZE) {
-          const chunk = agentIds.slice(offset, offset + READ_BATCH_SIZE);
+        for (let offset = 0; offset < eligible.length; offset += READ_BATCH_SIZE) {
+          const chunkCards = eligible.slice(offset, offset + READ_BATCH_SIZE);
+          const chunk = chunkCards.map((card) => card.id);
           let result: { ok: boolean; error: string | null };
           try {
             result = await withTimeout(
@@ -739,9 +757,10 @@ export function useReadControl(options: {
           }
           latest.current.onRead?.(chunk[0]!);
           const doneIds: string[] = [];
-          for (const agentId of chunk) {
-            if (latest.current.isReadable?.(agentId) !== true) doneIds.push(agentId);
-            else verifyingRef.current.set(agentId, setTimeout(() => settle(agentId, true), READ_VERIFY_MS));
+          for (const card of chunkCards) {
+            const key = readKey(card);
+            if (latest.current.isReadable?.(card) !== true) doneIds.push(key);
+            else verifyingRef.current.set(key, { card, timer: setTimeout(() => settle(key, true), READ_VERIFY_MS) });
           }
           if (doneIds.length > 0) setPendingMany(doneIds, false);
         }
@@ -834,20 +853,26 @@ export function useUnreadControl(options: {
   return useMemo(() => ({ pending, press }), [pending, press]);
 }
 
-/** Unarchive for an archived parent, shown in the details' parent row. */
+interface RemoteUnarchiveTarget {
+  hostId: string;
+  paseo: PaseoApi;
+  workspaceId: string | null;
+  stillOn(): boolean;
+}
+
+/** Unarchive for an archived task or the board's own archived parent. */
 export interface UnarchiveControl {
   /** False without the Paseo CLI on the daemon's machine, as for Stop. */
   available: boolean;
   /** The request is out; the row says so and takes no second press. */
-  pending(agentId: string): boolean;
-  press(agentId: string): void;
+  pending(agentId: string, hostId?: string | null): boolean;
+  press(agentId: string, remote?: RemoteUnarchiveTarget): void;
 }
 
 /**
- * One unarchive controller for the whole board. After the RPC answers, the
- * agent is read again (`verify`): that turns the parent row into a jump (or
- * an open, for a parent the done window leaves out) and catches a reload
- * that left it archived. Any failure is an error toast.
+ * One unarchive controller for the whole board, with pending state per host
+ * and agent. The local RPC is verified through its store for the parent row.
+ * Another host's SDK reload returns the refreshed agent itself.
  */
 export function useUnarchiveControl(options: {
   available: boolean;
@@ -879,19 +904,38 @@ export function useUnarchiveControl(options: {
     setPendingIds(next);
   }, []);
 
-  const press = useCallback((agentId: string) => {
-    if (!options.available || pendingRef.current.has(agentId)) return;
-    setPending(agentId, true);
+  const press = useCallback((agentId: string, remote?: RemoteUnarchiveTarget) => {
+    const key = taskKeyOn(agentId, remote?.hostId ?? null);
+    if ((!options.available && !remote) || pendingRef.current.has(key)) return;
+    setPending(key, true);
     const zh = latest.current.language === "zh";
     const fail = (detail: string) => latest.current.toast.error(zh ? `取消归档失败：${detail}` : `Could not unarchive: ${detail}`);
     const timeoutMessage = zh ? "取消归档请求没有响应。" : "The unarchive request did not answer.";
-    void withTimeout(Promise.resolve().then(() => latest.current.unarchiveRpc({ agentId })), UNARCHIVE_RPC_TIMEOUT_MS, timeoutMessage)
-      .then(async (result) => {
-        if (!result.ok) {
-          if (mountedRef.current) fail(result.error ?? (zh ? "未知错误。" : "Unknown error."));
-          return;
-        }
-        const archived = await latest.current.verify(agentId);
+    const restoreRemote = async (target: RemoteUnarchiveTarget) => {
+      if (!target.stillOn()) return;
+      const workspace = target.workspaceId ? await target.paseo.workspaces.ref(target.workspaceId).refresh() : null;
+      const agent = target.paseo.agents.ref(agentId);
+      // Reload can interrupt an active agent, so read its state last.
+      const current = await agent.refresh();
+      if (!target.stillOn()) return;
+      if (!current) return null;
+      if (!current.agent.archivedAt) return false;
+      if (!workspace || workspace.archivingAt || workspace.id !== current.agent.workspaceId) {
+        throw new Error(zh
+          ? "请切换到任务所属主机的看板，以恢复工作区后取消归档。"
+          : "Switch to the task's host on the board to restore its workspace and unarchive.");
+      }
+      const restored = await withTimeout(agent.reload(), UNARCHIVE_RPC_TIMEOUT_MS, timeoutMessage);
+      return restored ? Boolean(restored.agent.archivedAt) : null;
+    };
+    const restore = async () => {
+      if (remote) return await restoreRemote(remote);
+      const result = await withTimeout(latest.current.unarchiveRpc({ agentId }), UNARCHIVE_RPC_TIMEOUT_MS, timeoutMessage);
+      if (!result.ok) throw new Error(result.error ?? (zh ? "未知错误。" : "Unknown error."));
+      return await latest.current.verify(agentId);
+    };
+    void Promise.resolve().then(restore)
+      .then((archived) => {
         if (!mountedRef.current) return;
         if (archived === null) fail(zh ? "找不到这个任务。" : "The agent no longer exists.");
         else if (archived) fail(zh ? "任务仍是归档状态。" : "The agent is still archived.");
@@ -900,20 +944,23 @@ export function useUnarchiveControl(options: {
         if (mountedRef.current) fail(shortError(error));
       })
       .finally(() => {
-        if (mountedRef.current) setPending(agentId, false);
+        if (mountedRef.current) setPending(key, false);
       });
   }, [options.available, setPending]);
 
-  const pending = useCallback((agentId: string) => pendingIds.has(agentId), [pendingIds]);
+  const pending = useCallback((agentId: string, hostId: string | null = null) => pendingIds.has(taskKeyOn(agentId, hostId)), [pendingIds]);
   return useMemo(() => ({ available: options.available, pending, press }), [options.available, pending, press]);
 }
 
 /** Archive for a done task: on its card, in its menu and in the details. */
 export interface ArchiveControl {
-  /** The request is out; the button spins and takes no second press. */
-  pending(agentId: string): boolean;
-  press(agentId: string, scope?: ArchiveScope): void;
-  pressMany(cards: readonly TaskCard[]): void;
+  /** The request is out; the button spins and takes no second press. `owner`: only an archive on that daemon counts (another host's task under the id has its own). */
+  pending(agentId: string, owner?: PaseoApi): boolean;
+  /** `owner`: the daemon that runs the task, taken when it was pressed (the all-hosts board); else the control's API decides now. */
+  /** `stillOn`: whether the task pressed is still the one to archive, asked again once a confirmation is given. */
+  press(agentId: string, scope?: ArchiveScope, owner?: PaseoApi, stillOn?: () => boolean): void;
+  /** Archive every eligible done card in the batch, routing each card to its owning daemon. */
+  pressMany(cards: readonly TaskCard[], ownerOf?: (card: TaskCard) => PaseoApi | undefined): void;
   batchPending: boolean;
 }
 
@@ -928,7 +975,7 @@ export interface ArchiveBatchResult {
 }
 
 /**
- * Archive eligible finished cards through the provided host `PaseoApi`.
+ * Archive eligible finished cards through each card's owning `PaseoApi` (falling back to `paseo`).
  * Cards with non-provider children use `"self"` scope so children are detached
  * cleanly rather than interrupted or orphaned.
  */
@@ -936,9 +983,10 @@ export async function archiveCardsWithApi(options: {
   paseo: PaseoApi;
   cards: readonly TaskCard[];
   language: TasksLanguage;
-  onSettled?: (agentId: string) => void;
+  ownerOf?: (card: TaskCard) => PaseoApi | undefined;
+  onSettled?: (agentId: string, owner: PaseoApi) => void;
 }): Promise<ArchiveBatchResult> {
-  const { paseo, cards, language, onSettled } = options;
+  const { paseo, cards, language, ownerOf, onSettled } = options;
   const zh = language === "zh";
   const timeoutMessage = zh ? "归档请求没有响应。" : "The archive request did not answer.";
   let cursor = 0;
@@ -949,14 +997,15 @@ export async function archiveCardsWithApi(options: {
     while (cursor < cards.length) {
       const card = cards[cursor++];
       if (!card) continue;
+      const target = ownerOf?.(card) ?? paseo;
       const hasChildren = card.children.some((child) => child.kind !== "provider");
       try {
         if (hasChildren) {
           const progress = { detached: 0, archived: 0 };
-          await archiveScope(paseo, card.id, "self", progress);
+          await archiveScope(target, card.id, "self", progress);
         } else {
           await withTimeout(
-            Promise.resolve().then(() => paseo.agents.ref(card.id).archive()),
+            Promise.resolve().then(() => target.agents.ref(card.id).archive()),
             ARCHIVE_TIMEOUT_MS,
             timeoutMessage,
           );
@@ -966,7 +1015,7 @@ export async function archiveCardsWithApi(options: {
         failed += 1;
         firstError ??= shortError(error);
       } finally {
-        onSettled?.(card.id);
+        onSettled?.(card.id, target);
       }
     }
   };
@@ -987,11 +1036,16 @@ export function useArchiveControl(options: {
 }): ArchiveControl {
   const hostToast = useToast();
   const language = useTasksLanguage();
-  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingIds, setPendingIds] = useState<ReadonlyMap<string, ReadonlySet<PaseoApi>>>(() => new Map());
   const [batchPending, setBatchPending] = useState(false);
   const latest = useRef({ paseo: options.paseo, toast: options.toast ?? hostToast, language });
-  latest.current = { paseo: options.paseo, toast: options.toast ?? hostToast, language };
-  const pendingRef = useRef(new Set<string>());
+  // Taken at commit: a press reaches the board on screen, not a render React has yet to commit.
+  const next = { paseo: options.paseo, toast: options.toast ?? hostToast, language };
+  useInsertionEffect(() => {
+    latest.current = next;
+  });
+  // Each archive under way, by id and the daemon it goes to: one host's archive does not hold up another host's task under that id.
+  const pendingRef = useRef(new Map<string, ReadonlySet<PaseoApi>>());
   const batchCountRef = useRef(0);
   const mountedRef = useRef(false);
 
@@ -1002,41 +1056,53 @@ export function useArchiveControl(options: {
     };
   }, []);
 
-  const setPending = useCallback((agentId: string, on: boolean) => {
-    const next = new Set(pendingRef.current);
-    if (on) next.add(agentId);
+  const setPending = useCallback((agentId: string, paseo: PaseoApi, on: boolean) => {
+    const apis = new Set(pendingRef.current.get(agentId));
+    if (on) apis.add(paseo);
+    else apis.delete(paseo);
+    const next = new Map(pendingRef.current);
+    if (apis.size > 0) next.set(agentId, apis);
     else next.delete(agentId);
     pendingRef.current = next;
     setPendingIds(next);
   }, []);
 
-  const setPendingMany = useCallback((agentIds: readonly string[], on: boolean) => {
-    if (agentIds.length === 0) return;
-    let changed = false;
-    const next = new Set(pendingRef.current);
-    for (const agentId of agentIds) {
-      if (on ? !next.has(agentId) : next.has(agentId)) {
-        if (on) next.add(agentId);
-        else next.delete(agentId);
-        changed = true;
-      }
+  const setPendingMany = useCallback((entries: ReadonlyArray<{ agentId: string; owner: PaseoApi }>, on: boolean) => {
+    if (entries.length === 0) return;
+    let next: Map<string, ReadonlySet<PaseoApi>> | null = null;
+    for (const { agentId, owner } of entries) {
+      const current = (next ?? pendingRef.current).get(agentId);
+      const has = current?.has(owner) === true;
+      if (has === on) continue;
+      next ??= new Map(pendingRef.current);
+      const apis = new Set(current);
+      if (on) apis.add(owner);
+      else apis.delete(owner);
+      if (apis.size > 0) next.set(agentId, apis);
+      else next.delete(agentId);
     }
-    if (!changed) return;
+    if (!next) return;
     pendingRef.current = next;
     setPendingIds(next);
   }, []);
 
-  const press = useCallback((agentId: string, scope?: ArchiveScope) => {
-    if (pendingRef.current.has(agentId)) return;
+  const press = useCallback((agentId: string, scope?: ArchiveScope, owner?: PaseoApi, stillOn?: () => boolean) => {
     const zh = latest.current.language === "zh";
+    // The daemon that runs the task, taken now: on the all-hosts board the
+    // list of its children and every archive go to that host, even if the
+    // board changes while the confirmation is open.
+    const paseo = owner ?? ownerApi(latest.current.paseo, agentId);
+    const busy = () => pendingRef.current.get(agentId)?.has(paseo) === true;
+    if (busy()) return;
     const run = () => {
-      if (pendingRef.current.has(agentId)) return;
-      setPending(agentId, true);
+      // Once confirmed: another host's task may show under the id by now, and this one is no longer the task pressed.
+      if (busy() || (stillOn && !stillOn())) return;
+      setPending(agentId, paseo, true);
       const timeoutMessage = zh ? "归档请求没有响应。" : "The archive request did not answer.";
       const progress = { detached: 0, archived: 0 };
       const request = scope
-        ? archiveScope(latest.current.paseo, agentId, scope, progress)
-        : withTimeout(Promise.resolve().then(() => latest.current.paseo.agents.ref(agentId).archive()), ARCHIVE_TIMEOUT_MS, timeoutMessage);
+        ? archiveScope(paseo, agentId, scope, progress)
+        : withTimeout(Promise.resolve().then(() => paseo.agents.ref(agentId).archive()), ARCHIVE_TIMEOUT_MS, timeoutMessage);
       void request
         .catch((error: unknown) => {
           if (!mountedRef.current) return;
@@ -1047,7 +1113,7 @@ export function useArchiveControl(options: {
           latest.current.toast.error(zh ? `归档失败：${detail}${partial}` : `Could not archive: ${detail}${partial ? ` ${partial}` : ""}`);
         })
         .finally(() => {
-          if (mountedRef.current) setPending(agentId, false);
+          if (mountedRef.current) setPending(agentId, paseo, false);
         });
     };
     if (scope !== "tree") {
@@ -1067,25 +1133,39 @@ export function useArchiveControl(options: {
     Alert.alert(title, message, [{ text: cancelLabel, style: "cancel" }, { text: confirmLabel, style: "destructive", onPress: run }]);
   }, [setPending]);
 
-  const pressMany = useCallback((cards: readonly TaskCard[]) => {
-    const seen = new Set<string>();
-    const eligible: TaskCard[] = [];
+  const pressMany = useCallback((cards: readonly TaskCard[], ownerOf?: (card: TaskCard) => PaseoApi | undefined) => {
+    const seen = new Map<string, Set<PaseoApi>>();
+    const eligible: Array<{ card: TaskCard; owner: PaseoApi }> = [];
     for (const card of cards) {
-      if (seen.has(card.id) || pendingRef.current.has(card.id) || !isArchivableDoneCard(card)) continue;
-      seen.add(card.id);
-      eligible.push(card);
+      if (!isArchivableDoneCard(card)) continue;
+      const owner = ownerOf ? ownerOf(card) : ownerApi(latest.current.paseo, card.id);
+      if (!owner) continue;
+      if (pendingRef.current.get(card.id)?.has(owner)) continue;
+      let owners = seen.get(card.id);
+      if (owners?.has(owner)) continue;
+      if (!owners) {
+        owners = new Set();
+        seen.set(card.id, owners);
+      }
+      owners.add(owner);
+      eligible.push({ card, owner });
     }
     if (eligible.length === 0) return;
-    const ids = eligible.map((card) => card.id);
-    setPendingMany(ids, true);
+    const ownerMap = new WeakMap<TaskCard, PaseoApi>();
+    const pendingEntries = eligible.map(({ card, owner }) => {
+      ownerMap.set(card, owner);
+      return { agentId: card.id, owner };
+    });
+    setPendingMany(pendingEntries, true);
     batchCountRef.current += 1;
     setBatchPending(true);
     void archiveCardsWithApi({
       paseo: latest.current.paseo,
-      cards: eligible,
+      cards: eligible.map(({ card }) => card),
       language: latest.current.language,
-      onSettled: (agentId) => {
-        if (mountedRef.current) setPending(agentId, false);
+      ownerOf: (card) => ownerMap.get(card),
+      onSettled: (agentId, owner) => {
+        if (mountedRef.current) setPending(agentId, owner, false);
       },
     }).then((result) => {
       if (!mountedRef.current || result.failed === 0) return;
@@ -1103,12 +1183,12 @@ export function useArchiveControl(options: {
     }).finally(() => {
       batchCountRef.current = Math.max(0, batchCountRef.current - 1);
       if (mountedRef.current) {
-        setPendingMany(ids, false);
+        setPendingMany(pendingEntries, false);
         if (batchCountRef.current === 0) setBatchPending(false);
       }
     });
   }, [setPending, setPendingMany]);
 
-  const pending = useCallback((agentId: string) => pendingIds.has(agentId), [pendingIds]);
+  const pending = useCallback((agentId: string, owner?: PaseoApi) => (owner ? pendingIds.get(agentId)?.has(owner) === true : pendingIds.has(agentId)), [pendingIds]);
   return useMemo(() => ({ pending, press, pressMany, batchPending }), [pending, press, pressMany, batchPending]);
 }

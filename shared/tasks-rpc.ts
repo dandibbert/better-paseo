@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, type PluginSubscriptionContract } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const errorDismissalSchema = z.object({ agentId: z.string(), error: z.string(), dismissedAt: z.number() });
@@ -51,6 +51,15 @@ export const tasksStopRpc = defineRpc({
   output: z.object({ results: z.array(tasksStopResultSchema) }),
 });
 
+const providerFailure = z.object({ id: z.string().min(1), updatedAt: z.string().min(1) });
+
+/** A provider task has no daemon attention of its own. Only acknowledge this occurrence. */
+export const tasksReadSubagentRpc = defineRpc({
+  name: "tasks.read-subagent",
+  input: providerFailure.extend({ parentAgentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/) }),
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
 /**
  * Clears the agents' attention, as opening one in Paseo does, and records
  * the read (`tasks.reads`): an unread or failed card leaves the review lane
@@ -60,7 +69,10 @@ export const tasksStopRpc = defineRpc({
  */
 export const tasksReadRpc = defineRpc({
   name: "tasks.read",
-  input: z.object({ agentIds: z.array(z.string().min(1)).min(1).max(50) }),
+  input: z.object({
+    agentIds: z.array(z.string().min(1)).min(1).max(50),
+    failures: z.array(providerFailure).optional(),
+  }).refine(input => !input.failures || input.agentIds.length === 1),
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });
 
@@ -75,7 +87,7 @@ export const tasksReadRpc = defineRpc({
 export const tasksReadsRpc = defineRpc({
   name: "tasks.reads",
   input: z.object({}),
-  output: z.object({ reads: z.array(z.object({ agentId: z.string(), readAt: z.string() })) }),
+  output: z.object({ reads: z.array(z.object({ agentId: z.string(), readAt: z.string(), failureKeys: z.array(z.string()).optional() })) }),
 });
 
 /**
@@ -241,6 +253,23 @@ export const tasksSessionTokensRpc = defineRpc({
   input: z.object({ agentId: z.string().min(1) }),
   output: z.object({ tokens: sessionTokensSchema.nullable() }),
 });
+
+const sessionTokensWatchInput = z.object({ agentId: z.string().min(1) });
+const sessionTokensWatchEvent = z.object({ tokens: sessionTokensSchema.nullable() });
+
+/**
+ * The same figure pushed while a client holds it (Paseo 0.16+ on both ends):
+ * the server sends the current figure, then each change. A client whose host
+ * refuses it polls `tasks.session-tokens` instead.
+ *
+ * A literal rather than `defineSubscription`: the host supplies
+ * `@getpaseo/plugin`, and one before 0.16 has no such export to call.
+ */
+export const tasksSessionTokensWatch: PluginSubscriptionContract<typeof sessionTokensWatchInput, typeof sessionTokensWatchEvent> = {
+  name: "tasks.session-tokens.watch",
+  input: sessionTokensWatchInput,
+  event: sessionTokensWatchEvent,
+};
 
 /**
  * The Tasks chunk an install built (`scripts/build-client.mjs`): the code the

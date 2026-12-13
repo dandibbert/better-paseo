@@ -129,6 +129,8 @@ export interface CompletedTurnFooter {
    * 0.17.5+) hangs right under it rather than under a later row of the turn.
    */
   endsTurn: boolean;
+  /** A second slot for the question. Only the mounted list knows whether it draws. */
+  trailingQuestion?: { callId: string; at: number };
 }
 
 export interface TurnFooterOptions {
@@ -205,7 +207,15 @@ export function completedTurnFooters(
     // Newer Paseo persists telemetry on the terminal assistant timeline row.
     // Older SDKs do not declare this optional field; retain compatibility.
     const telemetry = (reply as Entry & { telemetry?: TurnTelemetry }).telemetry;
+    // Codex may append the answer outside the finished turn with the original call id.
+    const tail = entries[end]!;
+    const question = tail.item;
+    const repeated = end === replyIndex + 1 && question.type === "tool_call" &&
+      question.name === "request_user_input_async" && !dropped?.(tail) &&
+      entries.slice(start, replyIndex).some(({ item }) => item.type === "tool_call" &&
+        item.name === question.name && item.callId === question.callId);
     result.push({
+      ...(repeated ? { trailingQuestion: { callId: question.callId, at: completedAt } } : {}),
       ...(turnId ? { turnId } : {}),
       ...(messageId ? { messageId } : {}),
       ...(telemetry ? { telemetry } : {}),

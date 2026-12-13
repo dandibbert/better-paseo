@@ -9,6 +9,8 @@
  * - `boundary:<words>`  a reply prefixed with the Markdown rule Codex inserts
  * - `read:<path>`    a successful read, which the standard level folds away
  * - `cmd`            a successful command, which the standard level folds away
+ * - `runcmd:<ms>`    a command that runs that long, then succeeds, so a
+ *                    test can look at the chat mid-turn (`chat-footer-work.test.ts`)
  * - `failcmd`        a failed command, whose row stays on the list
  * - `failedit:<path>` a failed edit of that file, whose row stays on the list;
  *                    edits of one file in a row merge into one row
@@ -22,6 +24,7 @@
  * - `table:<rows>`   a reply holding a Markdown table of that many rows,
  *                    between two paragraphs (`table-sticky.test.ts`)
  * - `failread:<path>` a failed read, whose row stays on the list
+ * - `question`       a Codex async question updated after the turn ends
  * - `ask`            omp's `ask` question, whose row stays on the list
  * - `todo:<done>`    a three-task todo update with that many done and the
  *                    next one started (`todo-row-gap.test.ts`)
@@ -64,6 +67,11 @@ async function prompt(input: Extract<ProviderInput, { type: "session.prompt" }>,
   emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId } });
   emit({ type: "session.turn", sessionId, turnId, state: "started" });
   emit({ type: "timeline.item", sessionId, item: { type: "user_message", id: `${turnId}-user`, text, clientMessageId } });
+  const questionId = `${turnId}-question`;
+  const question = (answer: string) => emit({ type: "timeline.item", sessionId, item: {
+    type: "tool_call", id: questionId, callId: questionId, name: "request_user_input_async", status: "completed", error: null,
+    detail: { type: "plain_text", icon: "brain", text: `Proceed?\n${answer}` },
+  } });
   let replied = false;
   let background = false;
   const timelineStart = Date.now();
@@ -86,6 +94,11 @@ async function prompt(input: Extract<ProviderInput, { type: "session.prompt" }>,
     } else if (step === "cmd") {
       emit({ type: "timeline.item", sessionId, item: { type: "tool_call", id, callId: id, name: "shell", status: "completed", error: null,
         detail: { type: "shell", command: "npm test", output: "ok", exitCode: 0 } } });
+    } else if (step.startsWith("runcmd:")) {
+      const call = { type: "tool_call" as const, id, callId: id, name: "shell", error: null };
+      emit({ type: "timeline.item", sessionId, item: { ...call, status: "running", detail: { type: "shell", command: "npx vitest run", output: "" } } });
+      await new Promise((resolve) => setTimeout(resolve, Number(step.slice(7))));
+      emit({ type: "timeline.item", sessionId, item: { ...call, status: "completed", detail: { type: "shell", command: "npx vitest run", output: "ok", exitCode: 0 } } });
     } else if (step.startsWith("table:")) {
       replied = true;
       emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id, text: tableReply(Number(step.slice(6))) } });
@@ -107,6 +120,8 @@ async function prompt(input: Extract<ProviderInput, { type: "session.prompt" }>,
     } else if (step.startsWith("failread:")) {
       emit({ type: "timeline.item", sessionId, item: { type: "tool_call", id, callId: id, name: "read", status: "failed", error: "not found",
         detail: { type: "read", filePath: step.slice(9) } } });
+    } else if (step === "question") {
+      question("Yes, No");
     } else if (step === "ask") {
       emit({ type: "timeline.item", sessionId, item: { type: "tool_call", id, callId: id, name: "ask", status: "completed", error: null,
         detail: { type: "plain_text", label: "1. Which layer?", text: "1. Which layer?\nThe queue\n\n2. And downloads?\nLeave them" } } });
@@ -123,6 +138,10 @@ async function prompt(input: Extract<ProviderInput, { type: "session.prompt" }>,
   }
   if (!replied) emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: `${turnId}-reply`, text: "done" } });
   emit({ type: "session.turn", sessionId, turnId, state: "completed" });
+  if (steps.includes("question")) {
+    // The answer arrives outside the finished turn, before the next prompt.
+    question("Yes");
+  }
   if (!background) return;
   const runId = `${turnId}-bg`;
   emit({ type: "session.turn", sessionId, turnId: runId, state: "started" });
