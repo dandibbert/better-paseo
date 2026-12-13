@@ -65,6 +65,20 @@ describe("agent row grammar", () => {
       subAgentType: "explore", description: "Map the store", log: "", actions: [{ index: 0, toolName: "Grep" }] } }));
     expect(summary).toMatchObject({ verb: "Running subtask", target: "Map the store", meta: ["Explore · 1 action"] });
   });
+
+  it("omits the subtask type from meta when target falls back to the same type label", () => {
+    const idle = summarizeTool(classifyTool({ name: "Task", status: "completed", detail: { type: "sub_agent",
+      subAgentType: "Sub-agent", description: "", log: "", actions: [] } }));
+    expect(idle).toMatchObject({ verb: "Subtask", target: "Sub-agent", meta: [] });
+
+    const active = summarizeTool(classifyTool({ name: "Task", status: "running", detail: { type: "sub_agent",
+      subAgentType: "explore", description: "   ", log: "", actions: [{ index: 0, toolName: "Grep" }] } }));
+    expect(active).toMatchObject({ verb: "Running subtask", target: "explore", meta: ["1 action"] });
+
+    const failed = summarizeTool(classifyTool({ name: "Task", status: "failed", error: "Timed out", detail: { type: "sub_agent",
+      subAgentType: "Sub-agent", description: "", log: "", actions: [] } }));
+    expect(failed).toMatchObject({ verb: "Subtask failed", target: "Sub-agent", meta: ["Timed out"], tone: "danger" });
+  });
 });
 
 describe("agent identity helpers", () => {
