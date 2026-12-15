@@ -30,7 +30,9 @@ const look = {
 } as PageLook;
 
 const logos: Record<string, string> = {
-  "editor:system": "data:image/png;base64,system",
+  "editor:system": "data:image/png;base64,old",
+  "editor:system-grid": "data:image/png;base64,grid",
+  "editor:system-file": "data:image/png;base64,file",
   "editor:cursor": "data:image/png;base64,cursor",
   "editor:vscode": "data:image/png;base64,vscode",
   "editor:zed": "data:image/png;base64,zed",
@@ -83,7 +85,7 @@ describe("file open choices", () => {
     expect(choices.map((node) => node.props.accessibilityLabel)).toEqual(["System app", "Cursor", "VS Code", "Zed", "Sublime Text"]);
     expect(choices.map((node) => node.props.accessibilityState.checked)).toEqual([false, false, false, true, false]);
     expect(choices.map((node) => node.findByType("Image" as React.ElementType).props.source.uri)).toEqual([
-      logos["editor:system"],
+      logos["editor:system-file"],
       logos["editor:cursor"],
       logos["editor:vscode"],
       logos["editor:zed"],
@@ -141,4 +143,15 @@ describe("file open choices", () => {
     expect(box.width).toBeLessThan(400);
     act(() => renderer.unmount());
   });
+});
+
+it("shows and selects the available terminal editors", () => {
+  const { renderer, onChange } = render("vim", true, ["vim", "nvim"]);
+  expect(button(renderer).props.accessibilityValue.text).toBe("Vim");
+  open(renderer);
+  const choices = radios(renderer);
+  expect(choices.map((node) => node.props.accessibilityLabel)).toEqual(["System app", "Vim", "Neovim"]);
+  act(() => choices[2]!.props.onPress());
+  expect(onChange).toHaveBeenCalledWith("nvim");
+  act(() => renderer.unmount());
 });

@@ -146,6 +146,89 @@ interface AgentTimeline {
 // A streamed result replaces its ToolCallView, so earlier views can keep their score.
 const toolProgress = new WeakMap<ToolCallView, [number, number]>();
 
+let progressListener: (() => void) | null = null;
+
+/** Test-only observer for uncached `callProgress` evaluations. */
+export function setCallProgressListenerForTests(listener: (() => void) | null): void {
+  progressListener = listener;
+}
+
+/**
+ * Iterative `O(#unique_nodes + #edges)` payload richness scorer:
+ * - Never copies or escapes large strings (unlike `JSON.stringify`, which allocates 140 KB+ strings per split call).
+ * - Iterative explicit stack prevents JS call-stack overflow on arbitrarily deep single chains.
+ * - Permanent `visited` set per evaluation prevents exponential blowup on shared-reference DAGs and cycles without truncating large arrays/objects.
+ * - Numeric formatted digit length ensures numeric growth (e.g. `durationMs` 9 -> 1000) increases the score.
+ */
+export function valueRichness(value: unknown): number {
+  // Purely monotonic structural richness:
+  // - `null` / `undefined` score `0` (unfilled placeholders), strictly below any concrete scalar (`>= 2` for strings,
+  //   `>= 4` for numbers `3 + String(n).length` and booleans `4`/`5`).
+  // - Every string scores `2 + s.length`, strictly increasing by `+1` for EVERY streamed character on ALL objects
+  //   (regardless of field names or record shape!), while `status: "running" -> "failed"` (-1 char) paired with
+  //   `exitCode: null -> 1` (`0 -> +4`) still strictly increases by `+3`!
+  if (value === null) return 0;
+  if (value === undefined) return 0;
+  if (typeof value === "string") return 2 + value.length;
+  if (typeof value === "number") return 3 + String(value).length;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (typeof value !== "object") return 2;
+
+  const visited = new Set<object>();
+  const stack: unknown[] = [value];
+  let total = 0;
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+
+    if (current === null || current === undefined) {
+      continue;
+    }
+    if (current === undefined) continue;
+    if (typeof current === "string") {
+      total += 2 + current.length;
+      continue;
+    }
+    if (typeof current === "number") {
+      total += 3 + String(current).length;
+      continue;
+    }
+    if (typeof current === "boolean") {
+      total += current ? 4 : 5;
+      continue;
+    }
+    if (typeof current !== "object") {
+      total += 2;
+      continue;
+    }
+    if (visited.has(current)) {
+      total += 1;
+      continue;
+    }
+    visited.add(current);
+    total += 2;
+    if (Array.isArray(current)) {
+      total += current.length;
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        stack.push(current[i]);
+      }
+    } else {
+      const record = current as Record<string, unknown>;
+      const keys = Object.keys(record);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i]!;
+        const v = record[key];
+        if (v !== undefined) {
+          total += 3 + key.length;
+          stack.push(v);
+        }
+      }
+    }
+  }
+  return total;
+}
+
+
 /**
  * Settled before running, then the more the call has to say. A call only
  * gains: a status settles, a detail fills in, output grows.
@@ -153,7 +236,8 @@ const toolProgress = new WeakMap<ToolCallView, [number, number]>();
 function callProgress(tool: ToolCallView): [number, number] {
   let progress = toolProgress.get(tool);
   if (!progress) {
-    progress = [tool.status === "running" ? 0 : 1, JSON.stringify(tool).length];
+    progressListener?.();
+    progress = [tool.status === "running" ? 0 : 1, valueRichness(tool)];
     toolProgress.set(tool, progress);
   }
   return progress;

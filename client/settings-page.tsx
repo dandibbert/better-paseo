@@ -727,6 +727,7 @@ function AgentVersionRow({ entry, look }: { entry: AgentUpdate; look: PageLook }
   const executable = entry.server ? t.agentOpenCodeServer : entry.executable ? tildePath(entry.executable, home) : t.agentUnknownExecutable;
   let source = t.agentLatestSource;
   if (entry.releaseSource === "antigravity") source = t.agentAntigravitySource;
+  if (entry.releaseSource === "claude") source = t.agentClaudeSource;
   if (entry.releasePackage) source = entry.status === "reference" ? t.agentReferencePackage(entry.releasePackage) : t.agentLatestPackage(entry.releasePackage);
   return <View testID={`agent-version-${entry.provider}`} style={{ borderTopWidth: 1, borderTopColor: tokens.v2.border }}>
     <Pressable
@@ -740,7 +741,7 @@ function AgentVersionRow({ entry, look }: { entry: AgentUpdate; look: PageLook }
       style={({ pressed }) => [styles.agentSummary, { paddingVertical: compact ? 11 : 14, backgroundColor: pressed ? tokens.v2.surface2 : "transparent" }]}
     >
       <View accessible={false} style={styles.agentLogo}>
-        <ProviderLogo provider={entry.provider} size={compact ? 24 : 26} color={brand.monochrome ? tokens.foreground : undefined} />
+        <ProviderLogo byId provider={entry.provider} size={compact ? 24 : 26} color={brand.monochrome ? tokens.foreground : undefined} />
       </View>
       <View style={styles.agentIdentity}>
         <View style={styles.agentNameLine}>
@@ -1216,19 +1217,6 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
           first
           control={<FooterMetricControl value={preferences.footerMetric} look={look} />}
           disabled={!preferences.assistantMarkdown}
-        />
-        <SettingRow
-          title={t.bubbleTitle}
-          description={t.bubbleDescription}
-          control={
-            <Toggle
-              value={preferences.enhancedUserBubble}
-              onChange={(enhancedUserBubble) => updateEnhancerPreferences({ enhancedUserBubble })}
-              label={t.bubbleTitle}
-              look={look}
-            />
-          }
-          look={look}
         />
         <SettingRow
           title={t.markdownTitle}

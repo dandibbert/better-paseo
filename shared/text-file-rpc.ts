@@ -46,15 +46,26 @@ export function isMarkdownPath(path: string): boolean {
   return extension !== null && MARKDOWN_EXTENSIONS.has(extension);
 }
 
-export const TEXT_FILE_ERROR_KINDS = ["no_path", "not_local", "unsupported", "missing", "not_file", "too_large", "binary", "read_failed"] as const;
+export function isPdfPath(path: string): boolean {
+  if (!path || isNetworkOrDevicePath(path) || /[\\/]$/.test(path)) return false;
+  return extensionOf(path) === "pdf";
+}
+
+export function isSvgPath(path: string): boolean {
+  if (!path || isNetworkOrDevicePath(path) || /[\\/]$/.test(path)) return false;
+  return extensionOf(path) === "svg";
+}
+
+export const TEXT_FILE_ERROR_KINDS = ["no_path", "not_local", "unsupported", "missing", "ambiguous", "not_file", "too_large", "binary", "read_failed"] as const;
 export type TextFileErrorKind = (typeof TEXT_FILE_ERROR_KINDS)[number];
 
 /**
  * Reads a text file so a link in a reply can open it in the details panel.
  *
- * The daemon resolves the path against the agent's directory. A link to
- * specific lines can open in Paseo's file panel when both the requested
- * path and its symlink target are in the chat's workspace.
+ * The daemon resolves the path against the agent's directory (including a
+ * unique suffix match inside the workspace). A file can open in Paseo's
+ * workspace file panel when both the requested path and its symlink target
+ * are in the chat's workspace.
  *
  * `text` is null whenever the file cannot be shown: missing, a folder, too
  * large, or not UTF-8 text. `errorKind` says which, `error` keeps the detail.
@@ -66,12 +77,39 @@ export const textFileRpc = defineRpc({
     cwd: z.string(),
     path: z.string(),
     workspaceDirectory: z.string().optional(),
+    /** Skip reading body bytes when the resolved path lives inside `workspaceDirectory`. */
+    skipContentInWorkspace: z.boolean().optional(),
   }),
   output: z.object({
     /** The absolute path read, when the path resolved. */
     path: z.string().nullable(),
     inWorkspace: z.boolean().optional(),
     text: z.string().nullable(),
+    bytes: z.number().nullable(),
+    error: z.string().nullable(),
+    errorKind: z.enum(TEXT_FILE_ERROR_KINDS).optional(),
+  }),
+});
+
+/**
+ * Reads a PDF document so a link outside the workspace (or on hosts without
+ * `useWorkspaceLayout`) can preview in the details panel via `DocumentFrame`.
+ */
+export const pdfFileRpc = defineRpc({
+  name: "file.pdf",
+  input: z.object({
+    cwd: z.string(),
+    path: z.string(),
+    workspaceDirectory: z.string().optional(),
+    /** Skip reading PDF bytes when the resolved path lives inside `workspaceDirectory`. */
+    skipContentInWorkspace: z.boolean().optional(),
+    /** Never read PDF body bytes (used on clients that can only open workspace PDFs via layout). */
+    metadataOnly: z.boolean().optional(),
+  }),
+  output: z.object({
+    path: z.string().nullable(),
+    inWorkspace: z.boolean().optional(),
+    base64: z.string().nullable(),
     bytes: z.number().nullable(),
     error: z.string().nullable(),
     errorKind: z.enum(TEXT_FILE_ERROR_KINDS).optional(),

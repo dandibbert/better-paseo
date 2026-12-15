@@ -116,6 +116,35 @@ describe("sidebar overview", () => {
       }
     }
   });
+
+  it.each([
+    ["zh", 180, 1],
+    ["en", 180, 1],
+    ["zh", 200, 1.5],
+    ["en", 200, 1.5],
+  ] as const)("keeps the header total and subtask icon switch on one line (%s, width=%i, scale=%f)", async (language, width, textScale) => {
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SidebarOverview, {
+        theme: THEME, language, compact: false, hideSubtasks: true, hiddenSubtasks: 78,
+        counts: { needs_input: 1, running: 6, review: 76, done: 17, archived: 58 },
+        onOpen: vi.fn(), onToggle: vi.fn(),
+      }));
+    });
+    const host = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    const frames = await settleHostLayout(() => host("sidebar-overview"), { width, textScale, wrapText: true });
+    const card = frames.get(host("sidebar-overview"))!;
+    const total = frames.get(host("sidebar-overview-total"))!;
+    const toggle = frames.get(host("sidebar-overview-subtasks"))!;
+    const fill = frames.get(host("sidebar-overview-subtasks-fill"))!;
+    const archived = frames.get(host("sidebar-overview-archived"))!;
+    const totalCenter = total.top + total.height / 2;
+    const toggleCenter = toggle.top + toggle.height / 2;
+    expect(Math.abs(totalCenter - toggleCenter)).toBeLessThanOrEqual(2);
+    expect(toggle.left).toBeGreaterThanOrEqual(total.left + total.width);
+    expect(fill.left + fill.width).toBeCloseTo(archived.left + archived.width, 0);
+    expect(card.left + card.width - (fill.left + fill.width)).toBeCloseTo(13, 0);
+    expect(host("sidebar-overview-subtasks-count").children).toEqual(["78"]);
+  });
 });
 
 const NOW = Date.parse("2026-10-20T09:00:00.000Z");

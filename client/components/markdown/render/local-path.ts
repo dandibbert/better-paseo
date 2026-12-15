@@ -8,6 +8,7 @@ import { lexBlock } from "../lex";
 /** Resolve a Markdown destination without stripping characters that may belong to its filename. */
 export function resolveLocalLink(path: string, cwd?: string): string {
   if (path === "~" || path.startsWith("~/")) return path;
+  if (cwd && /^[A-Za-z]:[\\/]/.test(cwd) && /^\/[A-Za-z]:[\\/]/.test(path)) return normalizePath(path.slice(1));
   if (!cwd || /^(?:[\\/]|[A-Za-z]:[\\/])/.test(path)) return normalizePath(path);
   return normalizePath(`${cwd}/${path}`);
 }
@@ -104,6 +105,11 @@ export function splitLocalImages(tokens: readonly Token[] | undefined): Paragrap
   return parts;
 }
 
+export function cellImagePath(cell: Tokens.TableCell) {
+  const token = cell.tokens[0];
+  return cell.tokens.length === 1 && token?.type === "image" ? localImagePath(token.href) : null;
+}
+
 const NO_IMAGES: readonly string[] = [];
 
 /** The file images the reply renders, in Markdown order. */
@@ -115,6 +121,15 @@ export function replyImagePaths(text: string, codexDirectives: boolean): readonl
       if (token.type === "paragraph") {
         for (const part of splitLocalImages((token as Tokens.Paragraph).tokens)) {
           if (part.kind === "image") paths.add(part.path);
+        }
+      }
+      if (token.type === "table") {
+        const table = token as Tokens.Table;
+        for (const row of [table.header, ...table.rows]) {
+          for (const cell of row) {
+            const path = cellImagePath(cell);
+            if (path) paths.add(path);
+          }
         }
       }
       if (token.type === "blockquote") visit((token as Tokens.Blockquote).tokens);

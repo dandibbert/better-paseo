@@ -90,6 +90,32 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
         expect(await bar.boundingBox()).toEqual(originalBar);
         expect(await bar.getByTestId("detail-bar-read").isVisible()).toBe(true);
         expect(await page.getByTestId("detail-chat-tab").count()).toBe(0);
+        const pageBox = (await page.getByTestId("detail-chat-page").boundingBox())!;
+        const replyBox = (await chat.getByText(/Export ready/).nth(1).boundingBox())!;
+        const promptBox = await chat.evaluate((root) => {
+          const text = Array.from(root.querySelectorAll("div, span"))
+            .find((node) => node.childElementCount === 0 && node.textContent?.includes("translation-test-echo Export ready"));
+          let bubble: HTMLElement | null = text instanceof HTMLElement ? text : text?.parentElement ?? null;
+          while (bubble && getComputedStyle(bubble).backgroundColor === "rgba(0, 0, 0, 0)") bubble = bubble.parentElement;
+          const rect = bubble?.getBoundingClientRect();
+          return rect ? { x: rect.x, width: rect.width } : null;
+        });
+        expect(replyBox.x - pageBox.x).toBeCloseTo(12, 0);
+        expect(promptBox).not.toBeNull();
+        expect(pageBox.x + pageBox.width - (promptBox!.x + promptBox!.width)).toBeCloseTo(16, 0);
+        expect(await page.getByTestId("detail-chat-page").evaluate((node) => getComputedStyle(node).backgroundColor)).toBe("rgba(0, 0, 0, 0)");
+      } else {
+        const pageBox = (await page.getByTestId("detail-chat-page").boundingBox())!;
+        const promptBox = await chat.evaluate((root) => {
+          const text = Array.from(root.querySelectorAll("div, span"))
+            .find((node) => node.childElementCount === 0 && node.textContent?.includes("Indexing"));
+          let bubble: HTMLElement | null = text instanceof HTMLElement ? text : text?.parentElement ?? null;
+          while (bubble && getComputedStyle(bubble).backgroundColor === "rgba(0, 0, 0, 0)") bubble = bubble.parentElement;
+          const rect = bubble?.getBoundingClientRect();
+          return rect ? { x: rect.x, width: rect.width } : null;
+        });
+        expect(promptBox).not.toBeNull();
+        expect(pageBox.x + pageBox.width - (promptBox!.x + promptBox!.width)).toBeCloseTo(16, 0);
       }
       await capture("preview");
       const visibility = (hidden: boolean) => page.evaluate((hide) => {
@@ -233,6 +259,13 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
           await page.getByTestId("detail-title").filter({ hasText: "Long history" }).waitFor({ timeout: 8000 });
         };
         await tab.waitFor({ timeout: 10000 });
+        const tabGutters = await page.getByTestId("agent-chat-scroll").filter({ visible: true }).first()
+          .evaluate((node) => {
+            const style = getComputedStyle(node.firstElementChild!);
+            return [Number.parseFloat(style.paddingLeft), Number.parseFloat(style.paddingRight)];
+          });
+        expect(tabGutters[0]).toBeGreaterThanOrEqual(16);
+        expect(tabGutters[1]).toBeGreaterThanOrEqual(16);
         await returnToDetails();
         await button.hover();
         await page.getByTestId("board-tip").getByText("Already open", { exact: true }).waitFor({ timeout: 3000 });
@@ -255,6 +288,36 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
     }
   }, 240_000);
 
+  it("keeps Todo titles clear of the sidebar preview scrollbar", async () => {
+    const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 1490, height: 900 });
+    const client = await connect(daemon.host);
+    try {
+      const agent = await client.api.agents.create({ config: { provider: "bp-footer/footer" }, cwd,
+        title: "Preview checklist", prompt: "table:40 wait:20 todo:1 wait:20 reply:ready" });
+      await page.getByText(/^Skip setup$/).click({ timeout: 10_000 }).catch(() => {});
+      await allowPlugin(page, 60_000);
+      await page.evaluate(() => {
+        const settings = JSON.parse(localStorage.getItem("@paseo:app-settings") ?? "{}");
+        localStorage.setItem("@paseo:app-settings", JSON.stringify({ ...settings, chatDisplay: "full" }));
+      });
+      await page.goto(`${web.url}/h/${serverId}/plugin/better-paseo/surface/tasks`);
+      await allowPlugin(page, 10_000);
+      await page.getByTestId(`task-card-${agent.id}`).getByTestId("task-card-title").click({ timeout: 15000 });
+      await page.getByTestId("detail-chat-open").click({ timeout: 10000 });
+      const scroll = page.getByTestId("detail-chat").getByTestId("agent-chat-scroll");
+      const title = scroll.getByText("2. Build the queue", { exact: true });
+      await title.waitFor({ timeout: 15_000 });
+      await expect.poll(() => scroll.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
+      const bounds = (await scroll.boundingBox())!;
+      const row = (await title.boundingBox())!;
+      expect(bounds.x + bounds.width - row.x - row.width).toBeCloseTo(16, 0);
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+      await page.close();
+    }
+  }, 120_000);
+
   it("shows work in the preview after leaving the same running agent's tab", async () => {
     const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 1490, height: 900 });
     const client = await connect(daemon.host);
@@ -276,6 +339,68 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       await chat.getByTestId("work-filter:file").click({ timeout: 5000 });
       await expect.poll(() => steps.getByTestId("work-step-cell").filter({ visible: true }).count()).toBe(2);
       if (process.env.BP_WEB_HOST_DEBUG) await page.screenshot({ path: path.join(process.env.BP_WEB_HOST_DEBUG, "preview-work.png") });
+      const panel = chat.getByTestId("details-floating");
+      const handle = chat.getByTestId("details-handle");
+      const top = async () => Math.round((await panel.boundingBox())!.y);
+      const limit = () => chat.getByTestId("agent-chat-scroll")
+        .evaluate((node) => Math.ceil(node.getBoundingClientRect().top) + 12);
+      const drag = async (dy: number) => {
+        const box = (await handle.boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x, y + dy, { steps: 12 });
+        await page.mouse.up();
+      };
+      const capture = async (name: string) => {
+        if (process.env.BP_WEB_HOST_DEBUG) await page.screenshot({ path: path.join(process.env.BP_WEB_HOST_DEBUG, `handle-${name}.png`) });
+      };
+      const initial = await top();
+      await handle.click();
+      await page.waitForTimeout(400);
+      await capture("full");
+      const full = await top();
+      await handle.click();
+      await expect.poll(top).toBe(initial);
+      await drag(-85);
+      await page.waitForTimeout(400);
+      await capture("drag");
+      const dragged = await top();
+      expect(full).toBe(await limit());
+      expect(dragged).toBe(initial - 85);
+      await handle.click();
+      await expect.poll(top).toBe(await limit());
+      await handle.click();
+      await expect.poll(top).toBe(dragged);
+      // Click at the release point without moving the mouse or waiting for a timer.
+      await drag(40);
+      await page.mouse.down();
+      await page.mouse.up();
+      await expect.poll(top).toBe(await limit());
+      await handle.click();
+      await expect.poll(top).toBe(dragged + 40);
+      // A fast release can be farther up than the last delivered pointermove.
+      const box = (await handle.boundingBox())!;
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      const session = await page.context().newCDPSession(page);
+      const mouse = (type: "mousePressed" | "mouseMoved" | "mouseReleased", offset: number) =>
+        session.send("Input.dispatchMouseEvent", { type, x, y: y - offset, button: "left",
+          buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+      await mouse("mousePressed", 0);
+      await mouse("mouseMoved", 40);
+      await mouse("mouseReleased", 80);
+      await session.detach();
+      await expect.poll(top).toBe(dragged - 40);
+      await page.mouse.click(x, y - 80);
+      await expect.poll(top).toBe(await limit());
+      await handle.click();
+      await expect.poll(top).toBe(dragged - 40);
+      await drag(-450);
+      await expect.poll(top).toBe(await limit());
+      await page.setViewportSize({ width: 1490, height: 780 });
+      await expect.poll(top).toBe(await limit());
       expect(errors).toEqual([]);
     } finally {
       await client.close();

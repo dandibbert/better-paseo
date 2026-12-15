@@ -7,7 +7,9 @@ import type { RenderContext } from "./context";
 import { FadeIn } from "../../../ui/fade-in";
 import { codeSurface } from "../../host-font-escape";
 import { codeLanguage, fenceClosed, isTextFence } from "./text";
+import { FeishuDecisionCard, parseFeishuDecision } from "./feishu-decision";
 import { MarkdownCodePreview } from "./code-preview";
+import { HtmlCodePreview, isHtmlOrSvgFence, MermaidDiagramBlock } from "./html-code-preview";
 import { selectionColorProps } from "../../text-selection";
 import { isShellCodeLanguage } from "../../../composer-prefill";
 
@@ -64,12 +66,22 @@ export function CodeBlock({
       ? () => context.onRunInTerminal!(token.text)
       : undefined;
 
+  if (context.replyGutter !== undefined) {
+    const decision = parseFeishuDecision(token);
+    if (decision) return <FeishuDecisionCard decision={decision} source={token.text} context={context} />;
+  }
+
   // A block the reader unfolded fades in like any expanded body (plan §3.7).
   const Frame = collapseCode && variant === "compact" ? FadeIn : View;
   return (
     <Frame style={styles.codeBlock}>
-      {(lang.toLowerCase() === "mermaid" || (lang.toLowerCase() === "math" && token.text.trim() !== "")) && closed ? (
+      {lang.toLowerCase() === "mermaid" && closed ? (
+        <MermaidDiagramBlock raw={token.raw} code={token.text} context={context} />
+      ) : lang.toLowerCase() === "math" && token.text.trim() !== "" && closed ? (
         <Markdown>{token.raw}</Markdown>
+      ) : isHtmlOrSvgFence(lang) ? (
+        <HtmlCodePreview code={token.text} language={language} context={context} closed={closed}
+          showLineNumbers={metrics.codeLineNumbersFrom > 0 && lines >= metrics.codeLineNumbersFrom} />
       ) : isTextFence(lang) ? (
         <MarkdownCodePreview code={token.text} language={language} context={context} closed={closed}
           showLineNumbers={metrics.codeLineNumbersFrom > 0 && lines >= metrics.codeLineNumbersFrom} />

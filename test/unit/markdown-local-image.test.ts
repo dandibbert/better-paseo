@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { Tokens } from "../../client/vendor/marked";
 import { lexBlock } from "../../client/components/markdown/lex";
 import { isImagePath } from "../../client/image-file";
-import { localImagePath, localPath, resolveLocalLink, splitLocalImages } from "../../client/components/markdown/render/local-path";
+import { replyImagePaths, localImagePath, localPath, resolveLocalLink, splitLocalImages } from "../../client/components/markdown/render/local-path";
 
 function paragraphTokens(markdown: string) {
   const [block] = lexBlock(markdown);
@@ -133,4 +133,15 @@ describe("isImagePath", () => {
     expect(isImagePath("\\??\\UNC\\server\\share\\a.png")).toBe(false);
     expect(isImagePath("/??/UNC/server/share/a.png")).toBe(false);
   });
+});
+
+it("includes image-only table cells in gallery order and leaves mixed cells as links", () => {
+  const table = "| A | B |\n|---|---|\n| ![A](~/a.png) | ![B](~/b.png) |\n| see ![C](~/c.png) | text |";
+  expect(replyImagePaths(table, true)).toEqual(["~/a.png", "~/b.png"]);
+});
+
+it("normalizes slash-prefixed drive links only for Windows workspaces", () => {
+  expect(resolveLocalLink("/D:/demo/report.html", "C:\\work")).toBe("D:/demo/report.html");
+  expect(resolveLocalLink("/D:/demo/report.html", "/repo")).toBe("/D:/demo/report.html");
+  expect(resolveLocalLink("/D:/demo/report.html", "C:/work")).toBe("D:/demo/report.html");
 });

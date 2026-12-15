@@ -274,6 +274,8 @@ const web = {
   glides: [] as number[],
   row: 0,
   pane: null as { left: number; right: number; contentRight: number } | null,
+  preview: false,
+  handle: new EventTarget(),
   reserveHost: false,
   timelinePadding: "16px",
   /** Each node's inline `-webkit-app-region`, by test ID. */
@@ -291,6 +293,7 @@ const fakeDocument = {
   querySelectorAll: () => web.openPreviews,
 };
 function fakeElement(testID?: string): unknown {
+  if (testID === "details-handle") return Object.assign(web.handle, { setPointerCapture() {} });
   const view = {
     addEventListener: (type: string, listener: (event: unknown) => void) => {
       if (type === "keydown") web.keydown.push(listener);
@@ -331,6 +334,7 @@ function fakeElement(testID?: string): unknown {
   content.ownerDocument = doc;
   return {
     setAttribute() {}, ownerDocument: doc,
+    closest: (selector: string) => web.preview && selector === '[data-testid="detail-chat"]' ? column : null,
     get parentElement() {
       if (testID !== "details-pane-probe") return null;
       if (nativeViewport.current) {
@@ -355,6 +359,7 @@ function fakeElement(testID?: string): unknown {
       },
     },
     showPopover() {}, hidePopover() {}, getClientRects: () => (web.hidden ? [] : [1]), contains: () => false,
+    ...(testID === "details-floating" ? { getBoundingClientRect: () => ({ height: 220 }) } : {}),
     querySelector: () => null, addEventListener() {}, removeEventListener() {},
     measureInWindow: (done: (...box: number[]) => void) => testID === "details-pane-probe"
       ? done(nativePane.current?.left ?? 0, 300, nativePane.current?.width ?? screen.width, 0) : done(0, 300, 390, 28),
@@ -475,6 +480,8 @@ beforeEach(() => {
   web.openPreviews = [];
   web.hidden = false;
   web.pane = null;
+  web.preview = false;
+  web.handle = new EventTarget();
   web.reserveHost = false;
   web.timelinePadding = "16px";
   web.appRegion.clear();
@@ -661,6 +668,48 @@ describe("form", () => {
     await act(async () => fake.api.open(AGENT, "a"));
     expect(byTestId(renderer, "details-floating")).not.toBeNull();
     expect(web.timelinePadding).toBe("16px");
+  });
+
+  it.each([true, false])("limits desktop maximization to the scroll viewport only in the card preview (preview=%s)", async (preview) => {
+    webDesktop();
+    resetSafeInsets({ top: 0, bottom: 0 });
+    web.preview = preview;
+    web.pane = { left: 1080, right: 1440, contentRight: 1440 };
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "a"));
+    layOut(renderer, "details-floating", 220);
+    act(() => byTestId(renderer, "details-handle")!.props.onPress());
+    const height = value(flat(byTestId(renderer, "details-floating")!.props.style).height);
+    expect(screen.height - 12 - Number(height)).toBe(preview ? 112 : 24);
+  });
+
+  it.each([420, 460])("uses the release position after a move to %i and accepts the next click before timers run", async (lastY) => {
+    webDesktop();
+    web.preview = true;
+    web.pane = { left: 1080, right: 1440, contentRight: 1440 };
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "a"));
+    layOut(renderer, "details-floating", 220);
+    vi.useFakeTimers();
+    const pointer = (type: string, clientY: number) => {
+      web.handle.dispatchEvent(Object.assign(new Event(type), { pointerType: "mouse", button: 0, pointerId: 1, clientY }));
+    };
+    const press = () => byTestId(renderer, "details-handle")!.props.onPress();
+    act(() => {
+      pointer("pointerdown", 500);
+      pointer("pointermove", lastY);
+      pointer("pointerup", 420);
+      pointer("lostpointercapture", 420);
+      press();
+    });
+    expect(value(flat(byTestId(renderer, "details-floating")!.props.style).height)).toBe(300);
+    act(() => {
+      pointer("pointerdown", 420);
+      pointer("pointerup", 420);
+      pointer("lostpointercapture", 420);
+      press();
+    });
+    expect(fake.api.setDetent).toHaveBeenLastCalledWith(AGENT, "full");
   });
 
   it("keeps the floating form without reserving the timeline when the desktop pane is too narrow", async () => {

@@ -7,7 +7,6 @@ import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
 import { removeEmbeddedFonts, setEmbeddedFontLoader } from "./client/components/embed-fonts";
 import { installChatFind } from "./client/components/chat-find";
 import { installPointerFocusRing } from "./client/components/focus-ring";
-import { extractPromptImages } from "./client/prompt-images";
 import { getEnhancerPreferences } from "./client/preferences";
 import { followPreference } from "./client/state/follow-preference";
 import { readPreferencesAtStartup, watchPreferenceChanges } from "./client/state/preference-sync-slot";
@@ -31,6 +30,7 @@ import { contributeTasks } from "./client/tasks/contribute";
 import { NativeTurnFooterItem, type NativeTurnFooterItemProps } from "./client/components/native-turn-footer";
 import { setNativeTurnFooterActive } from "./client/state/native-turn-footer";
 import { setComposersGetter, type RuntimeComposersGetter } from "./client/composer-prefill";
+import { registerPdfFilePanel } from "./client/details/host-frames";
 import {
   LiveToolCallRenderer,
   LiveReasoningRenderer,
@@ -231,44 +231,7 @@ export default function contribute(client: PluginClientContext) {
     Component: LiveTodoRenderer,
   });
 
-  // Registered again when the preference changes, so prompts already
-  // projected follow it (see `followPreference`).
-  const removeUserTransformer = followPreference("enhancedUserBubble", () =>
-    addChatTransformer({
-      id: "omp-enhanced-user-message",
-      query: { itemType: "user_message" },
-      transform({ item }) {
-        if (item.type !== "user_message") return undefined;
-        // The host strips images while mapping the stream item, so an enhanced
-        // bubble would silently swallow a pasted screenshot. The preference lets
-        // the reader trade the bubble for the host's image previews.
-        if (!getEnhancerPreferences().enhancedUserBubble) return undefined;
-        const images = extractPromptImages(item);
-        // Replacing the item drops whatever this renderer does not carry, so a
-        // message with an attachment it cannot show is left to the host.
-        if (images.hasUnrenderable) return undefined;
-        // Both message ids ride along so the renderer can mark the card with
-        // the id the chat outline scrolls to (see `prompt-anchor.ts`).
-        // Replacing the item leaves the outline nothing to find otherwise.
-        return {
-          items: [
-            {
-              type: "plugin" as const,
-              kind: "omp-user-message",
-              version: 1,
-              data: toJsonValue({
-                text: item.text,
-                ...(images.uris.length > 0 ? { images: images.uris } : {}),
-                ...(item.messageId ? { messageId: item.messageId } : {}),
-                ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
-              }),
-            },
-          ],
-        };
-      },
-    }),
-  );
-
+  // Render previously projected rows only. New prompts stay with Paseo.
   const removeUserRenderer = client.addTimelineRenderer({
     kind: "omp-user-message",
     version: 1,
@@ -363,6 +326,8 @@ export default function contribute(client: PluginClientContext) {
   // The Tasks board: a screen, its sidebar entry and a Command Center item;
   // its options are the Tasks half of the settings page (docs/tasks-board.md).
   const removeTasks = contributeTasks(client);
+  // Paseo 0.21+: DocumentFrame PDF preview panel for workspace .pdf files.
+  const removePdfFilePanel = registerPdfFilePanel(client);
 
   // Bench builds send this load's timing marks to the daemon machine.
   const stopLoadTrace = scheduleLoadTraceDump(client);
@@ -372,6 +337,7 @@ export default function contribute(client: PluginClientContext) {
     stopLoadTrace();
     stopPreferenceRead();
     stopPreferenceWatch();
+    removePdfFilePanel?.();
     removeTasks();
     removeSettings();
     removeUpdateIndicator?.();
@@ -392,7 +358,6 @@ export default function contribute(client: PluginClientContext) {
     removeReasoningRenderer();
     removeTodoTransformer();
     removeTodoRenderer();
-    removeUserTransformer();
     removeUserRenderer();
     removeAssistantTransformer();
     removeAssistantRenderer();

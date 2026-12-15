@@ -17,11 +17,12 @@ import { PREFERENCES_SETTINGS, type FileOpenApp } from "./shared/preferences-set
 import { homeDirectoryRpc, isHtmlPath, installedEditorsRpc, MISSING_PREFIX, revealPathRpc, type FileOpenErrorKind } from "./shared/file-rpc";
 import { embeddedFontsRpc } from "./shared/font-rpc";
 import { highlightRpc } from "./shared/highlight-rpc";
+import { replyAttachment } from "./server/image-attachments";
 import { readCodexImage } from "./server/codex-image";
 import { imageRpc } from "./shared/image-rpc";
 import { fileStatRpc } from "./shared/file-stat-rpc";
-import { textFileRpc } from "./shared/text-file-rpc";
-import { previewTextFile } from "./server/text-file";
+import { isPdfPath, pdfFileRpc, previewsAsText, textFileRpc } from "./shared/text-file-rpc";
+import { previewPdfFile, previewTextFile } from "./server/text-file";
 import { faviconRpc } from "./shared/favicon-rpc";
 import { createFaviconLookup } from "./server/favicon";
 import { linkTitleRpc } from "./shared/link-title-rpc";
@@ -38,7 +39,7 @@ import { registerTasksServer } from "./server/tasks/register";
 import { registerTimelineTranslation } from "./server/translation/service";
 import { registerTurnUsageServer } from "./server/turn-usage";
 import { launches } from "./server/open-path";
-import { createProjectRootsCache, findBesideCwd, type ProjectRootsProvider } from "./server/beside-path";
+import { createProjectRootsCache, findBesideCwd, findInWorkspace, type ProjectRootsProvider } from "./server/beside-path";
 import { EditorUnavailableError, installedEditors } from "./server/editor-target";
 import { LaunchUnconfirmedError, openInBrowser, openInEditor, openWithShell } from "./server/open-process";
 
@@ -130,7 +131,7 @@ function stripSelector(path: string): string {
   return cut === -1 ? trimmed : head + tail.slice(0, cut);
 }
 
-type ResolvedSelector = { path: string } | { error: "No path" | "Not a local path" };
+type ResolvedSelector = { path: string } | { error: string; errorKind?: "no_path" | "not_local" | "ambiguous" };
 
 function expandHome(path: string): string {
   if (path === "~") return homedir();
@@ -150,9 +151,9 @@ function expandHome(path: string): string {
 async function resolveSelector(
   path: string,
   cwd: string,
-  options?: { allowBeside?: boolean; getProjectRoots?: ProjectRootsProvider; image?: boolean },
+  options?: { allowBeside?: boolean; allowWorkspaceSearch?: boolean; workspaceRoot?: string; getProjectRoots?: ProjectRootsProvider; image?: boolean },
 ): Promise<ResolvedSelector> {
-  const trimmed = path.trim();
+  const trimmed = process.platform === "win32" ? path.trim().replace(/^\/(?=[A-Za-z]:[\\/])/, "") : path.trim();
   const whole = expandHome(trimmed);
   if (!whole) return { error: "No path" };
   if (isNetworkOrDevicePath(whole)) return { error: "Not a local path" };
@@ -163,6 +164,16 @@ async function resolveSelector(
   if (isNetworkOrDevicePath(stripped)) return { error: "Not a local path" };
   const strippedTarget = isAbsolute(stripped) ? stripped : resolve(cwd, stripped);
   if (strippedTarget !== wholeTarget && await exists(strippedTarget)) return { path: strippedTarget };
+  if (options?.allowWorkspaceSearch && options.workspaceRoot) {
+    const first = await findInWorkspace(wholeTarget, cwd, homedir(), options.workspaceRoot);
+    if (first.kind === "found") return { path: first.path };
+    if (first.kind === "ambiguous") return { error: "Multiple matching files in workspace", errorKind: "ambiguous" };
+    if (strippedTarget !== wholeTarget) {
+      const second = await findInWorkspace(strippedTarget, cwd, homedir(), options.workspaceRoot);
+      if (second.kind === "found") return { path: second.path };
+      if (second.kind === "ambiguous") return { error: "Multiple matching files in workspace", errorKind: "ambiguous" };
+    }
+  }
   if (options?.allowBeside) {
     const beside = await findBesideCwd(wholeTarget, cwd, homedir(), options.getProjectRoots)
       ?? (strippedTarget !== wholeTarget ? await findBesideCwd(strippedTarget, cwd, homedir(), options.getProjectRoots) : null);
@@ -176,7 +187,7 @@ async function resolveSelector(
 /** Whether `candidate` stays inside `root` (after resolving symlinks). */
 function isWithinDir(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel) && rel !== `..${sep}`);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 
 /**
@@ -358,20 +369,74 @@ export default function contribute(server: PluginServerContext) {
   server.handle(linkTitleRpc, async ({ url }) => lookupTitle(url));
 
   server.handle(textFileRpc, async (input, context) => {
-    const resolved = await resolveSelector(input.path, input.cwd, { allowBeside: true, getProjectRoots: () => getProjectRoots(context?.paseo) });
+    const root = input.workspaceDirectory;
+    const validWorkspaceRoot = root !== undefined && isAbsolute(root) && !isNetworkOrDevicePath(root) ? root : undefined;
+    const resolved = await resolveSelector(input.path, input.cwd, {
+      allowBeside: true,
+      allowWorkspaceSearch: Boolean(validWorkspaceRoot),
+      workspaceRoot: validWorkspaceRoot,
+      getProjectRoots: () => getProjectRoots(context?.paseo),
+    });
     if ("error" in resolved) {
-      return { path: null, text: null, bytes: null, error: resolved.error, errorKind: resolved.error === "No path" ? "no_path" as const : "not_local" as const };
+      const errorKind = resolved.errorKind ?? (resolved.error === "No path" ? "no_path" as const : "not_local" as const);
+      return { path: null, text: null, bytes: null, error: resolved.error, errorKind };
     }
     const target = isAbsolute(resolved.path) ? resolved.path : resolve(input.cwd, resolved.path);
+    // Paseo's file explorer checks both the requested path and its real path.
+    const inWorkspace = validWorkspaceRoot !== undefined &&
+      isWithinDir(validWorkspaceRoot, target) && await resolveInsideWorkspace(target, validWorkspaceRoot) !== null;
+    if (inWorkspace && input.skipContentInWorkspace) {
+      try {
+        const entry = await stat(target);
+        if (!entry.isFile()) return { path: target, inWorkspace: false, text: null, bytes: null, error: "Not a file", errorKind: "not_file" as const };
+        if (!previewsAsText(target)) return { path: target, inWorkspace: false, text: null, bytes: null, error: "Not a text file type", errorKind: "unsupported" as const };
+        return { path: target, inWorkspace: true, text: null, bytes: entry.size, error: null };
+      } catch (error) {
+        const errorKind = isMissing(error) ? "missing" as const : "read_failed" as const;
+        return { path: target, inWorkspace: false, text: null, bytes: null, error: error instanceof Error ? error.message : String(error), errorKind };
+      }
+    }
     const result = await previewTextFile(target);
     if ("error" in result) {
-      return { path: target, text: null, bytes: result.bytes ?? null, error: result.error, errorKind: result.errorKind };
+      return { path: target, ...(root && { inWorkspace }), text: null, bytes: result.bytes ?? null, error: result.error, errorKind: result.errorKind };
     }
-    // Paseo's file explorer checks both the requested path and its real path.
-    const root = input.workspaceDirectory;
-    const inWorkspace = root !== undefined && isAbsolute(root) && !isNetworkOrDevicePath(root) &&
-      isWithinDir(root, target) && await resolveInsideWorkspace(target, root) !== null;
     return { path: target, text: result.text, bytes: result.bytes, error: null, ...(root && { inWorkspace }) };
+  });
+
+  server.handle(pdfFileRpc, async (input, context) => {
+    const root = input.workspaceDirectory;
+    const validWorkspaceRoot = root !== undefined && isAbsolute(root) && !isNetworkOrDevicePath(root) ? root : undefined;
+    const resolved = await resolveSelector(input.path, input.cwd, {
+      allowBeside: true,
+      allowWorkspaceSearch: Boolean(validWorkspaceRoot),
+      workspaceRoot: validWorkspaceRoot,
+      getProjectRoots: () => getProjectRoots(context?.paseo),
+    });
+    if ("error" in resolved) {
+      const errorKind = resolved.errorKind ?? (resolved.error === "No path" ? "no_path" as const : "not_local" as const);
+      return { path: null, base64: null, bytes: null, error: resolved.error, errorKind };
+    }
+    const target = isAbsolute(resolved.path) ? resolved.path : resolve(input.cwd, resolved.path);
+    const inWorkspace = validWorkspaceRoot !== undefined &&
+      isWithinDir(validWorkspaceRoot, target) && await resolveInsideWorkspace(target, validWorkspaceRoot) !== null;
+    if (input.metadataOnly || (inWorkspace && input.skipContentInWorkspace)) {
+      if (!isPdfPath(target)) return { path: target, inWorkspace: false, base64: null, bytes: null, error: "Not a PDF file", errorKind: "unsupported" as const };
+      try {
+        const real = await realpath(target);
+        if (real !== target && !isPdfPath(real)) return { path: target, inWorkspace: false, base64: null, bytes: null, error: "Not a PDF file", errorKind: "unsupported" as const };
+        const entry = await stat(real);
+        if (!entry.isFile()) return { path: target, inWorkspace: false, base64: null, bytes: null, error: "Not a file", errorKind: "not_file" as const };
+        return { path: target, ...(root && { inWorkspace }), base64: null, bytes: entry.size, error: null };
+      } catch (error) {
+        const errorKind = isMissing(error) ? "missing" as const : "read_failed" as const;
+        return { path: target, inWorkspace: false, base64: null, bytes: null, error: error instanceof Error ? error.message : String(error), errorKind };
+      }
+    }
+    const result = await previewPdfFile(target);
+    if ("error" in result) {
+      return { path: target, ...(root && { inWorkspace }), base64: null, bytes: result.bytes ?? null, error: result.error, errorKind: result.errorKind };
+    }
+    return { path: target, base64: result.base64, bytes: result.bytes, error: null, ...(root && { inWorkspace }) };
   });
 
   server.handle(fileStatRpc, async (input) => {
@@ -405,11 +470,23 @@ export default function contribute(server: PluginServerContext) {
       if (!confined) {
         const denied = { ...empty, error: "Image is outside the workspace" };
         if (!input.agentId || !context?.paseo) return denied;
-        const agent = (await context.paseo.agents.ref(input.agentId).refresh())?.agent;
+        const owner = context.paseo.agents.ref(input.agentId);
+        const agent = (await owner.refresh())?.agent;
         if (!agent || agent.cwd !== input.cwd) return denied;
-        const bytes = await readCodexImage(agent, target, mime, MAX_IMAGE_BYTES, input.imageBatch, input.imageReplyAt);
-        if (!bytes) return denied;
-        const version = "codex:" + createHash("sha256").update(bytes).digest("hex");
+        const attachment = input.imageReplyAt !== undefined && input.imageBatch?.includes(input.path)
+          ? replyAttachment(input.agentId, input.imageReplyAt, target) : null;
+        let bytes: Buffer | null | undefined = await attachment?.read();
+        if (!bytes && input.importPath) {
+          if (!attachment) return denied;
+          bytes = await attachment.save(input.importPath, mime, MAX_IMAGE_BYTES);
+        }
+        const source = bytes ? "attachment:" : "codex:";
+        bytes ??= await readCodexImage(agent, target, mime, MAX_IMAGE_BYTES, input.imageBatch, input.imageReplyAt, owner.timeline);
+        if (!bytes) {
+          const importPath = await attachment?.offer(mime, MAX_IMAGE_BYTES);
+          return importPath ? { ...denied, importPath } : denied;
+        }
+        const version = source + createHash("sha256").update(bytes).digest("hex");
         if (input.known === version) return { ...empty, error: null, version, unchanged: true };
         const size = readImageSize(bytes, kind);
         return {

@@ -1,4 +1,4 @@
-import { HostProviderIcon } from "./host-icons";
+import { HostProviderIcon } from "../../components/host-icons";
 import React from "react";
 import { View } from "react-native";
 import { normalizeProvider, ProviderLogo, providerBrand } from "../../components/provider-logo";
@@ -46,35 +46,26 @@ export function PiMark(props: { size: number }) {
   );
 }
 
-/** Pi's mark has three colours; its pill stays neutral rather than taking one of them. */
-function multicolour(provider: string): boolean {
-  return normalizeProvider(provider) === "pi";
-}
-
-/** A coloured brand tints its pill with its hue; a monochrome or multicolour mark's pill is neutral. */
+/** A coloured brand tints its pill with its hue; a monochrome mark's pill is neutral. */
 export function brandTint(provider: string): string | null {
-  if (multicolour(provider)) return null;
   const brand = providerBrand(provider);
   return brand.monochrome ? null : brand.color;
 }
 
 /**
  * A provider's mark on a theme-following surface: Pi in its own three
- * colours; coloured brands keep their hue; monochrome marks (Codex, Oh My Pi,
- * Cursor, Grok, Ollama, Paseo) take the theme's foreground, where their
- * configured near-white or indigo would vanish or mislead. With `mono`,
+ * colours; coloured brands keep their hue; monochrome marks (Codex, Copilot,
+ * OpenCode, Cursor, Grok, Ollama, Paseo) take the theme's foreground, where
+ * their configured near-white or indigo would vanish or mislead. With `mono`,
  * every mark is a silhouette in that one colour.
  */
 export function BrandMark(props: { provider: string; size: number; tokens: TaskTokens; mono?: string; hostId?: string }) {
-  if (HostProviderIcon && !multicolour(props.provider)) {
-    const brand = providerBrand(props.provider);
-    const color = props.mono ?? (brand.monochrome ? props.tokens.foreground : brand.color);
-    return <HostProviderIcon provider={props.provider} hostId={props.hostId} size={props.size} color={color} />;
+  if (!props.mono && (props.provider === "pi" || (!HostProviderIcon && normalizeProvider(props.provider) === "pi"))) {
+    return <PiMark size={props.size} />;
   }
-  if (props.mono) return <ProviderLogo provider={props.provider} size={props.size} color={props.mono} />;
-  if (multicolour(props.provider)) return <PiMark size={props.size} />;
   const brand = providerBrand(props.provider);
-  return <ProviderLogo provider={props.provider} size={props.size} color={brand.monochrome ? props.tokens.foreground : undefined} />;
+  const color = props.mono ?? (brand.monochrome ? props.tokens.foreground : undefined);
+  return <ProviderLogo byId provider={props.provider} hostId={props.hostId} size={props.size} color={color} />;
 }
 
 export interface AgentPillColors {
@@ -84,15 +75,41 @@ export interface AgentPillColors {
   icon: string;
 }
 
+/** Claude's terracotta (#D97757, OKLCH chroma ~0.131): vivid brand hues scale down their fill to match its perceptual chroma. */
+const PILL_REFERENCE_CHROMA = 0.131;
+
+function oklchChroma(hex: string): number {
+  const clean = /^#?([0-9a-f]{6})$/i.exec(hex.trim())?.[1];
+  if (!clean) return 0;
+  const linear = (i: number) => {
+    const c = Number.parseInt(clean.slice(i, i + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const r = linear(0);
+  const g = linear(2);
+  const b = linear(4);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return Math.hypot(
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  );
+}
+
 /**
- * A borderless pill in one hue, after Linear's status pill: the hue at 12%
- * over the card (20% on a dark theme), the icon in the hue itself and the
- * label the hue pulled 30% towards the theme's foreground (darker on light,
- * lighter on dark), further if it would fall under 4.5:1 on the fill.
+ * A borderless pill in one hue, after Linear's status pill: up to 12% of the
+ * hue over the card (20% on a dark theme), scaled inversely when the hue's
+ * OKLCH chroma exceeds Claude's terracotta so electric violets, blues and
+ * magentas do not overpower quieter brands or the branch pill. The icon wears
+ * the hue itself and the label is pulled at least 30% towards the foreground
+ * until it reads at 4.5:1 on the fill.
  */
 export function tintedPillColors(tokens: TaskTokens, hue: string): AgentPillColors {
   const fg = tokens.foreground;
-  const background = mix(tokens.card.background, hue, tokens.isDark ? 0.2 : 0.12);
+  const chroma = oklchChroma(hue);
+  const scale = chroma > PILL_REFERENCE_CHROMA ? PILL_REFERENCE_CHROMA / chroma : 1;
+  const background = mix(tokens.card.background, hue, (tokens.isDark ? 0.2 : 0.12) * scale);
   let toward = 0.3;
   let text = mix(hue, fg, toward);
   while (contrastRatio(text, background) < 4.5 && toward < 1) {
@@ -117,8 +134,8 @@ export function neutralPillColors(tokens: TaskTokens, icon: string = tokens.fore
 }
 
 /**
- * The model pill: a coloured brand's tinted pill; monochrome and
- * multicolour marks get the neutral one.
+ * The model pill: a coloured brand's tinted pill; monochrome marks get the
+ * neutral one.
  */
 export function agentPillColors(tokens: TaskTokens, provider: string): AgentPillColors {
   const brand = brandTint(provider);

@@ -7,7 +7,7 @@ import { useImageFile, type ImageFile } from "../../../image-file";
 import { radiusV2, space } from "../../theme-tokens";
 import { useHomeDirectory } from "../../../state/home-directory";
 import { PathContext } from "../../../ui/path-text";
-import { formatPath } from "../../../paths/format-path";
+import { formatPath, shortenHome } from "../../../paths/format-path";
 import { useHover } from "../../../ui/use-hover";
 import { useEnhancerPreferences } from "../../../preferences";
 import { toolbarLabel } from "../../../i18n/toolbar-strings";
@@ -17,10 +17,13 @@ import type { RenderContext } from "./context";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { CapsuleCells } from "../../../ui/capsule-cells";
 import { useCopy } from "../../../ui/use-copy";
+import { selectionColorProps } from "../../text-selection";
 import { unselectable } from "../../selection";
 import { ChatComposerContext, NoComposerContext, composerQuoteText } from "../../../ui/chat-composer";
 import { dismissSelections, holdSelection } from "./selection-taps";
 import { resolveLanguage } from "../../../i18n/settings-strings";
+import { nativeMenuProps } from "../../use-block-context-menu";
+import { useShownImageUri } from "../../shown-image-uri";
 type ImageContext = Pick<RenderContext, "tokens" | "imagePaths" | "onRevealPath">;
 
 /** In place of an image on another machine: its path, which this machine cannot read. */
@@ -41,9 +44,12 @@ export function LocalImage({ path, context }: { path: string; context: ImageCont
   const home = paths.home ?? fallbackHome;
   const imagePaths = useMemo(() => ({ ...paths, home }), [paths, home]);
   return (
-    <View style={context.imagePaths === undefined ? styles.frame : [styles.frame, Platform.OS === "web" ? styles.indented : styles.centered]}>
+    <View style={context.imagePaths === undefined ? styles.frame : [styles.frame, styles.centered]}>
       <PathContext.Provider value={imagePaths}>
-        {context.imagePaths === undefined ? (
+        {file?.importPath && file.importImage ? (
+          <ImportImage key={file.importPath} path={shortenHome(file.importPath, home)} save={file.importImage}
+            zh={resolveLanguage(language) === "zh"} tokens={context.tokens} />
+        ) : context.imagePaths === undefined ? (
           <ImagePreview bleed path={path} file={file} tokens={context.tokens}
             onReveal={reveal ? () => reveal(path) : undefined} />
         ) : (
@@ -52,6 +58,33 @@ export function LocalImage({ path, context }: { path: string; context: ImageCont
       </PathContext.Provider>
     </View>
   );
+}
+
+function ImportImage({ path, save, zh, tokens }: {
+  path: string; save(): Promise<void>; zh: boolean; tokens: ImageContext["tokens"];
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const label = zh ? "导入此图片并保留副本" : "Import image and keep a copy";
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      await save();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <View style={{ maxWidth: "100%" }}>
+    <Text style={{ color: tokens.foregroundMuted }}>{zh ? "工作区外的图片" : "Image outside the workspace"}</Text>
+    <Text selectable {...selectionColorProps()} style={{ color: tokens.foreground }}>{path}</Text>
+    <Pressable accessibilityRole="button" disabled={busy} onPress={confirm} testID="import-reply-image">
+      <Text style={{ color: tokens.accent, paddingVertical: space.sm }}>{busy ? (zh ? "正在导入…" : "Importing…") : label}</Text>
+    </Pressable>
+    {error ? <Text style={{ color: tokens.foregroundMuted }}>{error}</Text> : null}
+  </View>;
 }
 
 function TimelineImage({ path, file, gallery, context }: {
@@ -67,6 +100,10 @@ function TimelineImage({ path, file, gallery, context }: {
   const activePath = selection?.paths[selection.index];
   const loaded = useImageFile(activePath === path ? undefined : activePath, paths.cwd ?? null);
   const activeFile = activePath === path ? file : loaded;
+  // The viewer shows what the thumbnail shows: one blob URL for both when the data URI needs one.
+  const shownUri = useShownImageUri(file?.dataUri ?? undefined);
+  const shownLoaded = useShownImageUri(activePath === path ? undefined : loaded?.dataUri ?? undefined);
+  const activeUri = activePath === path ? shownUri : shownLoaded;
   const hoverRef = useRef<View>(null);
   const { hovered, hoverProps } = useHover(hoverRef);
   const { hovered: buttonHovered, hoverProps: buttonHoverProps } = useHover();
@@ -132,7 +169,7 @@ function TimelineImage({ path, file, gallery, context }: {
       >
         {uri ? (
           <>
-            <View testID="timeline-image-frame" style={[styles.thumbnail, { borderColor: tokens.v2.border }]}>
+            <View testID="timeline-image-frame" {...nativeMenuProps} style={[styles.thumbnail, { borderColor: tokens.v2.border }]}>
               <Pressable {...(Platform.OS === "web" ? undefined : hoverProps)} accessibilityLabel={openLabel} accessibilityRole="button" onPress={open}
                 onLongPress={Platform.OS === "web" ? undefined : () => { dismissSelections(); setMenuOpen(true); }}
                 onFocus={Platform.OS === "web" ? (event) => {
@@ -140,7 +177,7 @@ function TimelineImage({ path, file, gallery, context }: {
                   setKeyFocused(node.matches(":focus-visible"));
                 } : undefined}
                 onBlur={() => setKeyFocused(false)} style={[styles.fill, Platform.OS === "web" && styles.zoomCursor]}>
-                <Image source={{ uri }} resizeMode="contain" style={styles.fill} accessibilityLabel={path} />
+                <Image source={{ uri: shownUri }} resizeMode="contain" style={styles.fill} accessibilityLabel={path} />
               </Pressable>
             </View>
             {showExpand ? (
@@ -178,7 +215,7 @@ function TimelineImage({ path, file, gallery, context }: {
         )}
       </View>
       {selection && activePath !== undefined ? (
-        <ImageViewer open onClose={() => setSelection(null)} uri={activeFile?.dataUri ?? ""}
+        <ImageViewer open onClose={() => setSelection(null)} uri={activeUri ?? ""}
           width={activeFile?.width ?? null} height={activeFile?.height ?? null} label={activePath} tokens={tokens}
           path={formatPath(activePath, paths).absolutePath}
           onReveal={onRevealPath ? () => onRevealPath(activePath) : undefined}
@@ -247,8 +284,6 @@ const EXPAND_MOTION = {
 
 const styles = StyleSheet.create({
   frame: { marginVertical: space.sm },
-  // On web, a reply's image sits in from the prose's left edge.
-  indented: { paddingLeft: space.lg },
   centered: { alignItems: "center" },
   wrapper: { position: "relative", overflow: "visible" },
   thumbnail: { width: "100%", height: "100%", borderRadius: radiusV2.card, overflow: "hidden", borderWidth: StyleSheet.hairlineWidth },

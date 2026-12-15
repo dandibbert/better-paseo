@@ -280,7 +280,7 @@ const en = {
   },
 };
 
-type CardStrings = typeof en;
+export type CardStrings = typeof en;
 
 const zh: CardStrings = {
   questions: {
