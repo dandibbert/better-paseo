@@ -21,7 +21,7 @@ import { mentionLabel, normalizeMentionInlineBreaks, type MentionToken } from ".
 import { InlineFollowup } from "./codex-cards";
 import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
-import { InlineFavicon } from "../../inline-favicon";
+import { InlineFavicon, INLINE_FAVICON_GAP } from "../../inline-favicon";
 
 import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card-model";
 import { dashKey, ensureLinkHoverStyle, linkHoverProps } from "./link-hover";
@@ -62,7 +62,7 @@ export function renderInline(
         const chip = { backgroundColor: context.tokens.v2.surface1, color: context.tokens.foregroundMuted };
         if (citation.target === "url") {
           const url = citation.attrs.path!;
-          out.push(<ProseSpan key={key} accessibilityRole="link" onPress={() => openLink(url)} style={context.styles.link}>
+          out.push(<ProseSpan key={key} accessibilityRole="link" onPress={() => openLink(url, context.links?.openBrowserBeside)} style={context.styles.link}>
             <ProseSpan style={chip}>{label}</ProseSpan></ProseSpan>);
           return;
         }
@@ -149,7 +149,7 @@ export function renderInline(
         const spacing = inlineLinkSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
         out.push(
           local !== null || (context.onOpenFileLink && isWorkspaceFileHref(token.href)) ? (
-            <LocalLink key={key} path={local ?? token.href} href={token.href} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
+            <LocalLink key={key} markdownLink path={local ?? token.href} href={token.href} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
               {children}
             </LocalLink>
           ) : (
@@ -197,13 +197,13 @@ function CodePath({ path, context, style }: { path: string; context: RenderConte
 
 function inlineLinkSpacing(before: Token | undefined, after: Token | undefined, bodySize: number): TextStyle | undefined {
   if (Platform.OS !== "web") return;
-  const left = before && /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2));
+  const left = before && before.type !== "br" && /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2));
   const right = after && /^[\p{L}\p{N}\p{P}]/u.test(after.raw.slice(0, 2)) && after.type !== "br" && after.type !== "link";
   if (left || right) return { marginLeft: left ? bodySize / 4 : 0, marginRight: right ? bodySize / 4 : 0 };
 }
 function inlineMentionSpacing(before: Token | undefined, after: Token | undefined, bodySize: number): TextStyle | undefined {
   if (Platform.OS !== "web") return;
-  const left = before && (before.type === "mention" || /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2)));
+  const left = before && before.type !== "br" && (before.type === "mention" || /[\p{L}\p{N}\p{P}]$/u.test(before.raw.slice(-2)));
   const right = after && after.type !== "br" && (after.type === "mention" || /^[\p{L}\p{N}\p{P}]/u.test(after.raw.slice(0, 2)));
   if (left || right) return { marginLeft: left ? Math.round(bodySize / 4) : 0, marginRight: right ? Math.round(bodySize / 4) : 0 };
 }
@@ -211,6 +211,10 @@ function inlineMentionSpacing(before: Token | undefined, after: Token | undefine
 /** The favicon's edge for body text: a little under the font size, as Codex sets it. */
 export function linkFaviconSize(bodySize: number): number {
   return Math.max(12, Math.round(bodySize * 0.875));
+}
+
+function faviconSite(web: ReturnType<typeof parseWebLink>) {
+  return Platform.OS === "ios" || !web || !publicHost(new URL(web.origin).hostname) ? null : web.origin;
 }
 
 const PRESSED: TextStyle = { opacity: 0.6 };
@@ -239,7 +243,8 @@ function WebLink({ href, context, children, spacing }: {
   const web = parseWebLink(href);
   // A favicon is asked of a public site only: a link to this machine or the
   // local network (a dev server, a router) is never requested by drawing it.
-  const site = Platform.OS === "ios" || !web || !publicHost(new URL(web.origin).hostname) ? null : web.origin;
+  const site = faviconSite(web);
+  const localPreview = web && ["127.0.0.1", "localhost", "[::1]"].includes(web.host);
   const favicon = site
     ? <InlineFavicon key="favicon" site={site} size={linkFaviconSize(context.metrics.bodySize)} tokens={context.tokens} lookup={lookup} />
     : null;
@@ -249,17 +254,20 @@ function WebLink({ href, context, children, spacing }: {
       accessibilityRole="link"
       context={context}
       source={{ href }}
-      onPress={() => openLink(href)}
+      onPress={() => openLink(href, context.links?.openBrowserBeside)}
       // Web dims on `:active` through the page rule; native has no rule.
       {...(isWeb
         // The page's link card reads the address from the link's own element;
         // only an http(s) link has a card (a mailto: link has none).
-        ? { dataSet: web && context.links ? {
+        ? { dataSet: {
           ...linkHoverProps.dataSet,
           bcdash: dashKey(context.tokens.link),
-          [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
-          [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
-        } : { ...linkHoverProps.dataSet, bcdash: dashKey(context.tokens.link) } }
+          ...(localPreview && { bchtmllink: "" }),
+          ...(web && context.links && {
+            [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
+            [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
+          }),
+        } }
         : {
           onLongPress: () => void copy(href, { feedback: "toast", label: "Copy link" }),
           onPressIn: () => setPressed(true),
@@ -294,37 +302,47 @@ export function textWidth(text: string, size: number, ratio: number): number {
 }
 
 /**
- * Estimated width of an inline run. A chip is wider than the text it holds:
+ * Estimate the widest line, including breaks nested inside formatting. A chip is wider than the text it holds:
  * the code face is wider than the UI face and the chip carries padding of its
  * own, so code is measured on its own terms.
  */
-export function inlineWidth(tokens: readonly Token[] | undefined, size: number, ratio: number): number {
+export function inlineWidth(tokens: readonly Token[] | undefined, size: number, ratio: number, bodySize = size): number {
   if (!tokens) return 0;
-  let width = 0;
-  for (const token of tokens) {
-    switch (token.type) {
-      case "text":
-        width += token.tokens
-          ? inlineWidth(token.tokens, size, ratio)
-          : textWidth(softBreaks(decodeEntities(token.text)), size, ratio);
-        break;
-      case "codespan":
-        width += textWidth(token.text, size, CHAR_RATIO_MONO) + CODE_CHIP_PADDING * 2;
-        break;
-      case "mention":
-        width += textWidth(mentionLabel(token as unknown as MentionToken), size, ratio) + MENTION_CHIP_PADDING * 2;
-        break;
-      case "escape":
-      case "image":
-        width += textWidth(token.text, size, ratio);
-        break;
-      default: {
-        const children = (token as Tokens.Generic).tokens;
-        width += children
-          ? inlineWidth(children, size, ratio)
-          : textWidth(token.raw ?? "", size, ratio);
+  let longest = 0;
+  let current = 0;
+  const walk = (runs: readonly Token[]) => {
+    for (const token of runs) {
+      switch (token.type) {
+        case "br":
+          if (current > longest) longest = current;
+          current = 0;
+          break;
+        case "text":
+          if (token.tokens) walk(token.tokens);
+          else current += textWidth(softBreaks(decodeEntities(token.text)), size, ratio);
+          break;
+        case "link":
+          if (faviconSite(parseWebLink(token.href))) current += linkFaviconSize(bodySize) + INLINE_FAVICON_GAP;
+          if (token.tokens) walk(token.tokens);
+          break;
+        case "codespan":
+          current += textWidth(token.text, size, CHAR_RATIO_MONO) + CODE_CHIP_PADDING * 2;
+          break;
+        case "mention":
+          current += textWidth(mentionLabel(token as unknown as MentionToken), size, ratio) + MENTION_CHIP_PADDING * 2;
+          break;
+        case "escape":
+        case "image":
+          current += textWidth(token.text, size, ratio);
+          break;
+        default: {
+          const children = (token as Tokens.Generic).tokens;
+          if (children) walk(children);
+          else current += textWidth(token.raw ?? "", size, ratio);
+        }
       }
     }
-  }
-  return width;
+  };
+  walk(tokens);
+  return Math.max(longest, current);
 }

@@ -35,6 +35,8 @@ const ZH: Readonly<Record<string, string>> = {
   "Listing providers": "正在列出提供商", Providers: "提供商", "Listing models": "正在列出模型", Models: "模型",
   "Listing profiles": "正在列出配置", Profiles: "配置", "Inspecting provider": "正在查看提供商", Provider: "提供商",
   "All done": "全部完成",
+  // Feishu turn phase chips.
+  "In progress": "进行中", "Needs confirmation": "待确认", Done: "已完成", Failed: "异常",
   Copy: "复制",
   "Copy selected": "复制选中",
   Copied: "已复制",
@@ -86,6 +88,7 @@ const ZH: Readonly<Record<string, string>> = {
   "Expand in timeline": "在时间线中展开",
   "Collapse in timeline": "在时间线中收起",
   "View image": "查看图片",
+  "Zoom": "缩放",
   "Zoom in": "放大",
   "Zoom out": "缩小",
   "Reset zoom": "复原缩放",

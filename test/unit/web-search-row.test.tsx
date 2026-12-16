@@ -39,10 +39,12 @@ vi.mock("../../client/web", async (original) => ({
 import { BlockPlacementContext } from "../../client/details/contracts";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
 import { ToolCallout } from "../../client/components/tool-callouts";
-import { Favicon } from "../../client/components/web-favicon";
+import { Favicon, FaviconStack } from "../../client/components/web-favicon";
+import { builtinFavicon } from "../../client/components/favicon-builtin";
 import { classifyTool } from "../../client/tools/classify";
 import { toolHasDetail } from "../../client/tools/detail";
-import { Linking, StyleSheet } from "./helpers/rn-mock";
+import { measureHostTree } from "./helpers/yoga-host-layout";
+import { Linking, StyleSheet, View } from "./helpers/rn-mock";
 import { DISCLOSURE_HEADER } from "../../client/ui/disclosure-header";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -79,7 +81,9 @@ describe("web search rows", () => {
     expect(text.endsWith("e4b324c5c3")).toBe(true);
     // The favicon stands in the icon slot, outside the target; no magnifier.
     expect(target!.findAll((node) => node.props.testID === "web-favicon-image")).toHaveLength(0);
-    expect(byTest("web-favicon-image").map((node) => node.props.source)).toEqual([{ uri: "https://chatgpt.com/favicon.ico" }]);
+    // chatgpt.com's favicon ships with the plugin: drawn at once, nothing asked.
+    expect(byTest("web-favicon-image").map((node) => node.props.source.uri)).toEqual([expect.stringMatching(/^data:image\/png;base64,/)]);
+    expect(byTest("web-favicon-globe")).toHaveLength(0);
     expect(renderer!.root.findAll((node) => node.props.name === "Search")).toHaveLength(0);
   });
 
@@ -134,9 +138,28 @@ describe("web search rows", () => {
     const [stack] = byTest("web-favicon-stack");
     expect(stack!.findAll((node) => node.props.testID === "web-favicon-image" && typeof node.type === "string")
       .map((node) => node.props.source.uri)).toEqual([
-      "https://docs.expo.dev/favicon.ico", "https://developer.apple.com/favicon.ico", "https://github.com/favicon.ico",
-    ]);
+      "https://docs.expo.dev", "https://developer.apple.com", "https://github.com",
+    ].map(builtinFavicon));
   });
+
+  for (const count of [1, 2, 3]) {
+    it(`overlaps only adjacent sites in a stack of ${count}, including placeholders`, () => {
+      const hosts = ["a.example.com", "b.example.com", "c.example.com"].slice(0, count);
+      render(<View testID="row" style={{ flexDirection: "row" }}><FaviconStack hosts={hosts} tokens={tokens} /></View>);
+      const checkLayout = () => {
+        const frames = measureHostTree(byTest("row")[0]!, { width: 120 });
+        expect(frames.get(byTest("web-favicon-stack")[0]!)).toMatchObject({ width: 14 + 9 * (count - 1), height: 14 });
+        const icons = byTest("web-favicon-image");
+        expect(icons).toHaveLength(count);
+        icons.forEach((icon, index) => {
+          expect(frames.get(icon)).toMatchObject({ left: 9 * index, width: 14, height: 14 });
+        });
+      };
+      checkLayout();
+      act(() => byTest("web-favicon-image").forEach((icon) => icon.props.onLoad()));
+      checkLayout();
+    });
+  }
 
   it("lists each result with its site and opens it on press", () => {
     const open = vi.spyOn(Linking, "openURL");
@@ -160,9 +183,9 @@ describe("web search rows", () => {
         act(() => byTest("web-favicon-image")[0]!.props.onLoad());
         expect(byTest("favicon-plate")).toHaveLength(isDark ? 1 : 0);
         if (isDark) expect(StyleSheet.flatten(byTest("favicon-plate")[0]!.props.style)).toMatchObject({
-          backgroundColor: "#B4B8BD", borderRadius: 4, width: size + 2, height: size + 2,
+          backgroundColor: "#B4B8BD", borderRadius: (size + 2) / 2, width: size + 2, height: size + 2,
         });
-        expect(byTest("web-favicon-image")[0]!.props.style).toMatchObject({ width: size, height: size });
+        expect(byTest("web-favicon-image")[0]!.props.style).toMatchObject({ width: size, height: size, borderRadius: size / 2 });
         act(() => renderer!.unmount());
       }
     });
@@ -196,7 +219,7 @@ describe("web search rows", () => {
     render(<ToolCallout data={webSearch({ query: "expo sheet detents", webResults: [
       { title: "Dev server", url: "http://localhost:3000/docs" }, // privacy:allow -- synthetic local address
       { title: "Router", url: "http://192.168.1.1/admin" }, // privacy:allow -- synthetic local address
-      { title: "Public site", url: "https://docs.expo.dev/router/" },
+      { title: "Public site", url: "https://docs.router-example.dev/router/" },
     ] })} tokens={tokens} compact />);
     // The stack names three sites, but only the public one is asked. The two
     // refused hosts keep the globe; the public one still shows it underneath
@@ -205,7 +228,7 @@ describe("web search rows", () => {
     expect(stack!.findAll((node) => node.props.testID === "web-favicon-globe" && typeof node.type === "string"))
       .toHaveLength(3);
     expect(byTest("web-favicon-image").map((node) => node.props.source.uri))
-      .toEqual(["https://docs.expo.dev/favicon.ico"]);
+      .toEqual(["https://docs.router-example.dev/favicon.ico"]);
   });
 
   it("draws no favicon request for an opened address naming the local network", () => {

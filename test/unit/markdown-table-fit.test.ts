@@ -26,12 +26,11 @@ import "./helpers/quiet-renderer";
 import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import { lexBlock } from "../../client/components/markdown/lex";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
-import { buildStyles, variantMetrics, TABLE_DIVIDER_WIDTH } from "../../client/components/markdown/render/styles";
+import { buildStyles, variantMetrics } from "../../client/components/markdown/render/styles";
 import type { RenderContext } from "../../client/components/markdown/render/context";
-import { columnWidths, fitColumnWidths, MdTable } from "../../client/components/markdown/render/table";
+import { columnWidths, MdTable } from "../../client/components/markdown/render/table";
 import { TABLE_CELL_TEST_ID } from "../../client/components/markdown/render/table-selection";
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
-import { FLOAT } from "../../client/ui/tokens/float";
 import type { Tokens } from "../../client/vendor/marked";
 
 const tokens = buildThemeTokens({
@@ -84,33 +83,86 @@ const makeContext = (): RenderContext => {
   };
 };
 
+function mountTable(table: Tokens.Table) {
+  const context = makeContext();
+  const natural = columnWidths(table, context.metrics);
+  let renderer!: ReturnType<typeof TestRenderer.create>;
+  act(() => {
+    renderer = TestRenderer.create(React.createElement(MdTable, { token: table, context, open: false, keyPrefix: "fit" }));
+  });
+  const outer = renderer.root.find((node) => typeof node.props.onLayout === "function");
+  const layout = (width: number) => act(() => outer.props.onLayout({ nativeEvent: { layout: { width, height: 120 } } }));
+  const widths = () => renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === TABLE_CELL_TEST_ID)
+    .map((cell) => {
+      const style = Object.assign({}, ...cell.props.style);
+      return style.width === "auto" ? style.minWidth : style.width;
+    });
+  return { renderer, natural, layout, widths };
+}
+
 describe("Markdown table width fitting (#56)", () => {
   const metrics = variantMetrics("document", tokens.typography.content.size);
 
-  it("shrinks an overflowing 3-column CJK table to fit Paseo's 820px chat column", () => {
+  it("keeps long cells at their full text width", () => {
     const table = parseTable(KOREAN_REPRO);
-    const natural = columnWidths(table, metrics);
-    const naturalTotal = natural.reduce((sum, w) => sum + w, 0);
-    // Natural width exceeds Paseo's ~740px inner chat width.
-    expect(naturalTotal).toBeGreaterThan(740);
+    expect(columnWidths(table, metrics)[2]).toBeGreaterThan(600);
+  });
 
-    const fitted = fitColumnWidths(natural, 740, metrics);
-    const budget = Math.floor(740 - FLOAT.control / 2 - TABLE_DIVIDER_WIDTH * 2);
-    expect(fitted.reduce((sum, w) => sum + w, 0)).toBeLessThanOrEqual(budget);
-    for (let i = 0; i < fitted.length; i++) {
-      expect(fitted[i]!).toBeGreaterThanOrEqual(metrics.columnMin);
-      expect(fitted[i]!).toBeLessThanOrEqual(natural[i]!);
+  it("wraps the longest column first as the chat narrows", () => {
+    const table = parseTable(["| Task | Status | Summary |", "| --- | --- | --- |",
+      "| **ABC-123** | `In Progress` | " + "说明与行内代码 `LongIdentifier` ".repeat(10) + "|"].join("\n"));
+    const { renderer, natural, layout, widths } = mountTable(table);
+    layout(800);
+    expect(widths().slice(0, 2)).toEqual(natural.slice(0, 2));
+    expect(widths()[2]).toBeLessThan(natural[2]!);
+    expect(widths().slice(3)).toEqual(widths().slice(0, 3));
+    layout(360);
+    expect(widths().slice(0, 3).reduce((sum, width) => sum + width, 0)).toBeLessThan(360);
+    expect(renderer.root.findAllByProps({ testID: "markdown-table-overflow-hint" })).toHaveLength(0);
+    layout(4000);
+    expect(widths().slice(0, 3)).toEqual(natural);
+    act(() => renderer.unmount());
+  });
+
+  it.each(["ios", "android", "web"])("fits four long columns on %s across viewport changes", (platform) => {
+    const os = globalThis as { __rnMockOS?: string };
+    const previousOS = os.__rnMockOS;
+    os.__rnMockOS = platform;
+    const table = parseTable([
+      "| Stage | Branch | Implementation | Checks |",
+      "| --- | --- | --- | --- |",
+      "| **Slice 2** 键盘接入与词库更新阶段的回归测试 | `origin/feature/keyboard-integration` | " +
+        "只读映射与校验失败回退 ".repeat(10) + "| `scripts/keyboard/run_tests.py` 84/84 通过 |",
+    ].join("\n"));
+    const { renderer, natural, layout, widths } = mountTable(table);
+    const overflow = () => renderer.root.findAllByProps({ testID: "markdown-table-overflow-hint" }).length > 0;
+    try {
+      for (const width of [360, 320, 1200, 360]) {
+        layout(width);
+        const columns = widths().slice(0, 4);
+        expect(widths().slice(4)).toEqual(columns);
+        if (platform === "web" && width === 320) {
+          expect(columns).toEqual(natural);
+          expect(overflow()).toBe(true);
+          continue;
+        }
+        if (width === 1200 || platform === "web") {
+          expect(overflow()).toBe(false);
+          expect(columns.reduce((sum, value) => sum + value, 0)).toBeLessThan(width);
+          continue;
+        }
+        expect(Math.min(...columns)).toBeGreaterThanOrEqual(180);
+        expect(Math.max(...columns)).toBeLessThanOrEqual(240);
+        expect(columns[2]).toBeLessThan(natural[2]!);
+        expect(overflow()).toBe(true);
+      }
+    } finally {
+      act(() => renderer.unmount());
+      os.__rnMockOS = previousOS;
     }
   });
 
-  it("leaves narrow tables at their natural widths without stretching", () => {
-    const table = parseTable(NARROW_TABLE);
-    const natural = columnWidths(table, metrics);
-    expect(fitColumnWidths(natural, 740, metrics)).toEqual(natural);
-    expect(fitColumnWidths(natural, 0, metrics)).toEqual(natural);
-  });
-
-  it("clamps many-column tables to their column minimums and shows a right-edge overflow fade until scrolled", () => {
+  it("keeps natural widths and shows a right-edge overflow fade until scrolled", () => {
     const table = parseTable(WIDE_TABLE);
     const context = makeContext();
     let renderer!: ReturnType<typeof TestRenderer.create>;
@@ -124,8 +176,16 @@ describe("Markdown table width fitting (#56)", () => {
     const outer = renderer.root.find((node: ReactTestInstance) => typeof node.props.onLayout === "function");
     expect(hints()).toHaveLength(0);
 
-    // Measure a narrow 360px container: 8 columns still overflow after clamping to floors.
+    const cells = () => renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === TABLE_CELL_TEST_ID);
+    const width = (index: number) => {
+      const style = Object.assign({}, ...cells()[index]!.props.style);
+      return style.width === "auto" ? style.minWidth : style.width;
+    };
     act(() => outer.props.onLayout({ nativeEvent: { layout: { width: 360, height: 120 } } }));
+    expect(width(0)).toBe(columnWidths(table, context.metrics)[0]);
+    act(() => cells()[8]!.props.onLayout({ nativeEvent: { layout: { width: 178.4 } } }));
+    expect(width(0)).toBe(179);
+    expect(width(8)).toBe(179);
     expect(hints()).toHaveLength(1);
 
     // Scrolling to the right edge dismisses the overflow fade.
@@ -139,8 +199,8 @@ describe("Markdown table width fitting (#56)", () => {
     act(() => renderer.unmount());
   });
 
-  it("hides the overflow fade once a 3-column table fits inside the measured chat width", () => {
-    const table = parseTable(KOREAN_REPRO);
+  it("hides the overflow fade when a narrow table fits inside the measured chat width", () => {
+    const table = parseTable(NARROW_TABLE);
     const context = makeContext();
     let renderer!: ReturnType<typeof TestRenderer.create>;
     act(() => {

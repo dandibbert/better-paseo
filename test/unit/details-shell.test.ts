@@ -311,7 +311,7 @@ function fakeElement(testID?: string): unknown {
     getBoundingClientRect: () => ({ top: 100, bottom: 850, height: 750, left: web.pane!.left, right: web.pane!.right }),
   };
   const column = { ownerDocument: null as unknown, parentElement: scroller, matches: () => false, getBoundingClientRect: () => ({ right: web.pane!.contentRight }) };
-  const content = { ownerDocument: null as unknown, style: {
+  const content = { ownerDocument: null as unknown, closest: () => null, style: {
     getPropertyValue: () => "16px", getPropertyPriority: () => "",
     setProperty: (_name: string, value: string) => { web.timelinePadding = value; },
     removeProperty: () => { web.timelinePadding = ""; },
@@ -2723,6 +2723,36 @@ describe("a pinch in the phone drawer", () => {
     act(() => button("Reset zoom").props.onPress());
     expect(getEnhancerPreferences().detailsFontSize).toBe(13);
     expect(zooms.at(-1)).toEqual({ scale: 13 / 14 });
+  });
+
+  it("leaves a rendered page's pinch to its frame in the phone drawer", () => {
+    fake.box.blocks = [block("page-pinch", 1, {
+      render: () => createElement(HoverPreviewBody, { fillContent: true, children: createElement("View") }),
+    })];
+    const renderer = render(slot());
+    open("page-pinch");
+    expect(byTestId(renderer, "details-body")!.props.onTouchStart).toBeUndefined();
+    expect(byTestId(renderer, "details-body")!.props.onTouchMove).toBeUndefined();
+  });
+
+  it("directs desktop zoom keys to a rendered page while it owns the controls", async () => {
+    const keys = webDesktop();
+    fake.box.blocks = [block("page-keys", 1)];
+    render(slot());
+    open("page-keys");
+    await act(async () => {});
+    const page = seen.shell!.zoomControls!.attach({});
+    const step = vi.fn();
+    const reset = vi.fn();
+    page.update({ size: 100, canDecrease: true, canIncrease: true, step, reset, showBadge: vi.fn() });
+    keys.press("+");
+    expect(step).toHaveBeenCalledWith(1);
+    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
+    keys.press("0");
+    expect(reset).toHaveBeenCalledOnce();
+    page.detach();
+    keys.press("+");
+    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
   });
 
   it("changes and resets desktop text size from the keyboard within its bounds", async () => {

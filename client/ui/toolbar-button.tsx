@@ -192,6 +192,7 @@ export function ToolbarItem({
   timelineAction = false,
   buttonStyle,
   anchorStyle,
+  insetFillWidth,
   hitSlop,
   accessibilityLabel = label,
   busy,
@@ -212,6 +213,7 @@ export function ToolbarItem({
   iconBackground?: string;
   buttonStyle?: StyleProp<ViewStyle>;
   anchorStyle?: StyleProp<ViewStyle>;
+  insetFillWidth?: number;
   /**
    * Applied last, over the toolbar's own disabled and hover looks, for a
    * button with its own pressed appearance.
@@ -342,6 +344,7 @@ export function ToolbarItem({
           outlined && styles.outlined,
           outlined && { borderColor: tokens.v2.border },
           buttonStyle,
+          insetFillWidth !== undefined && { width: insetFillWidth },
           square && { borderRadius: timelineActionRadius },
           square && !insetFill && !disabled && (hovered || pressed || keyFocused) && { backgroundColor: timelineActionFill(tokens, pressed) },
           disabled && styles.disabled,
@@ -356,7 +359,7 @@ export function ToolbarItem({
           // Inserting the fill on press removes the SVG that received pointer down.
           if (insetFill) {
             return <View pointerEvents="none" testID="toolbar-icon-fill"
-              style={{ width: timelineActionSize, height: timelineActionSize, borderRadius: timelineActionRadius,
+              style={{ width: insetFillWidth ?? timelineActionSize, height: timelineActionSize, borderRadius: timelineActionRadius,
                 alignItems: "center", justifyContent: "center",
                 backgroundColor: !disabled && (hovered || pressed || keyFocused) ? timelineActionFill(tokens, pressed) : "transparent" }}>{content}</View>;
           }

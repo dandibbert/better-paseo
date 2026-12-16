@@ -227,7 +227,7 @@ its first thought, which can be translated in place, then every call under a fil
 changes; a press on the row lists the files. Each file has a round badge counting how many of the
 turn's calls edited or wrote it, then its own `+N −M`. The path opens the whole file as it is now in
 the details panel and the count opens only the turn's changes to it; a file that cannot show as
-text (no workspace path, larger than 1 MB, binary or gone) opens its changes from the path as well.
+text (no workspace path, over the preview limit, binary or gone) opens its changes from the path as well.
 With block details off, a file's changes open under the card.
 
 ### Tool rows
@@ -650,8 +650,8 @@ Choose **Copy as image** from the selection menu to copy the selected rows with 
 ### Hover previews
 
 On desktop and web, resting the pointer on a collapsed tool row, thought row, image or path opens
-a scrollable preview after a delay you set (0–10 s). It can wrap lines, show line numbers and
-alternating shading, and can be moved, resized or maximized. A checklist can open its live list in a
+a scrollable preview after a delay you set (0–10 s). It shades every other line. You can wrap lines,
+show line numbers, move, resize or maximize the preview. A checklist can open its live list in a
 floating window, and a Markdown code block can open its own maximized preview. When a preview is
 following live output, it glides along as the content grows. With block details on, the preview's
 header gains **Open in panel**. With block details off, long-press a collapsed row on a phone or
@@ -994,7 +994,6 @@ and hides Agent steps and the Tool calls, Spacing, Messages and Hover previews g
 | Hover previews | Delay | 1 s | 0–10 s, saved to tenths of a second, before the desktop preview opens. Web and desktop only. |
 | Hover previews | Wrap lines | On | Wrap long lines in preview panels, including raw text in maximized code previews; turn off to scroll horizontally. |
 | Hover previews | Line numbers | On | Show line numbers beside files, diffs and command output; diffs use the file's own line numbers. |
-| Hover previews | Alternating line shading | On | Shade every other line in preview panels. |
 
 The Translation group on the same tab is described under [Translation](#translation); it has its own
 reset, as Automatic titles does on the Tasks tab.
@@ -1101,7 +1100,8 @@ directory, on the daemon's machine. **Open files with** picks one of the editors
   `xdg-open`, such as a headless server or a container, there is no screen to open it on, so the
   press copies the absolute path instead, with a toast, as on a touch device.
 
-On web and desktop an HTML file in a reply opens in the default browser. On a touch device a press
+With the details panel enabled, HTML previews support files up to 10 MB, including embedded images.
+On web and desktop, larger HTML files in replies open in the default browser. On a touch device a press
 on any other file copies its path, with a toast (see [Paths, copying and
 selection](#paths-copying-and-selection)), since a phone cannot reach the daemon machine's screen.
 A file that is gone copies the pressed text. Paseo's own file panel is out of reach for now; see

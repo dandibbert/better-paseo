@@ -37,12 +37,14 @@ import {
  */
 
 export interface LinkCardConfig {
+  openBrowserBeside?: (url: string) => void;
   tokens: ExtendedThemeTokens;
   /** The pane's daemon title reader, or null when titles are turned off. */
   lookup: TitleLookup | null;
   zh: boolean;
   /** Whether the card may show a favicon Google supplied. */
   googleAllowed: boolean;
+  opener?: { icon: readonly string[]; tip: string; open(path: string, cwd: string): void };
   openFolder(path: string, directory: string): Promise<void>;
   fileBytes(path: string, cwd: string): Promise<number | null>;
 }
@@ -59,7 +61,7 @@ const CSS = `
 /* The hover preview's header and toolbar buttons (ui/preview-panel-dom.ts). */
 ${previewPanelCss({ head: ".head", button: ".btn" })}
 /* As far from the site as a preview's title glyph from its name, in a button's box. */
-.icon { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; border-radius: 4px; object-fit: contain;
+.icon { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; border-radius: 50%; object-fit: contain;
   background-color: var(--favicon-plate); box-shadow: 0 0 0 1px var(--favicon-plate); }
 .globe { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; color: var(--muted); }
 .host { flex: 1; min-width: 0; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted);
@@ -352,13 +354,13 @@ function createCard(): Card {
     return false;
   };
 
-  const button = (english: string, paths: readonly string[], onPress: () => void) => {
+  const button = (english: string, icon: readonly string[], onPress: () => void) => {
     const element = document.createElement("button");
     element.type = "button";
     element.className = "btn";
     element.setAttribute("aria-label", english);
     element.dataset.tip = label(english);
-    element.appendChild(svg([...paths], ""));
+    element.appendChild(svg([...icon], ""));
     element.addEventListener("click", onPress);
     return element;
   };
@@ -368,21 +370,23 @@ function createCard(): Card {
    * ends a text selection inside the card (copying the title) does not.
    */
   const opens = (element: HTMLElement, target: string) => {
+    const activate = () => {
+      if (!stillShowing(target)) return;
+      const openBrowserBeside = current?.config.openBrowserBeside;
+      hide();
+      openLink(target, openBrowserBeside);
+    };
     element.setAttribute("role", "link");
     element.tabIndex = 0;
     element.addEventListener("click", () => {
       const selected = (box.getRootNode() as ShadowRoot & { getSelection?(): Selection | null }).getSelection?.() ?? window.getSelection();
       if (selected && !selected.isCollapsed && selected.toString().trim()) return;
-      if (!stillShowing(target)) return;
-      hide();
-      openLink(target);
+      activate();
     });
     element.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();
-      if (!stillShowing(target)) return;
-      hide();
-      openLink(target);
+      activate();
     });
   };
 
@@ -468,6 +472,13 @@ function createCard(): Card {
     folder.dataset.slot = "open";
     const displayPath = shortenHome(file.path, anchor?.dataset.bcfilehome);
     actions.append(copyButton("Copy path", displayPath, target), folder);
+    if (config.opener) {
+      const open = button(config.opener.tip, config.opener.icon, () => {
+        if (stillShowing(target)) current?.config.opener?.open(file.path, file.directory);
+      });
+      open.dataset.slot = "app";
+      actions.append(open);
+    }
     const size = document.createElement("span");
     size.className = "file-size";
     size.hidden = true;
@@ -858,7 +869,7 @@ function themeKey(config: LinkCardConfig): string {
 
 /** What the card shows differently under another config; another lookup function alone changes nothing on screen. */
 function visibleKey(config: LinkCardConfig): string {
-  return [themeKey(config), config.zh, Boolean(config.lookup), config.googleAllowed].join("|");
+  return [themeKey(config), config.zh, Boolean(config.lookup), config.googleAllowed, config.opener?.tip].join("|");
 }
 
 /**

@@ -4,6 +4,7 @@ import { Platform, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } fr
 import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useRevealedText } from "./ui/use-revealed-text";
+import { ChatBrowserContext } from "./components/use-link-card";
 import { ChatComposerContext, type ComposerTimelineItemProps as PluginTimelineItemProps } from "./ui/chat-composer";
 import { NativeFileLinkContext, NativeLinkMenuContext, type NativeFileLinkActions } from "./components/markdown/native-file-links";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -733,7 +734,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
     <PreferenceSyncSlot />
     <PathContext.Provider value={replyPaths}>
       <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={item.data.phase === "streaming"}>
-        <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
+        <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} assistantReply text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
           compact={layout.compact} firstBlock={item.data.blockIndex === 0} openingRuleMargin={openingRuleMargin} onRevealPath={onRevealPath}
           onRunInTerminal={onRunInTerminal}
           listContinuation={item.data.listContinuation} imagePaths={imagePaths} streaming={translationStreaming}
@@ -879,7 +880,7 @@ function LiveAssistantMessageRenderer({
       ) : (
         <PathContext.Provider value={replyPaths}>
           <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={streaming}>
-            {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives}
+            {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} assistantReply
               text={translated ?? revealed}
               firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0}
               openingRuleMargin={openingRuleMargin}
@@ -1357,15 +1358,21 @@ function SenderlessAgentMessage(props: PluginTimelineItemProps<LiveToolCallPaylo
   return <ToolCallMemo {...rest} item={item} />;
 }
 
+function ChatActions({ source, children }: { source: PluginTimelineItemProps; children: React.ReactNode }) {
+  return <ChatBrowserContext.Provider value={source.openBrowserBeside}>
+    <ChatComposerContext.Provider value={source.composer}>{children}</ChatComposerContext.Provider>
+  </ChatBrowserContext.Provider>;
+}
+
 export function LiveToolCallRenderer(props: PluginTimelineItemProps<LiveToolCallPayload>) {
   const held = useHeldRow({ compact: props.layout.compact, window: true });
   if (held) return held;
   const data = props.item.data;
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="tool">
-    <ChatComposerContext.Provider value={props.composer}>
+    <ChatActions source={props}>
       {data.name === "agent_message" && !data.agentMessage && data.callId
         ? <SenderlessAgentMessage {...props} callId={data.callId} /> : <ToolCallMemo {...props} />}
-    </ChatComposerContext.Provider>
+    </ChatActions>
   </BlockPlacement>;
 }
 
@@ -1373,7 +1380,7 @@ export function LiveReasoningRenderer(props: PluginTimelineItemProps<LiveReasoni
   const held = useHeldRow({ compact: props.layout.compact, window: true });
   if (held) return held;
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="thought">
-    <ChatComposerContext.Provider value={props.composer}><ReasoningMemo {...props} /></ChatComposerContext.Provider>
+    <ChatActions source={props}><ReasoningMemo {...props} /></ChatActions>
   </BlockPlacement>;
 }
 
@@ -1381,7 +1388,7 @@ export function LiveTodoRenderer(props: PluginTimelineItemProps<LiveTodoPayload>
   const held = useHeldRow({ compact: props.layout.compact, window: true });
   if (held) return held;
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="todo">
-    <ChatComposerContext.Provider value={props.composer}><TodoMemo {...props} /></ChatComposerContext.Provider>
+    <ChatActions source={props}><TodoMemo {...props} /></ChatActions>
   </BlockPlacement>;
 }
 
@@ -1401,7 +1408,7 @@ export function LiveAssistantRenderer(props: PluginTimelineItemProps<LiveAssista
     <AgentPaths agentId={props.agentId}>
       <NativeFileLinkContext.Provider value={fileLinks?.open ?? null}>
         <NativeLinkMenuContext.Provider value={fileLinks?.showMenu ?? null}>
-          <ChatComposerContext.Provider value={props.composer}><AssistantMemo {...props} /></ChatComposerContext.Provider>
+          <ChatActions source={props}><AssistantMemo {...props} /></ChatActions>
         </NativeLinkMenuContext.Provider>
       </NativeFileLinkContext.Provider>
     </AgentPaths>
@@ -1412,7 +1419,7 @@ export function LiveNoticeRenderer(props: PluginTimelineItemProps<LiveNoticePayl
   const held = useHeldRow({ compact: props.layout.compact, window: true });
   if (held) return held;
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="activity">
-    <ChatComposerContext.Provider value={props.composer}><NoticeMemo {...props} /></ChatComposerContext.Provider>
+    <ChatActions source={props}><NoticeMemo {...props} /></ChatActions>
   </BlockPlacement>;
 }
 
@@ -1420,6 +1427,6 @@ export function LiveUserMessageRenderer(props: PluginTimelineItemProps<LiveUserM
   const held = useHeldRow({ compact: props.layout.compact });
   if (held) return held;
   return <BlockPlacement agentId={props.agentId} timestamp={props.timestamp} kind="activity">
-    <ChatComposerContext.Provider value={props.composer}><UserMessageMemo {...props} /></ChatComposerContext.Provider>
+    <ChatActions source={props}><UserMessageMemo {...props} /></ChatActions>
   </BlockPlacement>;
 }

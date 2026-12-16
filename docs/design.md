@@ -224,6 +224,24 @@ is distinct from task-status marks, notification counts and other semantic indic
 
 ## Icons
 
+### Website favicons
+
+Clip every website favicon to a circle in both themes. Use half the rendered diameter
+as the radius (50% in CSS). Keep the icon box, text gap and hit area unchanged.
+
+- Inline links, including table cells, use `linkFaviconSize` (87.5% of body text size,
+  rounded to the nearest point, minimum 12 pt). In iOS native prose, set the diameter
+  with `inlineImage.size` and the radius with `image.borderRadius`.
+- Link preview headers and individual search results use 16 pt icons. Web tool
+  headers and search source stacks use 14 pt icons.
+- Show up to three distinct search sources in result order. Each successive
+  icon sits on top of the previous one with 5 pt of overlap and a 1 pt
+  surface-coloured separator. One, two and three sources occupy 14, 23 and
+  32 pt respectively, followed by the same 6 pt gap to the label.
+- Where a dark-theme backing is present, keep it circular and extend it 1 pt
+  beyond the icon on every side. Keep the existing link and globe placeholders
+  during loading and on failure. Project icons retain their own shape.
+
 ### Icon and label consistency
 
 These rules apply to the named controls across desktop, tablet and phone, web and native, in light and dark themes. Other surfaces remain subject to their existing rules until audited. Touch targets and icon sizes may vary by platform. All values are logical points at the default text size; fixed gaps do not scale with larger text.
@@ -463,8 +481,20 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
 | Compact | 8 | 16 | body − 1 |
 | Terminal | 8 | 16 | mono, body − 2 |
 
-- Headings are weight 600; bullets are `•`, `◦`, `‣` by level; links are the accent, underlined;
-  quotes have a 2 pt left border and muted text, never italic.
+- Headings use weight 600. Bullets use `•`, `◦`, `‣` by level. Quotes have a 2 pt left
+  border and muted text, never italic.
+- Markdown links use the `link` colour (light `#2F5FB3`, dark `#7AA7F5`) and weight 600.
+  On desktop and web, hovering draws a dashed line under the label only (3 pt dash,
+  2 pt gap, 0.5 pt thick). Leave the favicon and arrow clear of the line.
+- On desktop and web, mark local `.html` and `.htm` links and HTTP(S) previews on
+  `127.0.0.1`, `localhost` or `[::1]` with a 45° arrow at the label’s upper right.
+  Use the link colour, rounded ends and a 1.35 stroke on an 8 × 8 grid. The arrow
+  occupies 0.53 em with a 0.14 em gap. Its centre sits 0.07 em above the text centre.
+  Keep it with the last character, inside the link target and out of copied text.
+  Ordinary web links retain their existing favicon treatment.
+- Use the same link rules in conversations, Tasks message details and Markdown file
+  previews, including headings, lists, quotes and table cells. Keep the stylesheet
+  in `link-hover.ts` versioned by ID so another host’s older plugin cannot erase it.
 - Inline code is a `surface2` chip, radius 4, on the web. Native cannot pad inline text, so it
   draws the code colour at weight 600 instead.
 - Code blocks: `surfaceCode`, radius 6, no border. A 30 header (32 native) carries the language,

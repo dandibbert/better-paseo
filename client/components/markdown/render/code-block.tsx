@@ -66,7 +66,8 @@ export function CodeBlock({
       ? () => context.onRunInTerminal!(token.text)
       : undefined;
 
-  if (context.replyGutter !== undefined) {
+  // Any assistant reply: the timeline's, and the Tasks details' and question note's.
+  if (context.replyGutter !== undefined || context.assistantReply === true) {
     const decision = parseFeishuDecision(token);
     if (decision) return <FeishuDecisionCard decision={decision} source={token.text} context={context} />;
   }

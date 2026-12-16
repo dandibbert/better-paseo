@@ -9,6 +9,8 @@ import { nextReuse, type NodeReuse } from "./reuse";
 import type { RenderContext } from "./context";
 import { BlockSelection, blockSelectionPlatform, selectableBlock } from "./block-selection";
 import { bleedsReplyGutter, firstLinePosition, replyTranslationCard } from "./first-line";
+import { turnPhaseTag } from "../turn-phase";
+import { TurnPhaseChip } from "./turn-phase-chip";
 
 export interface MdBlockProps {
   /** The block's source; for the streaming tail, already repaired. */
@@ -42,13 +44,27 @@ function MdBlockBody({ raw, open, first, leading, openingRuleMargin, replyAction
     finishedBefore.current = !open;
   });
 
-  const tokens = lexBlock(raw, open, context.codexDirectives === true);
+  // A Feishu turn phase tag opens the reply only: its first block, in an
+  // assistant reply from any provider (the bridge drives Claude, Grok and
+  // others, not only Codex).
+  const phase = first && context.assistantReply === true ? turnPhaseTag(raw) : null;
+  const source = phase ? phase.rest : raw;
+  const tokens = lexBlock(source, open, context.codexDirectives === true);
   // While the block is the open tail, the parts a chunk left alone keep what
   // was drawn for them. A link definition or a footnote changes how text
   // before it reads, so a block holding one is drawn whole every time.
   const drawn = useRef<{ context: RenderContext; nodes: NodeReuse["next"] } | null>(null);
-  const reuse = nextReuse(drawn, context, open && !hasReferences(tokens, raw));
-  const nodes = renderBlocks(tokens, context, id, { first, open, reuse, openingRuleMargin });
+  const reuse = nextReuse(drawn, context, open && !hasReferences(tokens, source));
+  const body = renderBlocks(tokens, context, id, { first, open, reuse, openingRuleMargin });
+  // The chip and the body share a column of their own with the block gap, so
+  // the chip's pull-up holds inside any wrapper (block selection, the reply
+  // translate frame) that has no gap of its own.
+  const nodes = phase
+    ? [<View key={`${id}-phase`} style={{ gap: context.metrics.blockGap }}>
+      <TurnPhaseChip phase={phase.phase} context={context} tight={body.length > 0} />
+      {body}
+    </View>]
+    : body;
   const gutter = context.replyGutter ?? 0;
   const bleed = context.replyGutter !== undefined && !openingRuleMargin && tokens.some((token) =>
     replyTranslationCard(token) === "card" || (!leading && !replyAction && bleedsReplyGutter(token)));

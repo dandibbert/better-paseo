@@ -1025,7 +1025,7 @@ describe("A scheduled task's ticket card on web", () => {
     const rule = flat(host(root, "task-card-ticket-rule").props.style);
     // Chrome rounds a box under 1 px up to a whole pixel, so the half-pixel line is a 1 px box scaled down from its top.
     expect(rule).toMatchObject({ backgroundSize: "5px 100%", backgroundRepeat: "repeat-x", height: 1, transform: [{ scaleY: 0.5 }], transformOrigin: "top" });
-    expect(String(rule.backgroundImage)).toBe(`linear-gradient(to right, ${tokens.card.buttonBorder} 0px, ${tokens.card.buttonBorder} 3px, transparent 3px, transparent 5px)`);
+    expect(String(rule.backgroundImage)).toBe(`linear-gradient(to right, #d1d1d2 0px, #d1d1d2 3px, transparent 3px, transparent 5px)`);
     expect(rule.experimental_backgroundImage).toBeUndefined();
     // The outline goes round the card, so the sections keep only the card's own shadow.
     for (const part of ["task-card-ticket-head-surface", "task-card-ticket-tail-surface"]) expect(flat(host(root, part).props.style).boxShadow).toBe(tokens.card.shadow);

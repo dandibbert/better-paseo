@@ -31,6 +31,12 @@ export interface MarkdownViewProps {
   text: string;
   /** Interpret structured directives in an assistant reply. */
   codexDirectives?: boolean;
+  /**
+   * An assistant reply, from any provider: the Feishu bridge's markup in it is
+   * drawn (an opening turn phase tag as a status chip, a `feishu-decision`
+   * block as a card). User messages and other prose leave it as written.
+   */
+  assistantReply?: boolean;
   /** Optional inline decoration, leaving Markdown layout and parsing intact. */
   renderText?(text: string): React.ReactNode;
   /** False for a continuation row of the same reply. */
@@ -102,6 +108,7 @@ function split(text: string, cache: BlockCache, streaming: boolean, codex: boole
 export function MarkdownView({
   text,
   codexDirectives = false,
+  assistantReply = false,
   renderText,
   firstBlock = true,
   openingRuleMargin = 0,
@@ -185,6 +192,7 @@ export function MarkdownView({
       collapseCode,
       plainProse,
       codexDirectives,
+      assistantReply,
       blockSelection,
       replyGutter,
       onRevealPath,
@@ -195,7 +203,7 @@ export function MarkdownView({
       renderText,
       links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, replyGutter, onRevealPath, openNativeFileLink, showNativeLinkMenu, onRunInTerminal, imagePaths, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, assistantReply, blockSelection, replyGutter, onRevealPath, openNativeFileLink, showNativeLinkMenu, onRunInTerminal, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it

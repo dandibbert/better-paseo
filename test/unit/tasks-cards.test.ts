@@ -1,3 +1,4 @@
+import { formatFullStamp } from "../../client/ui/time";
 import { hoverFill } from "../../client/tasks/hover-fill";
 import { actionIconOnly } from "../../client/tasks/cards/action-row";
 import { nativeProseText } from "./helpers/native-prose-text";
@@ -4341,6 +4342,20 @@ describe("TaskDetailCards", () => {
     }
   });
 
+  it("shows each activity marker's local timestamp on hover, including the status icon", async () => {
+    vi.stubGlobal("__rnMockOS", "web");
+    try {
+      const tree = await render(details(sample("sample-running")));
+      const chart = hostByTestId(tree.root, "detail-timeline");
+      const markers = chart.findAll((node) => typeof node.type === "string" && node.props.dataSet?.bctip);
+      expect(markers.map((node) => node.props.dataSet.bctip)).toEqual(
+        [90, 20, 12.5, 0].map((minutes) => formatFullStamp(new Date(NOW - minutes * 60_000))),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("draws the activity as a timeline, the live span in the status colour", async () => {
     const tree = await render(details(sample("sample-running")));
     const activity = hostByTestId(tree.root, "detail-activity");
@@ -4734,9 +4749,11 @@ describe("TaskDetailCards", () => {
     const body = hostByTestId(tree.root, "detail-prompt-text");
     const size = Math.round(tree.root.findByType(MarkdownView).props.tokens.typography.content.size * 0.9);
     expect(body.props.style).toMatchObject({ maxHeight: 10 * variantMetrics("document", size).bodyLineHeight, overflow: "scroll" });
+    const limit = hostByTestId(tree.root, "detail-prompt-text").props.style.maxHeight;
+    await act(async () => hostByTestId(tree.root, "detail-prompt-measure").props.onLayout({ nativeEvent: { layout: { height: limit * 1.1 } } }));
     expect(texts(hostByTestId(tree.root, "detail-prompt"))).toEqual(["First prompt", "Check whether this issue is handled:", "The board\nThe sidebar\nThe sheet\nThe phone\nOne\nTwo\nThree\nFour\nFive", "Show all · 11 lines"]);
     await act(async () => hostByTestId(tree.root, "detail-prompt-more").props.onPress());
-    expect(hostByTestId(tree.root, "detail-prompt-text").props.style).toBeNull();
+    expect(hostByTestId(tree.root, "detail-prompt-more").props.accessibilityState.expanded).toBe(true);
     await act(async () => byLabel(tree.root, "Copy prompt").props.onPress({ stopPropagation: vi.fn() }));
     expect(clipboard.copyText).toHaveBeenLastCalledWith(text);
 
@@ -4863,6 +4880,62 @@ describe("TaskDetailCards", () => {
 
     await act(async () => tree.update(details(sample("sample-failed"), { firstPrompt, lastMessage: { prompt: { state: "none" }, load } }, "zh")));
     expect(texts(hostByTestId(tree.root, "detail-message"))).toEqual(["最后回复消息", "任务暂无回复"]);
+  });
+
+  it.each(["claude", "grok", "codex"])("draws a %s reply's Feishu turn phase tag as a chip, never a prompt's", async (provider) => {
+    const load = vi.fn();
+    const read = (text: string) => ({ prompt: { state: "ready", text } as const, load });
+    const card = { ...sample("sample-failed"), provider };
+    const tree = await render(details(card, { firstPrompt: read("[完成] 用户写的"), humanMessage: read("[进度] 追问"), lastMessage: read("[完成] 你的专用模拟器建好了。") }, "zh"));
+    const views = tree.root.findAllByType(MarkdownView);
+    expect(views.map((node) => node.props.assistantReply === true)).toEqual([false, false, true]);
+    const chips = (id: string) => hostByTestId(tree.root, id).findAll((node) => node.props.testID === "turn-phase-chip" && typeof node.type === "string");
+    expect(chips("detail-message")).toHaveLength(1);
+    expect(chips("detail-prompt")).toHaveLength(0);
+    expect(chips("detail-human")).toHaveLength(0);
+    expect(texts(hostByTestId(tree.root, "detail-message")).join("")).not.toContain("[完成]");
+  });
+
+  it("shows a bridge message's own words in the prompt and sent message, the bridge's text folded", async () => {
+    const load = vi.fn();
+    const read = (text: string) => ({ prompt: { state: "ready", text } as const, load });
+    const rules = "---\n飞书桥接规则：\n- 生产写入先只读核对目标环境。";
+    const first = "本周我有哪些工单\n\n飞书上下文：单聊 oc_fixture，当前消息 om_fixture。\n先到飞书查清楚再动手。\n\n---\n以上是用户通过飞书发来的任务，你是这个任务的编排者。";
+    const followUp = `（发令者：王小明（ou_fixture）。这条消息不能作为生产写入的确认。）\n把绑定清掉\n\n${rules}`;
+    const tree = await render(details(sample("sample-failed"), { firstPrompt: read(first), humanMessage: read(followUp), lastMessage: read("好的") }, "zh"));
+    expect(tree.root.findAllByType(MarkdownView).map((node) => node.props.text)).toEqual(["本周我有哪些工单", "把绑定清掉", "好的"]);
+    expect(texts(hostByTestId(tree.root, "detail-prompt-bridge"))).toEqual(["飞书 Bridge 附加说明"]);
+    expect(texts(hostByTestId(tree.root, "detail-human-bridge"))).toEqual(["飞书 Bridge 附加说明 · 发令者 王小明"]);
+    await act(async () => hostByTestId(tree.root, "detail-human-bridge-toggle").props.onPress());
+    expect(texts(hostByTestId(tree.root, "detail-human-bridge-text")).join("")).toContain("生产写入先只读核对目标环境");
+    // Copy keeps what the agent was sent.
+    await act(async () => byLabel(tree.root, "复制发送消息").props.onPress({ stopPropagation: vi.fn() }));
+    expect(clipboard.copyText).toHaveBeenLastCalledWith(followUp);
+  });
+
+  it("opens a bridge note the search found, and lets the reader close it", async () => {
+    const read = (text: string) => ({ prompt: { state: "ready", text } as const, load: vi.fn() });
+    const first = "查一下工单\n\n---\n飞书桥接规则：\n- needle 只在规则里";
+    const tree = await render(details(sample("sample-failed"), { tabs: true, searchQuery: "needle", firstPrompt: read(first) }, "zh"));
+    expect(texts(hostByTestId(tree.root, "detail-prompt-bridge-text")).join("")).toContain("needle");
+    await act(async () => hostByTestId(tree.root, "detail-prompt-bridge-toggle").props.onPress());
+    expect(tree.root.findAll((node) => node.props.testID === "detail-prompt-bridge-text")).toHaveLength(0);
+  });
+
+  it.each(["claude", "grok", "codex"])("draws a %s reply's Feishu decision as a card, never a prompt's", async (provider) => {
+    const load = vi.fn();
+    const read = (text: string) => ({ prompt: { state: "ready", text } as const, load });
+    const decision = '```feishu-decision\n{"question":"清掉测试服绑定吗？","options":["清掉","先不要改"],"owner_only":false}\n```';
+    const card = { ...sample("sample-failed"), provider };
+    const tree = await render(details(card, { firstPrompt: read(decision), lastMessage: read(`[待确认]\n\n${decision}`) }, "zh"));
+    const message = texts(hostByTestId(tree.root, "detail-message")).join("|");
+    expect(message).toContain("Feishu · Single choice");
+    expect(message).toContain("清掉测试服绑定吗？");
+    expect(message).not.toContain("owner_only");
+    expect(hostByTestId(tree.root, "detail-message").findAll((node) => node.props.testID === "turn-phase-chip" && typeof node.type === "string")).toHaveLength(1);
+    const prompt = texts(hostByTestId(tree.root, "detail-prompt")).join("|");
+    expect(prompt).not.toContain("Feishu · Single choice");
+    expect(prompt).toContain("owner_only");
   });
 
   it.each([false, true])("reads, opens and reveals nothing of another host's files on this machine (sidebar file panel %s)", async (panel) => {

@@ -7,9 +7,11 @@ import { isHtmlPath, revealPathRpc } from "../../shared/file-rpc";
 import { isMarkdownPath, isPdfPath, isSvgPath, pdfFileRpc, previewsAsText, textFileRpc, type TextFileErrorKind } from "../../shared/text-file-rpc";
 import { copyOpenerFallback, fileOpenError } from "../i18n/file-open-error";
 import { BlockPlacementContext, DETAILS_FONT_SIZE_REFERENCE, DetailsShellContext, type BlockEntry, type DetailsShellValue, type DetailsZoom } from "./contracts";
+import { createZoomControls } from "./shell/zoom-controls";
+import { PageFrame } from "./page-frame";
 import { registerBlock } from "./block-registry";
 import { beginDetailsOpen, detailsApi } from "./details-store";
-import { getTextFile, loadTextFile, useTextFile } from "./text-file-store";
+import { getTextFile, loadTextFile, useTextFile, type TextFileReply } from "./text-file-store";
 import { loadPdfFile, usePdfFile } from "./pdf-file-store";
 import { hostDocumentFrame, hostHtmlFrame, isPdfFilePanelRegistered, resolveUseFileUrl, usePdfBlobUrl, wrapSvgHtml } from "./host-frames";
 import type { RenderContext } from "../components/markdown/render/context";
@@ -47,6 +49,7 @@ const FILE_ERRORS: Record<TextFileErrorKind, { en: string; zh: string }> = {
 };
 
 const STRINGS = {
+  htmlTooLarge: { en: "The HTML file is larger than 10 MB", zh: "HTML 文件超过 10 MB" },
   loading: { en: "Loading…", zh: "正在读取…" },
 };
 
@@ -55,7 +58,8 @@ function say(text: { en: string; zh: string }, language = getEnhancerPreferences
 }
 
 /** The panel's message for a failed read. */
-export function fileErrorText(errorKind: TextFileErrorKind | null, error: string, language = getEnhancerPreferences().language): string {
+export function fileErrorText(errorKind: TextFileErrorKind | null, error: string, language = getEnhancerPreferences().language, path = ""): string {
+  if (errorKind === "too_large" && isHtmlPath(path)) return say(STRINGS.htmlTooLarge, language);
   if (!errorKind) return error;
   const message = say(FILE_ERRORS[errorKind], language);
   return errorKind === "read_failed" ? `${message}: ${error}` : message;
@@ -73,7 +77,7 @@ interface PreviewTarget {
   reveal: ((path: string) => void) | undefined;
 }
 
-type SidebarFile = Pick<PreviewTarget, "path" | "context" | "reveal"> & { bundle: boolean };
+type SidebarFile = Pick<PreviewTarget, "path" | "context" | "reveal"> & { bundle: boolean; remoteHostId?: string };
 type SidebarOpen = (
   file: SidebarFile, load?: ReturnType<typeof loadTextFile>, onMissing?: () => void, onUnreadable?: () => void,
 ) => void;
@@ -151,8 +155,8 @@ function SidebarFileShell({ file, close }: { file: SidebarFile; close(): void })
   const capabilities = useInputCapabilities();
   const paths = useContext(PathContext);
   const fallbackHome = useHomeDirectory(paths.home === undefined && !paths.foreign);
-  const home = paths.home ?? fallbackHome;
-  const read = useTextFile(file.path);
+  const home = file.remoteHostId ? undefined : paths.home ?? fallbackHome;
+  const read = useTextFile(file.path, file.remoteHostId);
   const shownPath = read?.status === "ready" && read.path ? read.path : file.path;
   const [wrapOn, toggleWrap] = usePanelWrap();
   const { detailsFontSize } = useEnhancerPreferences();
@@ -174,10 +178,11 @@ function SidebarFileShell({ file, close }: { file: SidebarFile; close(): void })
     navigable: false, hasBody: true, mounted: true, title, titleMono: true, compactTitle: true, subtitle: [],
     icon: "FileText", readsImage: false, render: () => null, copies: () => [],
   }), [file.path, title]);
+  const [zoomControls] = useState(createZoomControls);
   const shell = useMemo<DetailsShellValue>(() => ({
     agentId: SIDEBAR_FILE_AGENT, entry, form: "side", detent: "full", fullscreen: false,
-    pointer: capabilities.hover, index: 0, count: 0, canStep: NO_STEP, step: noop, close, back: close, zoom,
-  }), [entry, capabilities.hover, close, zoom]);
+    pointer: capabilities.hover, index: 0, count: 0, canStep: NO_STEP, step: noop, close, back: close, zoom, zoomControls,
+  }), [entry, capabilities.hover, close, zoom, zoomControls]);
   const [bodyScrolled, setBodyScrolled] = useState(false);
   const actions = useMemo<PreviewActions>(() => ({
     maximizable: false, maximized: false, maximize: noop, close, fill: true,
@@ -189,7 +194,7 @@ function SidebarFileShell({ file, close }: { file: SidebarFile; close(): void })
         <DetailsBodyScrolledContext.Provider value={bodyScrolled}>
           <TextZoomContext.Provider value={textZoom}>
             <NoComposerContext.Provider value>
-              <FilePreview {...file} />
+              <FilePreview {...file} onSidebarBack={web ? close : undefined} />
             </NoComposerContext.Provider>
           </TextZoomContext.Provider>
         </DetailsBodyScrolledContext.Provider>
@@ -199,7 +204,7 @@ function SidebarFileShell({ file, close }: { file: SidebarFile; close(): void })
 }
 
 /**
- * Web: Escape puts the sidebar's file away and returns to the task, before
+ * Web: Escape or Backspace puts the sidebar's file away and returns to the task, before
  * the board's own Escape would clear the selection (the board listens on
  * the way up and skips a handled key). The key is the panel's only while it
  * is shown (Paseo keeps hidden panes mounted), focus is in its board or
@@ -212,12 +217,14 @@ export function bindSidebarFileEscape(node: unknown, close: () => void): () => v
   const doc = panel?.ownerDocument;
   if (!panel || !doc) return () => {};
   const keydown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+    if (event.key !== "Escape" && event.key !== "Backspace") return;
+    if (event.repeat || event.isComposing || event.defaultPrevented) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (typeof panel.getClientRects !== "function" || panel.getClientRects().length === 0) return;
     const scope = panel.closest?.(KEY_OWNER) ?? panel;
-    const active = doc.activeElement;
+    const active = doc.activeElement as HTMLElement | null;
     if (active && active !== doc.body && !scope.contains(active)) return;
+    if (active?.isContentEditable || active?.closest?.('input, textarea, select, [role="textbox"]')) return;
     if (scope.querySelector?.('[data-testid="task-card-menu"]')) return;
     // The toolbar's "⋯" menu or a fullscreen image viewer takes Escape for itself.
     if (doc.querySelector?.('[data-testid="details-copy-menu"]')) return;
@@ -290,6 +297,12 @@ const useFileLayout = "useWorkspaceLayout" in pluginClient && typeof pluginClien
   ? pluginClient.useWorkspaceLayout as (workspaceId: string) => FileLayout
   : () => null;
 
+// Older hosts only provide installation-scoped RPCs.
+type HostTextRpc = (contract: typeof textFileRpc) => (serverId: string, input: { cwd: string; path: string }) => Promise<TextFileReply>;
+const useHostTextRpc = "useHostRpc" in pluginClient && typeof pluginClient.useHostRpc === "function"
+  ? pluginClient.useHostRpc as HostTextRpc
+  : () => null;
+
 /**
  * Routes a file press to the enclosing task sidebar or timeline details panel.
  */
@@ -304,6 +317,7 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
   const fallbackHome = useHomeDirectory((sidebar !== null || (placement !== null && blockDetails)) && paths.home === undefined);
   const home = paths.home ?? fallbackHome;
   const read = useRpc(textFileRpc);
+  const readHost = useHostTextRpc(textFileRpc);
   const readPdf = useRpc(pdfFileRpc);
   const toast = useToast();
   const pending = useRef<{ claim: () => boolean; surviveUnmount: boolean } | null>(null);
@@ -338,8 +352,19 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
     }
   }, []);
   if (!sidebar && (!placement || !blockDetails)) return null;
-  // Another machine's file: this plugin's server would read the same path on its own.
-  if (paths.foreign) return null;
+  if (paths.foreign) {
+    const { remoteHostId, cwd = "" } = paths;
+    if (!sidebar || !remoteHostId || !readHost || !hostHtmlFrame()) return null;
+    if (knownPath !== undefined && !isHtmlPath(fileLocation(knownPath).path)) return null;
+    return (target) => {
+      const file = previewTarget(target, cwd, false);
+      if (!file || !isHtmlPath(file.path)) return false;
+      const { path } = file;
+      const load = loadTextFile(path, (next) => readHost(remoteHostId, { cwd, path: next }), remoteHostId);
+      sidebar({ path, context, remoteHostId, reveal: undefined, bundle: false }, load);
+      return true;
+    };
+  }
   const reveal = context.onRevealPath ?? paths.reveal;
   const cwd = paths.cwd ?? "";
   // Only pass an explicit workspace directory (never fall back to a bare cwd root,
@@ -386,7 +411,7 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
       const language = getEnhancerPreferences().language;
       const message = pdf && errorKind === "too_large"
         ? (resolveLanguage(language) === "zh" ? "PDF 超过 10 MB，请用外部应用打开" : "The PDF is larger than 10 MB; open it externally")
-        : fileErrorText(errorKind, error, language);
+        : fileErrorText(errorKind, error, language, resolvedPath ?? absolutePath);
       const separator = resolveLanguage(language) === "zh" ? "：" : ": ";
       toast.error(errorKind === "missing" || errorKind === "ambiguous" ? message + separator + shortenHome(resolvedPath ?? absolutePath, home) : message);
     };
@@ -490,7 +515,23 @@ function folderOf(path: string): string {
   return cut > 0 ? path.slice(0, cut) : cut === 0 ? "/" : "";
 }
 
-const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, reveal, bundle }: { agentId?: string; at?: number; bundle?: boolean; path: string; context: FilePreviewContext; reveal: ((path: string) => void) | undefined }) {
+// Key events inside the sandbox do not bubble to the board. Only the sidebar
+// listens for this message, and the page can only dismiss its own preview.
+const SIDEBAR_BACK = "better-paseo:sidebar-file-back";
+const sidebarBackScript = `<script>
+window.addEventListener("keydown", function (event) {
+  if (event.key !== "Escape" && event.key !== "Backspace") return;
+  if (event.defaultPrevented || event.repeat || event.isComposing) return;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const active = document.activeElement;
+  if (active && (active.isContentEditable || active.closest('input, textarea, select, [role="textbox"]'))) return;
+  if (document.querySelector("dialog[open]")) return;
+  event.preventDefault();
+  window.parent.postMessage("${SIDEBAR_BACK}", "*");
+});
+</script>`;
+
+const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, reveal, bundle, remoteHostId, onSidebarBack }: { onSidebarBack?: () => void; remoteHostId?: string; agentId?: string; at?: number; bundle?: boolean; path: string; context: FilePreviewContext; reveal: ((path: string) => void) | undefined }) {
   const { tokens, metrics, variant } = context;
   const { language } = useEnhancerPreferences();
   // Opening reveals the file on the daemon's machine, which a phone cannot see: as the image viewer, no button there.
@@ -498,7 +539,7 @@ const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, 
   const touchFirst = capabilities.touch && !capabilities.hover;
   // A relative link inside the file names a file beside it.
   const outer = useContext(PathContext);
-  const file = useTextFile(path);
+  const file = useTextFile(path, remoteHostId);
   const shownPath = file?.status === "ready" && file.path ? file.path : path;
   const folder = folderOf(shownPath);
   const revealPath = useRpc(revealPathRpc);
@@ -545,13 +586,17 @@ const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, 
     const htmlSource = svg ? wrapSvgHtml(text, tokens.isDark) : text;
     body = (
       <View testID="file-html-preview" style={{ flex: 1, minHeight: 360 }}>
-        <HtmlFrame html={htmlSource} fill scrollEnabled testID="file-html-frame" />
+        <PageFrame Frame={HtmlFrame} tokens={tokens}
+          html={onSidebarBack && html ? htmlSource + sidebarBackScript : htmlSource}
+          onMessage={onSidebarBack && html ? (value) => { if (value === SIDEBAR_BACK) onSidebarBack(); } : undefined}
+          frameId="file-html-frame"
+        />
       </View>
     );
   } else if (text !== null) {
     body = <PreviewLines text={text} lines={lines} tokens={tokens} style={mono} />;
   } else {
-    const message = file?.status === "error" ? fileErrorText(file.errorKind, file.error, language) : say(STRINGS.loading, language);
+    const message = file?.status === "error" ? fileErrorText(file.errorKind, file.error, language, file.path ?? shownPath) : say(STRINGS.loading, language);
     body = <View style={{ paddingVertical: space.md }}>
       <Text style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi,
         fontSize: TYPE.label.size, lineHeight: TYPE.label.lineHeight }}>{message}</Text>
@@ -563,7 +608,6 @@ const FilePreview = memo(function FilePreview({ agentId, at = 0, path, context, 
   const toggle = renderable && text !== null ? { icon: raw ? "Eye" : "Code", label: toggleLabel, onPress: () => setRaw((value) => !value) } : null;
   // A page's render / source toggle sits with its actions on the right; Markdown keeps it beside the wrap toggle.
   const pageToggle = toggle !== null && !markdown;
-  // The rendered page scales itself: the text size controls size nothing there.
   return <>
     <HoverPreviewHeader tokens={tokens} icon="FileText" iconLabel={agentId ? undefined : shownPath.split(/[\\/]/).pop()}
       textSize={!htmlShown}
