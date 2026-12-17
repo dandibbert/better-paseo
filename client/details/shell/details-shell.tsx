@@ -378,17 +378,17 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const bodyScroll = useMemo(() => createBodyScroll(), []);
   const zoomControls = useMemo(() => createZoomControls(), []);
 
-  // Phones keep the timeline's body size; tablets use a denser 7/8 ratio.
-  // The saved pinch value scales either relative to the host's content size.
   const { detailsFontSize } = useEnhancerPreferences();
   const [liveZoom, setLiveZoom] = useState<number | null>(null);
   const zooms = Platform.OS !== "web";
   const window = useWindowDimensions();
-  const proseScale = Math.min(window.width, window.height) < DETAILS_BREAKPOINTS.drawerEnter ? 1 : 7 / 8;
+  const tabletSize = Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
+  // Reset matches the timeline on native tablets. Phones and web keep their existing scale.
+  const reference = zooms && tabletSize ? DETAILS_FONT_SIZE_DEFAULT : DETAILS_FONT_SIZE_REFERENCE;
   const textSize = liveZoom ?? detailsFontSize;
-  const textZoom = useMemo(() => zooms ? Math.round(tokens.typography.content.size * proseScale * textSize / DETAILS_FONT_SIZE_REFERENCE)
-    : textSize === DETAILS_FONT_SIZE_REFERENCE ? 0 : { scale: textSize / DETAILS_FONT_SIZE_REFERENCE },
-  [zooms, tokens.typography.content.size, proseScale, textSize]);
+  const textZoom = useMemo(() => zooms ? Math.round(tokens.typography.content.size * textSize / reference)
+    : textSize === reference ? 0 : { scale: textSize / reference },
+  [zooms, tokens.typography.content.size, textSize, reference]);
   const zoomRef = useRef(textSize);
   zoomRef.current = textSize;
   const zoom = useMemo<DetailsZoom>(() => ({
@@ -531,7 +531,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
       onExited={onExited}
       wide={fullscreen}
       resizable={pointer && Platform.OS === "web" || Platform.OS === "ios" && Platform.isPad
-        || Platform.OS === "android" && Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter}
+        || Platform.OS === "android" && tabletSize}
       onResizeStart={() => { if (fullscreen) detailsApi.setFullscreen(agentId, false); }}
       onWidthChange={(width) => timelineSpace.current?.setWidth(width)}
       onOutside={close}

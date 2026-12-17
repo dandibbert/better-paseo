@@ -214,8 +214,14 @@ export interface TaskChild {
   /** The child's lane and timing, for its row's start and timer as the card footer draws them. */
   lane?: LaneId;
   timing?: TaskTiming;
-  /** The child is idle but its own subtasks still run (`TaskCard.waitingOnSubtasks`). */
+  /** The child is idle but its own subtasks or awaited work still run (`TaskCard.waitingOnSubtasks`). */
   waitingOnSubtasks?: boolean;
+  /**
+   * Running or waiting for input, yet Stop reaches no turn through it: its own
+   * turn has ended and no Paseo descendant runs one (it waits on background
+   * work, or only on attention). Its parent's Stop leaves it out.
+   */
+  stopless?: true;
 }
 
 export interface TaskCard {
@@ -254,9 +260,10 @@ export interface TaskCard {
   /** Direct children only; grandchildren unfold on the child's own card. */
   children: TaskChild[];
   /**
-   * The agent is idle but a subtask still runs or waits for input, so the
-   * task is not done: the card sits in the running lane with the running ring
-   * while its own turn has ended. `turnRunning` tells the two apart.
+   * The agent is idle but a subtask still runs or waits for input, or the
+   * daemon still counts work it waits on (`waitingOn`), so the task is not
+   * done: the card sits in the running lane with the running ring while its
+   * own turn has ended. `turnRunning` tells the two apart.
    */
   waitingOnSubtasks?: boolean;
   /** The daemon's count of pending work and agent notifications. It does not identify stop targets. */

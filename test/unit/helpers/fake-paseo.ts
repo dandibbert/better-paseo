@@ -62,38 +62,50 @@ interface Observer {
   error?(error: unknown): void;
 }
 
-interface AgentSubscription {
+interface ListSubscription {
   id: string;
-  options: PaseoAgentListOptions;
+  /** A reconnect answers the pending list on the new connection, or rejects it. */
+  reconnect?: (error?: Error) => void;
   observers: Set<Observer>;
-  members: Set<string>;
-  snapshot: () => unknown;
   released: boolean;
   /** Messages sent before anyone subscribed, replayed to the first observer as the SDK does. */
   buffered?: unknown[];
+  /** Each agent's last update since its snapshot was taken, until the daemon answers (`holdSnapshotAnswers`). */
+  bootstrapping?: Map<string, unknown>;
   /** False until the daemon answered the list (`ready`). */
   answered?: boolean;
 }
 
-interface PlainSubscription {
-  id: string;
-  observers: Set<Observer>;
-  snapshot: () => unknown;
-  released: boolean;
+interface AgentSubscription extends ListSubscription {
+  options: PaseoAgentListOptions;
+  members: Set<string>;
+  /**
+   * As the daemon's `includedAgentIds`: the agents this subscription told the
+   * client of (its snapshot, then each upsert). A remove goes only to a
+   * subscription that holds the agent here; null (a snapshot with more pages)
+   * sends every remove.
+   */
+  included?: Set<string> | null;
+}
+
+interface PlainSubscription extends ListSubscription {
   workspaceFilter?: PaseoWorkspaceListOptions["filter"];
-  /** Messages sent before anyone subscribed, replayed to the first observer as the SDK does. */
-  buffered?: unknown[];
-  /** False until the daemon answered the list (`ready`). */
-  answered?: boolean;
 }
 
 /**
  * Send an update to a subscription's observers, or keep it for the first one
  * (`OwnedSubscriptions.observe` buffers what arrives before `subscribe`).
  */
-function deliverUpdate(sub: { observers: Set<Observer>; released: boolean; buffered?: unknown[]; answered?: boolean }, message: unknown) {
+function deliverUpdate(sub: ListSubscription, message: unknown) {
+  if (sub.released) return;
+  // Its snapshot already taken, the daemon keeps each agent's last update until it answers (`bufferOrEmit`).
+  if (sub.bootstrapping) {
+    const payload = (message as { payload?: { agent?: { id: string }; agentId?: string } }).payload;
+    sub.bootstrapping.set(payload?.agent?.id ?? payload?.agentId ?? String(sub.bootstrapping.size), message);
+    return;
+  }
   // Before the daemon answers, its snapshot (taken when it answers) already holds this.
-  if (sub.released || sub.answered === false) return;
+  if (sub.answered === false) return;
   if (sub.observers.size === 0) {
     (sub.buffered ??= []).push(message);
     return;
@@ -228,7 +240,24 @@ function pageLimit(limit: number | undefined): number {
   return limit ?? DAEMON_PAGE_LIMIT;
 }
 
-const STATUS_PRIORITY: Record<string, number> = { running: 2, initializing: 3, error: 1, idle: 4, closed: 4 };
+/** What an agent waits on, as the daemon counts it (`getAgentWaitingOn`). */
+function waitingOnOf(agent: Agent): number {
+  const described = agent as Agent & { waitingOn?: number; backgroundWork?: { count: number; runningCount?: number } | null };
+  return described.waitingOn ?? described.backgroundWork?.runningCount ?? described.backgroundWork?.count ?? 0;
+}
+
+/**
+ * The daemon's `status_priority` (`getAgentStatusPriority`, Paseo 0.21): a
+ * request, an unread failure, a busy agent (a turn, or work it waits on), one
+ * starting, then the rest.
+ */
+function statusPriority(agent: Agent): number {
+  if ((agent.pendingPermissions?.length ?? 0) > 0 || agent.attentionReason === "permission") return 0;
+  if (agent.requiresAttention && agent.attentionReason === "error") return 1;
+  if (agent.status === "running" || waitingOnOf(agent) > 0) return 2;
+  if (agent.status === "initializing") return 3;
+  return 4;
+}
 
 function matches(agent: Agent, options: PaseoAgentListOptions): boolean {
   const filter = options.filter;
@@ -255,7 +284,13 @@ function compareWorkspaces(left: Pick<PaseoWorkspace, "activityAt" | "id">, righ
 
 /** The cursor of a page that ends on this agent: its sort key, so the next page starts after it. */
 export function keysetCursor(agent: Agent): string {
-  return `key:${JSON.stringify({ id: agent.id, updatedAt: agent.updatedAt, createdAt: agent.createdAt, title: agent.title, status: agent.status })}`;
+  const described = agent as Agent & { waitingOn?: number; backgroundWork?: unknown };
+  return `key:${JSON.stringify({
+    id: agent.id, updatedAt: agent.updatedAt, createdAt: agent.createdAt, title: agent.title, status: agent.status,
+    // What `status_priority` reads, so a later page starts after this key.
+    pendingPermissions: agent.pendingPermissions, attentionReason: agent.attentionReason, requiresAttention: agent.requiresAttention,
+    waitingOn: described.waitingOn, backgroundWork: described.backgroundWork,
+  })}`;
 }
 
 function compare(left: Agent, right: Agent, options: PaseoAgentListOptions): number {
@@ -265,7 +300,7 @@ function compare(left: Agent, right: Agent, options: PaseoAgentListOptions): num
     if (key === "updated_at") delta = Date.parse(left.updatedAt) - Date.parse(right.updatedAt);
     else if (key === "created_at") delta = Date.parse(left.createdAt) - Date.parse(right.createdAt);
     else if (key === "title") delta = (left.title ?? "").localeCompare(right.title ?? "");
-    else if (key === "status_priority") delta = (STATUS_PRIORITY[left.status] ?? 9) - (STATUS_PRIORITY[right.status] ?? 9);
+    else if (key === "status_priority") delta = statusPriority(left) - statusPriority(right);
     if (delta !== 0) return sign * delta;
   }
   return left.id.localeCompare(right.id);
@@ -307,6 +342,32 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     return workspace;
   };
   for (const agent of agents.values()) ensureWorkspace(agent);
+  /**
+   * The daemon's workspace `waitingOn`: the sum over its agents that are not
+   * background or archived (Paseo 0.21). Absent until one of them waits, as
+   * a fixture's workspace leaves it out.
+   */
+  const workspaceWaiting = (workspaceId: string): number => {
+    let sum = 0;
+    for (const agent of agents.values()) {
+      if (agent.workspaceId !== workspaceId || agent.background || agent.archivedAt) continue;
+      sum += waitingOnOf(agent);
+    }
+    return sum;
+  };
+  /** The workspace with its count brought up to date; null when it did not change. */
+  const withWaiting = (workspaceId: string | undefined): PaseoWorkspace | null => {
+    const workspace = workspaceId ? workspaces.get(workspaceId) : undefined;
+    if (!workspace) return null;
+    const current = (workspace as PaseoWorkspace & { waitingOn?: number }).waitingOn;
+    const next = workspaceWaiting(workspace.id);
+    if ((current ?? 0) === next) return null;
+    return { ...workspace, waitingOn: next } as PaseoWorkspace;
+  };
+  for (const workspace of [...workspaces.values()]) {
+    const counted = withWaiting(workspace.id);
+    if (counted) workspaces.set(counted.id, counted);
+  }
   /** Archived workspaces: their records are kept, so their agents are still listed, but the workspace list leaves them out. */
   const archivedWorkspaceIds = new Set<string>(options.archivedWorkspaceIds ?? []);
   let projects = [...(options.projects ?? [])];
@@ -320,6 +381,8 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
   let nextId = 1;
   /** Holds the ready of subscriptions opened while it is set (`holdReady`); their snapshot is still taken when asked. */
   let readyGate: Promise<void> | null = null;
+  /** `holdSnapshotAnswers`: agent lists take their snapshot at once and answer when this opens. */
+  let answerGate_: { gate: Promise<void>; match: (options: PaseoAgentListOptions) => boolean } | null = null;
   /** `agents.list` calls to reject, first match first (`failNextAgentList`). */
   const listFailures: Array<{ match: (options: PaseoAgentListOptions) => boolean; message: string }> = [];
 
@@ -356,8 +419,11 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     };
   }
 
+  function matchingAgentIds(options: PaseoAgentListOptions) {
+    return new Set([...agents.values()].filter((agent) => matchesAgent(agent, options)).map((agent) => agent.id));
+  }
+
   function makeSubscription<T>(sub: PlainSubscription | AgentSubscription, snapshot: () => T, onRelease: () => void) {
-    sub.snapshot = snapshot;
     // As the SDK (`OwnedSubscriptions.observe`): the snapshot is the daemon's
     // answer, taken when it answers (one socket, so it comes after everything
     // the daemon sent before it and before everything after); messages sent
@@ -366,12 +432,33 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     // object `ready` resolves with.
     let answered: (T & { subscriptionId: string }) | null = null;
     sub.answered = false;
-    const ready = options.stalled ? new Promise<never>(() => {}) : (readyGate ?? Promise.resolve()).then(() => {
-      sub.answered = true;
-      sub.buffered = [];
-      answered = { ...snapshot(), subscriptionId: sub.id };
-      for (const observer of sub.observers) observer.snapshot(answered);
-      return answered;
+    // Under `holdSnapshotAnswers`, an agent list's snapshot is taken now and answered later, as the daemon does.
+    const bootstrap = "members" in sub && answerGate_?.match(sub.options) ? answerGate_.gate : null;
+    const taken = bootstrap ? snapshot() : null;
+    if (bootstrap) sub.bootstrapping = new Map();
+    const ready = new Promise<T & { subscriptionId: string }>((resolve, reject) => {
+      const answer = (list: T) => {
+        sub.answered = true;
+        sub.buffered = [];
+        answered = { ...list, subscriptionId: sub.id };
+        if ("members" in sub) sub.included = includedOf(answered);
+        for (const observer of sub.observers) observer.snapshot(answered);
+        const pending = sub.bootstrapping;
+        sub.bootstrapping = undefined;
+        if (pending) flushBootstrapped(sub as AgentSubscription, answered, pending);
+        resolve(answered);
+      };
+      sub.reconnect = (error) => {
+        // OwnedSubscriptions drops the old connection's snapshot and updates.
+        sub.bootstrapping = undefined;
+        if (error) return reject(error);
+        if ("members" in sub) sub.members = matchingAgentIds(sub.options);
+        answer(snapshot());
+      };
+      if (options.stalled) return;
+      void (bootstrap ?? readyGate ?? Promise.resolve()).then(() => {
+        if (!sub.answered && !sub.released) answer(taken ?? snapshot());
+      }).catch(reject);
     });
     return {
       get subscriptionId() {
@@ -394,24 +481,58 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     };
   }
 
-  function failResubscribe(sub: PlainSubscription | AgentSubscription, message: string, drop: () => void) {
+  function failResubscribe(sub: ListSubscription, message: string, drop: () => void) {
     const error = new Error(message);
+    sub.reconnect!(error);
     for (const observer of [...sub.observers]) observer.error?.(error);
     sub.released = true;
     sub.observers.clear();
     drop();
   }
 
+  /**
+   * The updates kept while a snapshot waited for its answer, sent after it as
+   * the daemon's `flushBootstrapped` does: an upsert older than the
+   * snapshot's copy is dropped, and a remove goes only for an agent the
+   * snapshot told of (unless it had more pages).
+   */
+  function flushBootstrapped(sub: AgentSubscription, snapshot: unknown, pending: Map<string, unknown>) {
+    const copies = new Map(((snapshot as { entries?: Array<{ agent: Agent }> }).entries ?? []).map((entry) => [entry.agent.id, entry.agent]));
+    for (const message of pending.values()) {
+      const payload = (message as { payload: { kind: string; agent?: Agent; agentId?: string } }).payload;
+      if (payload.kind === "upsert" && payload.agent) {
+        const copy = copies.get(payload.agent.id);
+        if (copy && Date.parse(payload.agent.updatedAt) < Date.parse(copy.updatedAt)) continue;
+        sub.included?.add(payload.agent.id);
+      } else if (payload.agentId && sub.included && !sub.included.delete(payload.agentId)) {
+        continue;
+      }
+      deliverUpdate(sub, message);
+    }
+  }
+
+  /** What a subscription's snapshot tells the client of, as the daemon reads it (`resolveAgentSubscriptionSnapshotIds`). */
+  function includedOf(snapshot: unknown): Set<string> | null {
+    const list = snapshot as { entries?: Array<{ agent: { id: string } }>; pageInfo?: { hasMore?: boolean } };
+    if (list.pageInfo?.hasMore) return null;
+    return new Set((list.entries ?? []).map((entry) => entry.agent.id));
+  }
+
+  function sendUpsert(sub: AgentSubscription, agent: Agent) {
+    sub.members.add(agent.id);
+    sub.included?.add(agent.id);
+    deliverUpdate(sub, { type: "agent_update", payload: { subscriptionId: sub.id, kind: "upsert", agent, project: placementOf(agent) } });
+  }
+
   function pushAgent(agent: Agent | null, removedId: string | null) {
     for (const sub of agentSubs) {
       const id = agent?.id ?? removedId!;
-      const inNow = agent !== null && matchesAgent(agent, sub.options);
-      if (inNow) {
-        sub.members.add(id);
-        const message = { type: "agent_update", payload: { subscriptionId: sub.id, kind: "upsert", agent, project: placementOf(agent!) } };
-        deliverUpdate(sub, message);
+      if (agent && matchesAgent(agent, sub.options)) {
+        sendUpsert(sub, agent);
       } else {
         sub.members.delete(id);
+        // The daemon never sends a remove for an agent it did not tell this subscription of (`emitLiveUpdate`).
+        if (sub.included && !sub.included.delete(id)) continue;
         const message = { type: "agent_update", payload: { subscriptionId: sub.id, kind: "remove", agentId: id } };
         deliverUpdate(sub, message);
       }
@@ -432,8 +553,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
         id: `sub-${nextId++}`,
         options: listOptions,
         observers: new Set(),
-        members: new Set([...agents.values()].filter((agent) => matchesAgent(agent, listOptions)).map((agent) => agent.id)),
-        snapshot: () => ({ requestId: result.requestId, ...page(listOptions) }),
+        members: matchingAgentIds(listOptions),
         released: false,
       };
       agentSubs.add(sub);
@@ -503,7 +623,6 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
         id: `sub-${nextId++}`,
         workspaceFilter: listOptions.filter,
         observers: new Set(),
-        snapshot: () => ({ requestId, ...page() }),
         released: false,
       };
       workspaceSubs.add(sub);
@@ -535,15 +654,11 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
       const sub: PlainSubscription = {
         id: `sub-${nextId++}`,
         observers: new Set(),
-        snapshot: () => ({ requestId: result.requestId, labels: [...labels] }),
         released: false,
       };
       labelSubs.add(sub);
-      return {
-        ...result,
-        subscriptionId: sub.id,
-        subscription: makeSubscription(sub, () => ({ requestId: result.requestId, labels: [...labels] }), () => labelSubs.delete(sub)),
-      };
+      const subscription = makeSubscription(sub, () => ({ requestId: result.requestId, labels: [...labels] }), () => labelSubs.delete(sub));
+      return { ...(await subscription.ready), subscription };
     };
     projectActions.icon = async (projectId: string) => {
       calls.push({ method: "projects.icon", input: { projectId } });
@@ -592,13 +707,22 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     upsertAgent(agent: Agent, placement?: Placement) {
       const workspace = ensureWorkspace(agent);
       if (workspace) this.upsertWorkspace(workspace);
+      const before = agents.get(agent.id)?.workspaceId;
       agents.set(agent.id, agent);
       if (placement) placements.set(agent.id, placement);
       pushAgent(agent, null);
+      // As the daemon: the agent's update, then its workspace's, whose count changed.
+      for (const id of new Set([before, agent.workspaceId])) {
+        const counted = withWaiting(id);
+        if (counted) this.upsertWorkspace(counted);
+      }
     },
     removeAgent(agentId: string) {
+      const before = agents.get(agentId)?.workspaceId;
       agents.delete(agentId);
       pushAgent(null, agentId);
+      const counted = withWaiting(before);
+      if (counted) this.upsertWorkspace(counted);
     },
     /** Drop an agent without telling any subscription, as a delete made by another client looks to this one. */
     forgetAgent(agentId: string) {
@@ -614,9 +738,28 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
         open();
       };
     },
+    /**
+     * Take the snapshot of each matching agent list subscribed to from now on at once,
+     * and answer it when the returned function runs, as the daemon does
+     * between reading a list and sending it: each agent's last update
+     * meanwhile follows the answer (`flushBootstrapped`).
+     */
+    holdSnapshotAnswers(match: (options: PaseoAgentListOptions) => boolean = () => true): () => void {
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      answerGate_ = { gate, match };
+      return () => {
+        if (answerGate_?.gate === gate) answerGate_ = null;
+        open();
+      };
+    },
     /** Open subscriptions without the hold again; those opened under it stay held until its release. */
     stopHolding() {
       readyGate = null;
+    },
+    /** The workspace as the fake holds it now (with its derived `waitingOn`). */
+    workspace(id: string): PaseoWorkspace | undefined {
+      return workspaces.get(id);
     },
     /** Reject the next `agents.list` whose options match. */
     failNextAgentList(match: (options: PaseoAgentListOptions) => boolean = () => true, message = "agents.list failed") {
@@ -630,6 +773,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
       for (const sub of agentSubs) {
         if (!sub.options.filter?.statuses?.includes("running")) continue;
         sub.members.delete(agentId);
+        sub.included?.delete(agentId);
         const message = { type: "agent_update", payload: { subscriptionId: sub.id, kind: "remove", agentId } };
         deliverUpdate(sub, message);
       }
@@ -637,6 +781,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     removeFromAgentSubscriptions(agentId: string) {
       for (const sub of agentSubs) {
         if (!sub.members.delete(agentId)) continue;
+        sub.included?.delete(agentId);
         const message = { type: "agent_update", payload: { subscriptionId: sub.id, kind: "remove", agentId } };
         deliverUpdate(sub, message);
       }
@@ -645,6 +790,8 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
       ensureWorkspace(agent);
       agents.set(agent.id, agent);
       if (placement) placements.set(agent.id, placement);
+      const counted = withWaiting(agent.workspaceId);
+      if (counted) workspaces.set(counted.id, counted);
     },
     upsertWorkspace(workspace: PaseoWorkspace) {
       workspaces.set(workspace.id, workspace);
@@ -673,9 +820,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     /** Send an upsert of this agent to the agent subscriptions whose options match, without changing the table. */
     pushUpsertTo(agent: Agent, match: (options: PaseoAgentListOptions) => boolean) {
       for (const sub of agentSubs) {
-        if (!("members" in sub) || !match((sub as AgentSubscription).options)) continue;
-        (sub as AgentSubscription).members.add(agent.id);
-        deliverUpdate(sub, { type: "agent_update", payload: { subscriptionId: sub.id, kind: "upsert", agent, project: placementOf(agent) } });
+        if (match(sub.options)) sendUpsert(sub, agent);
       }
     },
     /** Delete an agent from the table without telling any subscription: a read by id then finds nothing. */
@@ -688,7 +833,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
      */
     pushRemoveTo(agentId: string, match: (options: PaseoAgentListOptions) => boolean) {
       for (const sub of agentSubs) {
-        if (!("members" in sub) || !match((sub as AgentSubscription).options)) continue;
+        if (!match(sub.options)) continue;
         deliverUpdate(sub, { type: "agent_update", payload: { subscriptionId: sub.id, kind: "remove", agentId } });
       }
     },
@@ -742,8 +887,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     reconnectOldestWorkspaceSubscription() {
       const sub = [...workspaceSubs][0];
       if (!sub) throw new Error("no workspace subscription");
-      const snapshot = { ...(sub.snapshot() as object), subscriptionId: sub.id };
-      for (const observer of sub.observers) observer.snapshot(snapshot);
+      sub.reconnect!();
     },
     /** Let later list calls through at once; the calls already held stay held until their release. */
     passNewPages() {
@@ -790,17 +934,13 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     reconnectAgentSubscription(index = 0) {
       const sub = [...agentSubs][index];
       if (!sub) return;
-      sub.members = new Set([...agents.values()].filter((agent) => matchesAgent(agent, sub.options)).map((agent) => agent.id));
-      const snapshot = { ...(sub.snapshot() as object), subscriptionId: sub.id };
-      for (const observer of sub.observers) observer.snapshot(snapshot);
+      sub.reconnect!();
     },
     /** Send a fresh snapshot to the oldest agent subscription whose options match, as its own reconnect would. */
     reconnectAgentSubscriptionWhere(match: (options: PaseoAgentListOptions) => boolean) {
-      const sub = [...agentSubs].find((candidate) => "members" in candidate && match((candidate as AgentSubscription).options)) as AgentSubscription | undefined;
+      const sub = [...agentSubs].find((candidate) => match(candidate.options));
       if (!sub) throw new Error("no matching agent subscription");
-      sub.members = new Set([...agents.values()].filter((agent) => matchesAgent(agent, sub.options)).map((agent) => agent.id));
-      const snapshot = { ...(sub.snapshot() as object), subscriptionId: sub.id };
-      for (const observer of sub.observers) observer.snapshot(snapshot);
+      sub.reconnect!();
     },
     /**
      * The reconnect's re-subscribe of the oldest agent subscription whose
@@ -808,7 +948,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
      * observer's `error`, then the subscription is let go (no more messages).
      */
     failAgentResubscribeWhere(match: (options: PaseoAgentListOptions) => boolean, message = "resubscribe failed") {
-      const sub = [...agentSubs].find((candidate) => "members" in candidate && match((candidate as AgentSubscription).options)) as AgentSubscription | undefined;
+      const sub = [...agentSubs].find((candidate) => match(candidate.options));
       if (!sub) throw new Error("no matching agent subscription");
       failResubscribe(sub, message, () => agentSubs.delete(sub));
     },
@@ -819,13 +959,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
       failResubscribe(sub, message, () => workspaceSubs.delete(sub));
     },
     reconnectSubscriptions() {
-      for (const sub of agentSubs) {
-        if ("members" in sub) sub.members = new Set([...agents.values()].filter((agent) => matchesAgent(agent, sub.options)).map((agent) => agent.id));
-      }
-      for (const sub of [...agentSubs, ...workspaceSubs, ...labelSubs]) {
-        const snapshot = { ...(sub.snapshot() as object), subscriptionId: sub.id };
-        for (const observer of sub.observers) observer.snapshot(snapshot);
-      }
+      for (const sub of [...agentSubs, ...workspaceSubs, ...labelSubs]) sub.reconnect!();
     },
   };
 }

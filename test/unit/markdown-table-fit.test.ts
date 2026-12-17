@@ -26,7 +26,7 @@ import "./helpers/quiet-renderer";
 import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import { lexBlock } from "../../client/components/markdown/lex";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
-import { buildStyles, variantMetrics } from "../../client/components/markdown/render/styles";
+import { buildStyles, TABLE_SCROLL_GUTTER, TABLE_SCROLL_PULL, variantMetrics } from "../../client/components/markdown/render/styles";
 import type { RenderContext } from "../../client/components/markdown/render/context";
 import { columnWidths, MdTable } from "../../client/components/markdown/render/table";
 import { TABLE_CELL_TEST_ID } from "../../client/components/markdown/render/table-selection";
@@ -187,6 +187,15 @@ describe("Markdown table width fitting (#56)", () => {
     expect(width(0)).toBe(179);
     expect(width(8)).toBe(179);
     expect(hints()).toHaveLength(1);
+    // An inner shadow: one gradient from clear to dark at the right edge,
+    // over the frame only, not the scroll gutter below it.
+    const shadow = hints()[0]!;
+    expect(shadow.children).toHaveLength(0);
+    const paint = Object.assign({}, ...[shadow.props.style].flat(Infinity));
+    expect(paint.backgroundColor).toBeUndefined();
+    const image: string = paint.experimental_backgroundImage ?? paint.backgroundImage;
+    expect(image).toMatch(/^linear-gradient\(to right, rgba\(0, 0, 0, 0\) 0%, .*rgba\(0, 0, 0, 0\.\d+\) 100%\)$/);
+    expect(paint.bottom).toBe(TABLE_SCROLL_GUTTER - TABLE_SCROLL_PULL);
 
     // Scrolling to the right edge dismisses the overflow fade.
     const scroller = renderer.root.find((node: ReactTestInstance) => typeof node.props.onScroll === "function");
