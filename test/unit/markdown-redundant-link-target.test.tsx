@@ -168,7 +168,12 @@ describe("redundant parenthesized link destinations", () => {
     const iosSource = nativeProseSource(paragraphTokens(withDuplicate));
     expect(iosSource.markdown).toBe("前后对比预览页：[**查看前后对比**](bc-prose://0)");
     expect(iosSource.links).toEqual([
-      { kind: "file", target: "/tmp/fix-toolbar/index.html", copyLabel: "查看前后对比" },
+      {
+        kind: "file",
+        target: "/tmp/fix-toolbar/index.html",
+        href: "/tmp/fix-toolbar/index.html",
+        copyLabel: "查看前后对比",
+      },
     ]);
 
     // Table width measurement ignores dropped redundant suffix
