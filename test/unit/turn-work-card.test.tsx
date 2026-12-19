@@ -38,7 +38,7 @@ vi.mock("../../client/components/tool-callouts", () => ({
 }));
 
 import { TurnWorkCard, callKind, callKinds } from "../../client/components/turn-work-card";
-import { buildThemeTokens, radiusV2, withAlpha } from "../../client/components/theme-tokens";
+import { buildThemeTokens, radiusV2 } from "../../client/components/theme-tokens";
 import { createTurnFooterStore } from "../../client/state/turn-footers";
 import { collectTurnWork, splitTurns } from "../../client/state/turn-work";
 import { updateEnhancerPreferences, getEnhancerPreferences } from "../../client/preferences";
@@ -164,7 +164,10 @@ describe("turn work card", () => {
   });
   it("closed: the work row and the file header, no paths", () => {
     const shown = texts();
-    expect(shown).toEqual(["工作过程 · 7 步 · 7 次工具调用", "已编辑 4 个文件"]);
+    expect(shown).toEqual(["工作过程", " · 7 步 · 7 次工具调用", "已编辑 4 个文件"]);
+    const [title, counts] = titleRow("工作过程 · 7 步 · 7 次工具调用").findAll((node) => String(node.type) === "Text");
+    expect(StyleSheet.flatten(title!.props.style).fontWeight).toBe("500");
+    expect(StyleSheet.flatten(counts!.props.style).fontWeight).toBe("400");
     expect(renderer.root.findByProps({ testID: "work-files:agent" }).props.accessibilityState).toEqual({ expanded: false });
     expect(byType("ToolCallout")).toHaveLength(0);
     expect(byType("FileEditsPreview")).toHaveLength(0);
@@ -297,9 +300,9 @@ describe("turn work card", () => {
       .map((number) => number.children.join("")))
       .toEqual(["1", "2", "3", "4", "5", "6", "7"]);
     expect(cells.map((cell) => StyleSheet.flatten(cell.props.style).backgroundColor)).toEqual([
-      undefined, withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04), undefined,
-      withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04), undefined,
-      withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04), undefined,
+      undefined, tokens.row.stripe, undefined,
+      tokens.row.stripe, undefined,
+      tokens.row.stripe, undefined,
     ]);
     const close = panel.root.findAll((node) => node.props?.accessibilityLabel === "关闭详情" && typeof node.props.onPress === "function").at(-1)!;
     expect(close).toBeDefined();
@@ -519,6 +522,71 @@ describe("turn work card", () => {
       expect(tipText()).toBeNull();
     });
 
+    it("surfaces a compact × N failed-calls pill with a 'N 次失败' hover tooltip that opens details pre-filtered to failures", () => {
+      caps.hover = true;
+      const store = createTurnFooterStore(() => ({ refetch: vi.fn(), subscribe: vi.fn() }));
+      const failedRead = { ...tool("f1", { type: "read", filePath: "missing.swift" }, "Read"), status: "failed", error: "not found" } as ToolCallTimelineItem;
+      const failedCmd = { ...tool("f2", { type: "shell", command: "python3 - << 'PY'", exitCode: 1 }, "Bash"), status: "failed", error: "Traceback" } as ToolCallTimelineItem;
+      const work = turn([failedRead, failedCmd]);
+      expect(work.failedCalls).toBe(2);
+      act(() => { renderer.update(<><Probe /><TurnWorkCard agentId="agent" at={10000} work={work} store={store} tokens={tokens} compact={false} /></>); });
+      settleForm("agent", 1000, true);
+      const pill = () => renderer.root.find((node) => (node.type as unknown) === "Pressable" && node.props.testID === "work-failed-pill");
+      expect(pill().props.accessibilityLabel).toBe("查看 2 次失败调用");
+      expect(pill().findByType("Icon" as unknown as React.ComponentType<{ name: string }>).props.name).toBe("X");
+      expect(texts()).toContain("2");
+      expect(texts()).not.toContain("2 次失败");
+
+      // Hovering the pill reveals its dedicated "2 次失败" tooltip while suppressing the row-wide kind tooltip.
+      const failedTip = () => renderer.root.findAll((node) => (node.type as unknown) === "View" && node.props.testID === "work-failed-tip")[0] ?? null;
+      act(() => { title().props.onHoverIn(); pill().props.onHoverIn(); });
+      expect(failedTip()).toBeNull();
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(failedTip()).not.toBeNull();
+      expect(collect(failedTip()!)).toBe("2 次失败");
+      expect(tipText()).toBeNull();
+      act(() => { pill().props.onHoverOut(); title().props.onHoverOut(); });
+      expect(failedTip()).toBeNull();
+
+      // Pressing the pill opens the work details panel pre-filtered to `failed`.
+      act(() => { pill().props.onPress({ stopPropagation() {} }); });
+      expect(openId).toBe("agent:work:r:10000:done:steps");
+      const block = getBlock("agent", openId!)!;
+      expect(block.title).toBe("工作过程 · 7 步 · 9 次工具调用 · 读取了文件 · 编辑了文件 · 运行了命令 · 2 次失败");
+      let panel!: TestRenderer.ReactTestRenderer;
+      act(() => { panel = TestRenderer.create(<>{block.render()}</>); });
+      const failedChip = panel.root.findByProps({ testID: "work-filter:failed" });
+      expect(failedChip.props.accessibilityState).toEqual({ selected: true });
+      const shown = panel.root.findAll((node) => (node.type as unknown) === "View" &&
+        node.props.testID === "work-step-cell" && StyleSheet.flatten(node.props.style).display !== "none");
+      expect(shown.map((cell) => cell.findAll((node) => (node.type as unknown) === "ToolCallout")[0]!.props.data.callId)).toEqual(["f1", "f2"]);
+      act(() => panel.unmount());
+
+      // Pressing the pill again while already viewing failures on a side panel closes it.
+      act(() => { pill().props.onPress({ stopPropagation() {} }); });
+      expect(openId).toBeNull();
+    });
+
+    it("renders the title row and failed pill even when a turn had only failed calls and zero successful steps", () => {
+      const store = createTurnFooterStore(() => ({ refetch: vi.fn(), subscribe: vi.fn() }));
+      const entries = [
+        entry({ type: "user_message", text: "probe" }, 1),
+        entry({ ...tool("f1", { type: "read", filePath: "missing.swift" }, "Read"), status: "failed", error: "not found" } as ToolCallTimelineItem, 2),
+        entry({ ...tool("f2", { type: "shell", command: "python3 - << 'PY'", exitCode: 1 }, "Bash"), status: "failed", error: "Traceback" } as ToolCallTimelineItem, 3),
+        entry({ type: "assistant_message", text: "fixed" }, 4),
+      ];
+      const span = splitTurns(entries, { running: false, activeTurnId: null, fromStart: true })[0]!;
+      const onlyFailures = collectTurnWork(entries, span, "r:4000:fixed");
+      expect(onlyFailures.steps).toHaveLength(0);
+      expect(onlyFailures.failedCalls).toBe(2);
+      act(() => { renderer.update(<><Probe /><TurnWorkCard agentId="agent" at={4000} work={onlyFailures} store={store} tokens={tokens} compact={false} /></>); });
+      expect(texts()).toEqual(["工作过程", " · 2 次工具调用", "2"]);
+      const pill = renderer.root.find((node) => (node.type as unknown) === "Pressable" && node.props.testID === "work-failed-pill");
+      act(() => { pill.props.onPress({ stopPropagation() {} }); });
+      expect(openId).toBe("agent:work:r:4000:fixed:steps");
+      expect(getBlock("agent", openId!)?.title).toBe("工作过程 · 2 次工具调用 · 2 次失败");
+    });
+
     it("closes when the title opens the details panel", () => {
       caps.hover = true;
       hoverTitle();
@@ -654,7 +722,8 @@ describe("turn work card", () => {
       typeof node.props.accessibilityLabel === "string" && /npm test|a\.ts|\u6b63\u5728\u601d\u8003/.test(node.props.accessibilityLabel))
       .map((node) => node.props.accessibilityLabel);
     draw(running);
-    expect(texts()).toContain("\u5de5\u4f5c\u8fc7\u7a0b \u00b7 1 \u6b65");
+    const stepCount = titleRow("工作过程 · 1 步").find((node) => String(node.type) === "Text" && node.children[0] === " · 1 步");
+    expect(StyleSheet.flatten(stepCount.props.style).fontWeight).toBe("400");
     expect(lines()).toEqual(["\u6b63\u5728\u8fd0\u884c\u547d\u4ee4 npm test"]);
     // The command is monospace: on web only a code-surface mark keeps the host's UI font rule off it.
     const command = renderer.root.findAll((node) => (node.type as unknown) === "Text" && node.children.join("") === "npm test")[0]!;
@@ -1023,14 +1092,14 @@ describe("work details filter", () => {
   const edge = (panel: TestRenderer.ReactTestRenderer) => StyleSheet.flatten(panel.root.findAll((node) =>
     (node.type as unknown) === "View" && node.props.testID === "work-filter-edge")[0]!.props.style);
 
-  it("keeps the groups on one line that scrolls sideways, 6 points inside a 0.5 pt rule", () => {
+  it("keeps the groups on one line that scrolls sideways, 4 points vertically and 6 horizontally inside a 0.5 pt rule", () => {
     const panel = openPanel();
     const bar = panel.root.findAll((node) => (node.type as unknown) === "ScrollView" && node.props.testID === "work-filter")[0]!;
     expect(bar).toBeDefined();
     expect(bar.props.horizontal).toBe(true);
     expect(StyleSheet.flatten(bar.props.style)).toMatchObject({ flexGrow: 0, flexShrink: 0 });
     const row = StyleSheet.flatten(bar.props.contentContainerStyle);
-    expect(row).toMatchObject({ flexDirection: "row", padding: 6, gap: 4 });
+    expect(row).toMatchObject({ flexDirection: "row", paddingVertical: 4, paddingHorizontal: 6, gap: 4 });
     expect(row.flexWrap).toBeUndefined();
     // Ruled off from the steps below; no edge while nothing lies under the bar.
     expect(edge(panel)).toMatchObject({ borderBottomWidth: 0.5, borderBottomColor: tokens.v2.borderSubtle, zIndex: 1 });
@@ -1089,7 +1158,7 @@ describe("work details filter", () => {
     const shownNumbers = () => shownCells(panel).map((cell) => cell.findAll((node) => node.props?.testID === "work-step-number" &&
       (node.type as unknown) === "Text")[0]!.children.join(""));
     const stripes = () => shownCells(panel).map((cell) => StyleSheet.flatten(cell.props.style).backgroundColor);
-    const stripe = withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04);
+    const stripe = tokens.row.stripe;
     expect(shownNumbers()).toEqual(["1", "2", "3", "4", "5", "6"]);
     // Striped by the shown cells, and the opened step's pinned row takes its cell's stripe.
     expect(stripes()).toEqual([undefined, stripe, undefined, stripe, undefined, stripe]);

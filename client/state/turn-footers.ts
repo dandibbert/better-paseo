@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { PaseoApi, PaseoAgentTimelineHandle } from "@getpaseo/client";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "../debug/use-rpc";
 import { turnUsageRpc, type RecordedTurn, type SessionTurnModel, type TurnBreakdown } from "../../shared/turn-usage-rpc";
 import { createAgentTimelinePageReader, getAgentTimelinePageReader, timelineRewind, type AgentTimelinePageReader } from "./agent-timeline-page-reader";
 import { completedTurnFooters, startsTurn, type CompletedTurnFooter, type Entry, type TurnMarks, type TurnTelemetry } from "./turn-duration";
@@ -84,6 +84,7 @@ function assignRecorded(turns: readonly RecordedTurn[], footers: readonly Comple
     let best: CompletedTurnFooter | undefined;
     let bestGap = Infinity;
     for (const footer of footers) {
+      if (footer.continuesRuntime) continue;
       const gap = turn.endedAt - footer.completedAt;
       if ((footer.turnId && footer.turnId !== turn.turnId) || gap < -RECORD_EARLY_MS || gap > RECORD_LATE_MS) continue;
       if (Math.abs(gap) < bestGap) { best = footer; bestGap = Math.abs(gap); }
@@ -179,10 +180,8 @@ function activeWindowIsCut(items: Entry[], atStart: boolean): boolean {
     if (startsTurn(items[index - 1]!, items[index]!)) start = index;
   }
   if (start !== 0) return false;
-  // The page is one turn. It opens the turn only at a prompt the daemon named no turn for: a message the user
-  // sent mid-turn (a steer) carries the turn's ID just as its prompt does, so the turn may begin further back.
-  const first = items[0]!;
-  return first.item.type !== "user_message" || first.turnId !== undefined;
+  // A prompt at the page boundary starts a complete visual turn, including a steer.
+  return items[0]!.item.type !== "user_message";
 }
 
 /** The recorded turns' starts and ends that fall in the loaded span. */
@@ -423,7 +422,7 @@ export function createTurnFooterStore(
     for (const footer of completed) {
       const assigned = fallback?.get(footer);
       const recordUsage = unseenUsage(footer) ? assigned?.usage : undefined;
-      if (footer.turnId) footer.usage = usageByTurn.get(footer.turnId) ?? recordUsage;
+      if (footer.turnId && !footer.continuesRuntime) footer.usage = usageByTurn.get(footer.turnId) ?? recordUsage;
       else footer.usage ??= recordUsage;
       const mergedTelemetry = mergeBreakdownTelemetry(footer.telemetry, assigned?.breakdown);
       if (mergedTelemetry) footer.telemetry = mergedTelemetry;
@@ -434,7 +433,7 @@ export function createTurnFooterStore(
       else if (recovered?.thinkingOptionId !== undefined) footer.thinkingOptionId = recovered.thinkingOptionId;
       const previous = get(footer.at, footer.text);
       const value = previous?.completedAt === footer.completedAt && previous.startedAt === footer.startedAt &&
-        previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
+        previous.continuesRuntime === footer.continuesRuntime && previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
         previous.trailingQuestion?.callId === footer.trailingQuestion?.callId &&
         previous.usage === footer.usage && previous.model === footer.model &&
         previous.thinkingOptionId === footer.thinkingOptionId &&
@@ -805,7 +804,7 @@ export function createTurnFooterStore(
         const footer = get(anchor.at, anchor.text);
         if (footer && footer.durationMs !== null) collected.durationMs = footer.durationMs;
       }
-      next = collected.steps.length || collected.current ? collected : null;
+      next = collected.steps.length || collected.failedCalls > 0 || collected.current ? collected : null;
     }
     if (cached && cached.passThroughTools === passThroughTools && workSignature(cached.work) === workSignature(next)) next = cached.work;
     works.set(key, { entries: workEntries, liveRevision, owns, passThroughTools, work: next });

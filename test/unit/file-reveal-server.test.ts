@@ -509,6 +509,41 @@ describe("file.reveal for a path written relative to a neighbouring checkout", (
       path: join(work, "media", "design", "notes.md"), text: "# beside\n", error: null,
     });
   });
+
+  it("resolves a relative path in a sibling org/group checkout without guessing bare filenames or ambiguous files", async () => {
+    const read = await revealHandler("file.text");
+    const reveal = await revealHandler();
+    const ws = join(root, "ws-groups");
+    const cwdRepo = join(ws, "group-a", "skills");
+    const bridgeRepo = join(ws, "group-b", "feishu-bridge");
+    const dupRepo = join(ws, "group-c", "other-bridge");
+    await mkdir(cwdRepo, { recursive: true });
+    await mkdir(join(bridgeRepo, "internal", "bridge"), { recursive: true });
+    await mkdir(join(dupRepo, "internal", "bridge"), { recursive: true });
+    await writeFile(join(bridgeRepo, "internal", "bridge", "config.go"), "package bridge\n");
+    await writeFile(join(bridgeRepo, "internal", "bridge", "shared.go"), "package bridge\n");
+    await writeFile(join(dupRepo, "internal", "bridge", "shared.go"), "package other\n");
+    await writeFile(join(bridgeRepo, "state.go"), "package root\n");
+
+    const expected = join(bridgeRepo, "internal", "bridge", "config.go");
+    await expect(read({ cwd: cwdRepo, path: join(cwdRepo, "internal", "bridge", "config.go") })).resolves.toMatchObject({
+      path: expected, text: "package bridge\n", error: null,
+    });
+    await expect(reveal({ cwd: cwdRepo, path: "internal/bridge/config.go" })).resolves.toEqual({
+      revealed: expected, error: null,
+    });
+    // Ambiguous across two sibling group repos: refuse to guess.
+    await expect(read({ cwd: cwdRepo, path: "internal/bridge/shared.go" })).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+    await expect(reveal({ cwd: cwdRepo, path: join(cwdRepo, "internal", "bridge", "shared.go") })).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+    // Bare filename without directory prefix stays strict (not searched across sibling groups).
+    await expect(read({ cwd: cwdRepo, path: "state.go" })).resolves.toMatchObject({
+      errorKind: "missing",
+    });
+  });
 });
 
 describe("file.text / file.reveal across registered Paseo project roots", () => {
@@ -656,7 +691,71 @@ describe("automatic file.image and file.stat stay within the current workspace",
     expect(escaped.error).toBeTruthy();
   });
 
+  it("reads a verified user upload across pages and refuses unrelated, altered or redirected files", async () => {
+    const image = await revealHandler("file.image");
+    const home = join(root, "uploads-home");
+    const dir = join(home, "uploads", "upload_01234567-0123-4123-8123-0123456789ab");
+    const path = join(dir, "a b.png");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path, PNG_1PX);
+    const text = "[图片 1]\nUploaded file: a b.png\nPath: " + path + "\nMIME: image/png\nSize: " + PNG_1PX.length + " bytes";
+    let type = "user_message";
+    const refetch = async ({ cursor }: { cursor?: unknown }) => cursor
+      ? { entries: [{ item: { type, text } }], hasOlder: false }
+      : { entries: [], hasNewer: true, hasOlder: true, startCursor: { epoch: "a", seq: 2 } };
+    const context = { paseo: { agents: { ref: () => ({
+      refresh: async () => ({ agent: { cwd: workspaceA } }), timeline: { refetch },
+    }) } } };
+    const read = (cwd = workspaceA) => image({ cwd, agentId: "a", path }, context);
+    vi.stubEnv("PASEO_HOME", home);
+    try {
+      await expect(read()).resolves.toMatchObject({ dataUri: "data:image/png;base64," + PNG_1PX.toString("base64") });
+      await expect(read(workspaceB)).resolves.toMatchObject({ dataUri: null });
+      type = "assistant_message";
+      await expect(read()).resolves.toMatchObject({ dataUri: null });
+      type = "user_message";
+      await writeFile(path, Buffer.alloc(PNG_1PX.length));
+      await expect(read()).resolves.toMatchObject({ dataUri: null });
+      await rm(path);
+      await expect(read()).resolves.toMatchObject({ dataUri: null });
+      await symlink(join(workspaceA, "shots", "inside.png"), path);
+      await expect(read()).resolves.toMatchObject({ dataUri: null });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("reads a verified structured user_message image attachment and rejects mismatched metadata", async () => {
+    const image = await revealHandler("file.image");
+    const home = join(root, "structured-uploads-home");
+    const dir = join(home, "uploads", "upload_15f5aede-a430-4940-9188-16489c8ff146");
+    const path = join(dir, "image.png");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path, PNG_1PX);
+    let images: unknown = [{
+      id: "upload_15f5aede-a430-4940-9188-16489c8ff146",
+      fileName: "image.png",
+      mimeType: "image/png",
+      size: PNG_1PX.length,
+      path,
+    }];
+    const refetch = async () => ({ entries: [{ item: { type: "user_message", text: "报错了", images } }], hasNewer: false, hasOlder: false });
+    const context = { paseo: { agents: { ref: () => ({
+      refresh: async () => ({ agent: { cwd: workspaceA } }), timeline: { refetch },
+    }) } } };
+    const read = (cwd = workspaceA) => image({ cwd, agentId: "a", path }, context);
+    vi.stubEnv("PASEO_HOME", home);
+    try {
+      await expect(read()).resolves.toMatchObject({ dataUri: "data:image/png;base64," + PNG_1PX.toString("base64") });
+      images = [{ id: "upload_15f5aede-a430-4940-9188-16489c8ff146", fileName: "image.png", mimeType: "image/png", size: PNG_1PX.length + 1, path }];
+      await expect(read()).resolves.toMatchObject({ dataUri: null });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("imports only the chosen image and pins it to its agent and reply after replacement or removal", async () => {
+
     const image = await revealHandler("file.image");
     const context = { paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: workspaceA, provider: "test" } }) }) } } };
     const path = join(outsideDir, "chosen.png");
@@ -919,9 +1018,9 @@ describe("automatic file.image and file.stat stay within the current workspace",
       await expect(read({ cwd: ws, path: join(ws, "blocks.ts") })).resolves.toMatchObject({
         errorKind: "missing",
       });
-      // skipContentInWorkspace skips reading text body (even for >1 MB files) when inside workspace.
+      // skipContentInWorkspace skips reading text body (even for >2 MiB files) when inside workspace.
       const largeLog = join(ws, "client", "big.log");
-      await writeFile(largeLog, "x".repeat(1024 * 1024 + 16));
+      await writeFile(largeLog, "x".repeat(2 * 1024 * 1024 + 16));
       await expect(read({ cwd: ws, path: largeLog, workspaceDirectory: ws, skipContentInWorkspace: true })).resolves.toMatchObject({
         path: largeLog, inWorkspace: true, text: null, error: null,
       });
@@ -1013,6 +1112,21 @@ describe("automatic file.image and file.stat stay within the current workspace",
       });
     } finally {
       await rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("locates workspace-only files without reading their contents or following links out", async () => {
+    const read = await revealHandler("file.text");
+    const input = { cwd: workspaceA, workspaceDirectory: workspaceA, skipContentInWorkspace: true };
+    const image = join(workspaceA, "shots", "inside.png");
+    const source = join(workspaceA, "app.jsonc");
+    await writeFile(source, "{}");
+    for (const path of [image, source]) {
+      await expect(read({ ...input, path })).resolves.toMatchObject({ path, inWorkspace: true, text: null, error: null });
+      await expect(read({ ...input, path, skipContentInWorkspace: false })).resolves.toMatchObject({ text: null, errorKind: "unsupported" });
+    }
+    for (const path of [join(workspaceA, "shots", "escape.png"), join(outsideDir, "secret.png")]) {
+      await expect(read({ ...input, path })).resolves.toMatchObject({ inWorkspace: false, text: null, errorKind: "unsupported" });
     }
   });
 

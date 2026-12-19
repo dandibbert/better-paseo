@@ -5,19 +5,28 @@ import "./helpers/quiet-renderer";
 
 const translate = vi.hoisted(() => vi.fn());
 const copyText = vi.hoisted(() => vi.fn(async (_text: string) => true));
+const toastShow = vi.hoisted(() => vi.fn());
+const insertIntoComposer = vi.hoisted(() => vi.fn(() => false));
 vi.mock("react-native", () => import("./helpers/rn-mock"));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
-  Icon: "Icon", copyText, useToast: () => ({ show() {}, error() {}, success() {} }),
+  Icon: "Icon", copyText, useToast: () => ({ show: toastShow, error() {}, success() {} }),
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useSettings: () => ({ status: "loading" }), usePaseo: () => null,
   useRpc: ({ name }: { name: string }) => name === "translation.translate" ? translate : async () => null,
 }));
+vi.mock("../../client/components/selection-actions", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, insertIntoComposer };
+});
 
 import { SelectionTranslationContext } from "../../client/translation/selection";
 import { publishTranslationSettings, reportTranslationSettings, resetTranslationSettingsStoreForTests } from "../../client/translation/settings-store";
 import { resetTranslationStoreForTests } from "../../client/translation/store";
+import { ChatComposerContext, NoComposerContext } from "../../client/ui/chat-composer";
+import { splitFeishuQuestion } from "../../client/components/markdown/render/feishu-decision";
 import { firstLinePosition } from "../../client/components/markdown/render/first-line";
+import { StyleSheet } from "react-native";
 import { variantMetrics } from "../../client/components/markdown/render/styles";
 import { MarkdownView } from "../../client/components/markdown/markdown-view";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
@@ -29,7 +38,9 @@ const tokens = buildThemeTokens({
   foreground: "#111", foregroundMuted: "#666", accent: "#00f", accentForeground: "#fff",
   statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20",
 });
-const question = "先检查哪个平台？\n建议从手机开始。";
+const question = "第二次延期还没提交，现网余额没读到。下一步做哪件？";
+const questionContext = "第二次延期还没提交，现网余额没读到。";
+const questionPrompt = "下一步做哪件？";
 const options = ["先查手机（推荐）", "先查桌面", "暂缓"];
 const source = JSON.stringify({ question, options, owner_only: false });
 const fence = (raw: string, lang = "feishu-decision") => "```" + lang + "\n" + raw + "\n```";
@@ -38,6 +49,7 @@ const view = (text: string, reply = true, streaming = false) =>
 let renderer: ReturnType<typeof TestRenderer.create>;
 const toolbarLabels = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityRole === "button")
   .map((node) => node.props.accessibilityLabel);
+const optionNodes = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityRole === "radio");
 const platform = globalThis as { __rnMockOS?: string };
 afterEach(() => {
   act(() => renderer?.unmount());
@@ -48,12 +60,24 @@ afterEach(() => {
 });
 
 describe("Feishu decision in a reply", () => {
-  it.each(["ios", "android", "web"])("shows read-only choices in order and copies the original on %s", async (os) => {
+  it("splits multi-sentence questions into leading context and final prompt", () => {
+    expect(splitFeishuQuestion(question)).toEqual({ context: questionContext, prompt: questionPrompt });
+    expect(splitFeishuQuestion("清掉测试服绑定吗？")).toEqual({ context: null, prompt: "清掉测试服绑定吗？" });
+    expect(splitFeishuQuestion("先检查哪个平台？\n建议从手机开始。")).toEqual({
+      context: null,
+      prompt: "先检查哪个平台？\n建议从手机开始。",
+    });
+  });
+
+  it.each(["ios", "android", "web"])("shows interactive radio choices in order and copies the original on %s", async (os) => {
     platform.__rnMockOS = os;
     act(() => { renderer = TestRenderer.create(view("Report.\n\n" + fence(source))); });
     expect(renderer.root.findAllByType(SyntaxHighlightBlock)).toHaveLength(0);
     const texts = renderer.root.findAll((node) => String(node.type) === "Text").map((node) => node.props.children);
-    expect(texts.filter((item) => item === question || options.includes(item))).toEqual([question, ...options]);
+    expect(texts).toContain(questionContext);
+    expect(texts).toContain(questionPrompt);
+    for (const option of options) expect(texts).toContain(option);
+    expect(optionNodes().map((node) => node.props.accessibilityLabel)).toEqual(options);
     expect(JSON.stringify(renderer.toJSON())).not.toContain("owner_only");
     const buttons = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityRole === "button");
     expect(buttons().map((node) => node.props.accessibilityLabel)).toEqual(["Show raw data", "Copy code"]);
@@ -61,9 +85,54 @@ describe("Feishu decision in a reply", () => {
     expect(copyText).toHaveBeenCalledWith(source);
   });
 
+  it("prefills the native host composer on choice press and falls back to clipboard when absent or suppressed", async () => {
+    platform.__rnMockOS = "ios";
+    const appendText = vi.fn(() => true);
+    act(() => {
+      renderer = TestRenderer.create(
+        React.createElement(ChatComposerContext.Provider, { value: { appendText } }, view(fence(source))),
+      );
+    });
+    expect(optionNodes()[0]!.props.accessibilityState).toMatchObject({ selected: false, checked: false });
+    await act(async () => { optionNodes()[0]!.props.onPress(); });
+    expect(appendText).toHaveBeenCalledWith(`${options[0]}\n`);
+    expect(toastShow).toHaveBeenCalledTimes(1);
+    expect(copyText).not.toHaveBeenCalled();
+    expect(optionNodes()[0]!.props.accessibilityState).toMatchObject({ selected: true, checked: true });
+
+    // Inside a surface with NoComposerContext (e.g. Tasks details), copy instead of touching any composer.
+    act(() => {
+      renderer.update(
+        React.createElement(
+          NoComposerContext.Provider,
+          { value: true },
+          React.createElement(ChatComposerContext.Provider, { value: { appendText } }, view(fence(source))),
+        ),
+      );
+    });
+    await act(async () => { optionNodes()[1]!.props.onPress(); });
+    expect(appendText).toHaveBeenCalledTimes(1);
+    expect(copyText).toHaveBeenCalledWith(options[1]);
+  });
+
+  it("prefills the web DOM composer when available and copies otherwise", async () => {
+    platform.__rnMockOS = "web";
+    insertIntoComposer.mockReturnValueOnce(true);
+    act(() => { renderer = TestRenderer.create(view(fence(source))); });
+    await act(async () => { optionNodes()[2]!.props.onPress(); });
+    expect(insertIntoComposer).toHaveBeenCalledWith(options[2], null, false);
+    expect(toastShow).toHaveBeenCalledTimes(1);
+    expect(copyText).not.toHaveBeenCalled();
+
+    insertIntoComposer.mockReturnValueOnce(false);
+    await act(async () => { optionNodes()[0]!.props.onPress(); });
+    expect(copyText).toHaveBeenCalledWith(options[0]);
+  });
+
   it.each(["ios", "android", "web"])("switches to the exact JSON and back on %s", async (os) => {
     platform.__rnMockOS = os;
-    const original = JSON.stringify({ options, question: `  ${question}  ` }, null, 2);
+    const singleQuestion = "清掉测试服绑定吗？";
+    const original = JSON.stringify({ options, question: `  ${singleQuestion}  ` }, null, 2);
     act(() => { renderer = TestRenderer.create(view(fence(original))); });
     const press = async (label: string) => {
       const button = renderer.root.find((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === label);
@@ -75,29 +144,40 @@ describe("Feishu decision in a reply", () => {
     expect(copyText).toHaveBeenCalledWith(original);
     await press("Show questions");
     expect(renderer.root.findAllByType(SyntaxHighlightBlock)).toHaveLength(0);
-    expect(renderer.root.findAll((node) => String(node.type) === "Text" && node.props.children === question)).toHaveLength(1);
+    expect(renderer.root.findAll((node) => String(node.type) === "Text" && node.props.children === singleQuestion)).toHaveLength(1);
   });
 
-  it("shows translation only after settings explicitly enable it", () => {
+  it("offers translation consistently with translationOffered across loading, enabled, error, and disabled", () => {
     const scope = { agentId: "decision-test", kind: "assistant_message" as const, streaming: false };
     act(() => { renderer = TestRenderer.create(React.createElement(SelectionTranslationContext.Provider, { value: scope }, view(fence(source)))); });
     const basic = ["Show raw data", "Copy code"];
+    expect(toolbarLabels()).toEqual([...basic, "Translate"]);
+    act(() => { publishTranslationSettings({ enabled: false }, "off"); });
     expect(toolbarLabels()).toEqual(basic);
     act(() => { publishTranslationSettings({ enabled: true }, "on"); });
     expect(toolbarLabels()).toEqual([...basic, "Translate"]);
     act(() => { reportTranslationSettings({ status: "error", error: "test error" }); });
-    expect(toolbarLabels()).toEqual(basic);
-    act(() => { publishTranslationSettings({ enabled: false }, "off"); });
+    expect(toolbarLabels()).toEqual([...basic, "Translate"]);
+    act(() => { publishTranslationSettings({ enabled: false }, "off-2"); });
     expect(toolbarLabels()).toEqual(basic);
   });
 
-  it.each(["ios", "android", "web"])("translates only question and choices and preserves raw JSON on %s", async (os) => {
+  it.each(["ios", "android", "web"])("translates only question and choices and preserves raw JSON and original option payload on %s", async (os) => {
     platform.__rnMockOS = os;
+    const appendText = vi.fn(() => true);
     const scope = { agentId: "decision-test", kind: "assistant_message" as const, streaming: false };
     publishTranslationSettings({ enabled: true, mode: "openai", endpoint: "https://api.example.test/v1", endpointModel: "test-model" }, "on");
     translate.mockImplementation(async ({ text }) => ({ state: "done", translation: "Translated " + text,
       targetLanguageCode: "en", origin: "https://api.example.test", model: "test-model" }));
-    act(() => { renderer = TestRenderer.create(React.createElement(SelectionTranslationContext.Provider, { value: scope }, view(fence(source)))); });
+    act(() => {
+      renderer = TestRenderer.create(
+        React.createElement(
+          ChatComposerContext.Provider,
+          { value: { appendText } },
+          React.createElement(SelectionTranslationContext.Provider, { value: scope }, view(fence(source))),
+        ),
+      );
+    });
     const buttons = (label: string) => renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === label);
     const press = async (label: string) => { await act(async () => buttons(label)[0]!.props.onPress()); };
     expect(toolbarLabels()).toEqual(["Show raw data", "Copy code", "Translate"]);
@@ -106,7 +186,16 @@ describe("Feishu decision in a reply", () => {
     expect(toolbarLabels()).toEqual(["Show raw data", "Copy code", "Show original"]);
     expect(translate.mock.calls.map(([request]) => request.text)).toEqual([question, ...options]);
     const texts = () => renderer.root.findAll((node) => String(node.type) === "Text").map((node) => node.props.children);
-    for (const text of [question, ...options]) expect(texts()).toContain("Translated " + text);
+    expect(texts()).toContain("Translated " + questionContext);
+    expect(texts()).toContain(questionPrompt);
+    for (const text of options) expect(texts()).toContain("Translated " + text);
+
+    // Pressing a translated option still sends/copies the original decision option text.
+    if (os === "web") insertIntoComposer.mockReturnValueOnce(true);
+    await act(async () => { optionNodes()[0]!.props.onPress(); });
+    if (os === "web") expect(insertIntoComposer).toHaveBeenCalledWith(options[0], null, false);
+    else expect(appendText).toHaveBeenCalledWith(`${options[0]}\n`);
+
     await press("Copy code");
     expect(copyText).toHaveBeenCalledWith(source);
     await press("Show raw data");
@@ -114,9 +203,9 @@ describe("Feishu decision in a reply", () => {
     expect(buttons("Translate")).toHaveLength(0);
     expect(buttons("Show original")).toHaveLength(0);
     await press("Show questions");
-    expect(texts()).toContain("Translated " + question);
+    expect(texts()).toContain("Translated " + questionContext);
     await press("Show original");
-    expect(texts()).toContain(question);
+    expect(texts()).toContain(questionContext);
     act(() => { publishTranslationSettings({ enabled: false }, "off"); });
     expect(buttons("Translate")).toHaveLength(0);
   });
@@ -131,13 +220,88 @@ describe("Feishu decision in a reply", () => {
     expect(opening(fence(source).slice(0, -4))).toBeNull();
   });
 
-  it("waits for the closing fence and defaults to owner-only", () => {
+  it("derives question, context, and choice text sizes from host typography instead of hardcoded pixels", () => {
+    const renderWithContentSize = (contentSize: number, variant: "document" | "compact" | "terminal" = "document") => {
+      const scaledTokens = buildThemeTokens(
+        {
+          surface0: "#fff", surface1: "#f5f5f5", surface2: "#eee", border: "#ddd",
+          foreground: "#111", foregroundMuted: "#666", accent: "#00f", accentForeground: "#fff",
+          statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20",
+        },
+        undefined,
+        { platform: "ios", theme: { fontSize: { base: 14, content: contentSize, code: 12 } } },
+      );
+      act(() => {
+        renderer = TestRenderer.create(
+          React.createElement(MarkdownView, {
+            text: fence(source),
+            tokens: scaledTokens,
+            variant,
+            replyGutter: 28,
+          }),
+        );
+      });
+      const styleOf = (text: string) => {
+        const node = renderer.root.find((candidate) => String(candidate.type) === "Text" && candidate.props.children === text);
+        return StyleSheet.flatten(node.props.style);
+      };
+      const result = {
+        context: styleOf(questionContext),
+        prompt: styleOf(questionPrompt),
+        option: styleOf(options[0]!),
+      };
+      act(() => renderer.unmount());
+      return result;
+    };
+
+    platform.__rnMockOS = "ios";
+    const small = renderWithContentSize(12);
+    const smallMetrics = variantMetrics("document", 12);
+    expect(small.prompt).toMatchObject({ fontSize: smallMetrics.bodySize, lineHeight: smallMetrics.bodyLineHeight });
+    expect(small.context).toMatchObject({ fontSize: smallMetrics.cellSize, lineHeight: smallMetrics.cellLineHeight });
+    expect(small.option).toMatchObject({ fontSize: smallMetrics.cellSize, lineHeight: smallMetrics.cellLineHeight });
+
+    const large = renderWithContentSize(18);
+    const largeMetrics = variantMetrics("document", 18);
+    expect(large.prompt).toMatchObject({ fontSize: largeMetrics.bodySize, lineHeight: largeMetrics.bodyLineHeight });
+    expect(large.context).toMatchObject({ fontSize: largeMetrics.cellSize, lineHeight: largeMetrics.cellLineHeight });
+    expect(large.option).toMatchObject({ fontSize: largeMetrics.cellSize, lineHeight: largeMetrics.cellLineHeight });
+    expect(large.prompt.fontSize).toBeGreaterThan(small.prompt.fontSize!);
+    expect(large.option.fontSize).toBeGreaterThan(small.option.fontSize!);
+
+    const terminal = renderWithContentSize(14, "terminal");
+    const terminalMetrics = variantMetrics("terminal", 14);
+    expect(terminal.prompt).toMatchObject({ fontSize: terminalMetrics.bodySize, lineHeight: terminalMetrics.bodyLineHeight });
+    expect(terminal.option).toMatchObject({ fontSize: terminalMetrics.cellSize, lineHeight: terminalMetrics.cellLineHeight });
+
+    // Android content text disables OS double-scaling just like prose blocks.
+    platform.__rnMockOS = "android";
+    const androidTokens = buildThemeTokens(
+      {
+        surface0: "#fff", surface1: "#f5f5f5", surface2: "#eee", border: "#ddd",
+        foreground: "#111", foregroundMuted: "#666", accent: "#00f", accentForeground: "#fff",
+        statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20",
+      },
+      undefined,
+      { platform: "android", theme: { fontSize: { base: 14, content: 14, code: 12 } } },
+    );
+    act(() => {
+      renderer = TestRenderer.create(
+        React.createElement(MarkdownView, { text: fence(source), tokens: androidTokens, variant: "document", replyGutter: 28 }),
+      );
+    });
+    const androidOption = renderer.root.find((candidate) => String(candidate.type) === "Text" && candidate.props.children === options[0]!);
+    expect(androidOption.props.allowFontScaling).toBe(false);
+  });
+
+  it("waits for the closing fence and defaults to owner-only badge", () => {
     const text = fence(JSON.stringify({ question, options }));
     act(() => { renderer = TestRenderer.create(view(text.slice(0, -4), true, true)); });
     expect(renderer.root.findAllByType(SyntaxHighlightBlock)).toHaveLength(1);
     act(() => renderer.update(view(text, true, true)));
     expect(renderer.root.findAllByType(SyntaxHighlightBlock)).toHaveLength(0);
-    expect(JSON.stringify(renderer.toJSON())).toMatch(/Owner only|仅限所有者/);
+    expect(renderer.root.findAll((node) => node.props.testID === "feishu-decision-owner-badge").length).toBeGreaterThan(0);
+    expect(JSON.stringify(renderer.toJSON())).toMatch(/Owner only|仅所有者/);
   });
 
   it.each([

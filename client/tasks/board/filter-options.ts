@@ -1,7 +1,7 @@
 import { filterLanes, withSubagentCards, type TasksHandle, type WorkspaceOption } from "../data";
-import { fallbackLabelColor } from "../label-colors";
+import { fallbackLabelColor, labelKey } from "../label-colors";
 import { EMPTY_FILTERS, LANE_ORDER, type LaneId, type LaneModel, type TaskCard } from "../model";
-import { toggleItem, type BoardDefaults, type BoardParams } from "./params";
+import { canonicalizeLabels, toggleItem, toggleLabelItem, type BoardDefaults, type BoardParams } from "./params";
 import { matchesSearch, searchWords } from "./search";
 import type { BoardStrings } from "./strings";
 
@@ -17,7 +17,7 @@ export interface FilterOption {
 
 export interface FilterOptions {
   workspaceGroups: {
-    projectId: string;
+    projectId: string | null;
     projectName: string;
     projectKey: string | null;
     projectIcon: string | null;
@@ -81,13 +81,16 @@ export function buildFilterOptions(tasks: TasksHandle, params: BoardParams, host
       const workspaceId = card.location.workspaceId;
       if (workspaceId) byWorkspace.set(workspaceId, (byWorkspace.get(workspaceId) ?? 0) + 1);
       byProvider.set(card.provider, (byProvider.get(card.provider) ?? 0) + 1);
-      for (const label of card.labels) byLabel.set(label.name, (byLabel.get(label.name) ?? 0) + 1);
+      for (const label of card.labels) {
+        const key = labelKey(label.name);
+        if (key) byLabel.set(key, (byLabel.get(key) ?? 0) + 1);
+      }
       const host = card.host?.id ?? ownHost;
       if (host !== undefined) byHost.set(host, (byHost.get(host) ?? 0) + 1);
     }
   }
 
-  const groups = new Map<string, FilterOptions["workspaceGroups"][number]>();
+  const groups = new Map<string | null, FilterOptions["workspaceGroups"][number]>();
   for (const workspace of tasks.workspaces) {
     let group = groups.get(workspace.projectId);
     if (!group) {
@@ -124,14 +127,24 @@ export function buildFilterOptions(tasks: TasksHandle, params: BoardParams, host
   }));
   for (const id of params.providers) if (!agents.some((agent) => agent.id === id)) agents.push({ id, label: id, count: 0, on: true });
 
-  const labels: FilterOption[] = tasks.labels.map((label) => ({
-    id: label.name,
-    label: label.name,
-    color: label.color,
-    count: byLabel.get(label.name) ?? 0,
-    on: params.labels.includes(label.name),
-  }));
-  for (const name of params.labels) if (!labels.some((label) => label.id === name)) labels.push({ id: name, label: name, color: fallbackLabelColor(name), count: 0, on: true });
+  const selectedLabelKeys = new Set(params.labels.map(labelKey).filter(Boolean));
+  const labels: FilterOption[] = tasks.labels.map((label) => {
+    const key = labelKey(label.name);
+    return {
+      id: label.name,
+      label: label.name,
+      color: label.color,
+      count: byLabel.get(key) ?? 0,
+      on: selectedLabelKeys.has(key),
+    };
+  });
+  const listedLabelKeys = new Set(labels.map((label) => labelKey(label.id)).filter(Boolean));
+  for (const name of canonicalizeLabels(params.labels)) {
+    const key = labelKey(name);
+    if (!key || listedLabelKeys.has(key)) continue;
+    listedLabelKeys.add(key);
+    labels.push({ id: name, label: name, color: fallbackLabelColor(name), count: byLabel.get(key) ?? 0, on: true });
+  }
 
   // Picked, a host's task under an id the board shows already stays with the
   // host merged first (the own host, then the others in order, as `hosts`
@@ -172,7 +185,7 @@ export function projectOptions(options: FilterOptions): ProjectOption[] {
   return options.workspaceGroups
     .filter((group) => group.projectId !== "")
     .map((group) => ({
-      id: group.projectId,
+      id: group.projectId ?? "no-project",
       label: group.projectName,
       count: group.items.reduce((sum, item) => sum + item.count, 0),
       on: group.items.length > 0 && group.items.every((item) => item.on),
@@ -320,14 +333,18 @@ export interface ChipGroup {
 export function activeChips(params: BoardParams, defaults: BoardDefaults, options: FilterOptions, strings: BoardStrings): ActiveChip[] {
   const name = (list: FilterOption[], id: string) => list.find((option) => option.id === id)?.label ?? id;
   const chips: ActiveChip[] = [
-    ...params.labels.map((id) => ({
-      key: `label:${id}`,
-      kind: strings.labels,
-      value: id,
-      group: "label" as const,
-      color: options.labels.find((label) => label.id === id)?.color ?? null,
-      clear: (p: BoardParams) => ({ ...p, labels: toggleItem(p.labels, id) }),
-    })),
+    ...canonicalizeLabels(params.labels).map((id) => {
+      const key = labelKey(id);
+      const matched = options.labels.find((label) => labelKey(label.id) === key);
+      return {
+        key: `label:${key}`,
+        kind: strings.labels,
+        value: matched?.label ?? id,
+        group: "label" as const,
+        color: matched?.color ?? null,
+        clear: (p: BoardParams) => ({ ...p, labels: toggleLabelItem(p.labels, id) }),
+      };
+    }),
     ...workspaceChips(params.workspaceIds, options, strings),
     ...params.hosts.map((id) => {
       const host = options.hosts?.find((option) => option.id === id);

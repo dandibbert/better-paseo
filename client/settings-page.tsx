@@ -1,6 +1,6 @@
 import { useHomeDirectory } from "./state/home-directory";
 import { UPDATE_INDICATOR_COLOR } from "./ui/update-indicator";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "./debug/use-rpc";
 import { updateCheckRpc } from "../shared/update-check";
 import { hasAgentUpdate, type AgentUpdate } from "../shared/agent-updates";
 import { TimelineTranslationSettings } from "./translation/settings";
@@ -11,7 +11,7 @@ import { openTerminalRpc, updateCommand } from "../shared/open-terminal";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ViewStyle } from "react-native";
 import { copyText, Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { DETAILS_FONT_SIZE_DEFAULT, DETAILS_FONT_SIZE_MIN, DETAILS_FONT_SIZE_MAX, PASS_THROUGH_TOOLS_MAX_LENGTH, clampDetailsFontSize } from "../shared/preferences-settings";
+import { DETAILS_ZOOM_DEFAULT, DETAILS_ZOOM_MIN, DETAILS_ZOOM_MAX, DETAILS_ZOOM_STEP, PASS_THROUGH_TOOLS_MAX_LENGTH, clampDetailsZoom } from "../shared/preferences-settings";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { codeSurface, itemRootFont } from "./components/host-font-escape";
 import { radiusV2, space, buildThemeTokens, inlineCodeColor, type ExtendedThemeTokens } from "./components/theme-tokens";
@@ -421,23 +421,22 @@ function BlockSizeControl({ value, look }: { value: number; look: PageLook }) {
   );
 }
 
-/** Native details have one absolute reading size, independent of timeline fonts. */
 function DetailsSizeControl({ value, look }: { value: number; look: PageLook }) {
   const { tokens, t } = look;
-  const set = (next: number) => updateEnhancerPreferences({ detailsFontSize: clampDetailsFontSize(next) });
+  const set = (next: number) => updateEnhancerPreferences({ detailsZoomPercent: clampDetailsZoom(next) });
   return (
     <View style={styles.controlLine}>
       <View style={styles.stepper}>
         <PlainButton label="−" accessibilityLabel={t.detailsSizeSmaller}
-          disabled={value <= DETAILS_FONT_SIZE_MIN} onPress={() => set(value - 1)} look={look} square />
+          disabled={value <= DETAILS_ZOOM_MIN} onPress={() => set(value - DETAILS_ZOOM_STEP)} look={look} square />
         <Text accessibilityLabel={t.detailsSizeValue(value)}
           style={[styles.stepperValue, settingsTextStyle(tokens, -1), { color: tokens.foreground, fontFamily: tokens.fontMono }]}>
-          {`${value}px`}
+          {`${value}%`}
         </Text>
         <PlainButton label="+" accessibilityLabel={t.detailsSizeLarger}
-          disabled={value >= DETAILS_FONT_SIZE_MAX} onPress={() => set(value + 1)} look={look} square />
+          disabled={value >= DETAILS_ZOOM_MAX} onPress={() => set(value + DETAILS_ZOOM_STEP)} look={look} square />
       </View>
-      <PlainButton label={t.detailsSizeReset} onPress={() => set(DETAILS_FONT_SIZE_DEFAULT)} look={look} />
+      <PlainButton label={t.detailsSizeReset} onPress={() => set(DETAILS_ZOOM_DEFAULT)} look={look} />
     </View>
   );
 }
@@ -803,7 +802,7 @@ function AgentVersionSection({ look, agents, host }: { look: PageLook; agents: R
   </View>;
 }
 
-function VersionSection({ look, language, version, autoUpdateCheck, native, agents, host, knownUpdate }: { look: PageLook; language: "en" | "zh"; version: ReturnType<typeof useVersionCheck>; autoUpdateCheck: boolean; native: boolean; agents: ReturnType<typeof useAgentUpdates>; host: PluginSurfaceProps["host"]; knownUpdate: boolean }) {
+function VersionSection({ look, language, version, performanceLog, autoUpdateCheck, native, agents, host, knownUpdate }: { look: PageLook; language: "en" | "zh"; version: ReturnType<typeof useVersionCheck>; performanceLog: boolean; autoUpdateCheck: boolean; native: boolean; agents: ReturnType<typeof useAgentUpdates>; host: PluginSurfaceProps["host"]; knownUpdate: boolean }) {
   const { state, run } = version;
   const { copied, copy } = useCopy();
   const openTerminal = useRpc(openTerminalRpc);
@@ -832,6 +831,8 @@ function VersionSection({ look, language, version, autoUpdateCheck, native, agen
       control={<Toggle value={autoUpdateCheck} onChange={(autoUpdateCheck) => updateEnhancerPreferences({ autoUpdateCheck })} label={t.versionAutoCheck} look={look} />} />
     <SettingRow title={t.versionInfo} description={description} look={look}
       control={<PlainButton label={state.state === "checking" || state.state === "starting" ? t.versionChecking : t.versionCheck} updateBadge={updateAvailable} disabled={state.state === "checking" || state.state === "starting"} loading={state.state === "checking" || state.state === "starting"} onPress={() => { void run(); }} look={look} />} />
+    <SettingRow title={t.performanceLog} description={t.performanceLogDescription} look={look}
+      control={<Toggle value={performanceLog} onChange={(performanceLog) => updateEnhancerPreferences({ performanceLog })} label={t.performanceLog} look={look} />} />
   </Section>
   {(updateAvailable || orderUnknown) && state.state === "done" ? <Section title={orderUnknown ? t.versionMarketCommand : t.versionUpdateCommand} look={look}>
       <View style={{ paddingHorizontal: space.lg, paddingVertical: look.compact ? 11 : 14, gap: space.sm }}>
@@ -1392,8 +1393,8 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
         />
         <SettingRow
           title={t.detailsSizeTitle}
-          description={t.detailsSizeDescription(DETAILS_FONT_SIZE_MIN, DETAILS_FONT_SIZE_MAX, DETAILS_FONT_SIZE_DEFAULT)}
-          control={<DetailsSizeControl value={preferences.detailsFontSize} look={look} />}
+          description={t.detailsSizeDescription(DETAILS_ZOOM_MIN, DETAILS_ZOOM_MAX, DETAILS_ZOOM_DEFAULT)}
+          control={<DetailsSizeControl value={preferences.detailsZoomPercent} look={look} />}
           look={look}
           stacked
         />
@@ -1497,7 +1498,7 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
 
       {tab === "display" && translationTarget ? <TimelineTranslationSettings look={look} /> : null}
       {tab === "version" ? (
-        <VersionSection key={host.id} look={look} language={resolveLanguage(preferences.language)} version={version} autoUpdateCheck={preferences.autoUpdateCheck} native={native} agents={agents} host={host} knownUpdate={knownUpdate} />
+        <VersionSection key={host.id} look={look} language={resolveLanguage(preferences.language)} version={version} performanceLog={preferences.performanceLog} autoUpdateCheck={preferences.autoUpdateCheck} native={native} agents={agents} host={host} knownUpdate={knownUpdate} />
       ) : tab === "tasks" ? (
         <TasksSettingsPanel look={look} theme={theme} side={side} hostId={host?.id} layout={{ compact, platform }} />
       ) : side ? (

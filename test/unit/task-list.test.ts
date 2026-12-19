@@ -116,6 +116,16 @@ afterEach(() => {
 
 describe("in the details panel", () => {
   it.each([
+    ["ios", 1, 15], ["android", 1, 15],
+    ["ios", 1.25, 19], ["android", 1.25, 19],
+  ] as const)("scales %s task titles from 15pt at %s", (os, scale, size) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    const root = mount(React.createElement(TextZoomContext.Provider, { value: { scale } },
+      React.createElement(TaskList, { data, tokens, full: true, compact: true }))).root;
+    expect(titles(root).map((node) => flat(node.props.style).fontSize)).toEqual([size, size, size]);
+  });
+
+  it.each([
     [0, tokens.typography.block.label.size],
     [20, 20],
     [{ scale: 1.5 }, Math.round(tokens.typography.block.label.size * 1.5)],
@@ -246,10 +256,10 @@ describe("the header's progress mark", () => {
     expect(progress(root)).toEqual({ rings: [{ min: 0, max: 3, now: 1 }], checks: [tokens.success], allDone: false, labelled: true });
   });
 
-  it("turns into a checked circle and says so once every task is done", () => {
+  it("turns into a checked circle without adding an All done label once every task is done", () => {
     const done = { ...data, tasks: data.tasks.map((task) => ({ ...task, status: "completed" as const })) };
     const root = mount(React.createElement(TaskList, { data: done, tokens })).root;
-    expect(progress(root)).toEqual({ rings: [], checks: Array(5).fill(tokens.success), allDone: true, labelled: true });
+    expect(progress(root)).toEqual({ rings: [], checks: Array(5).fill(tokens.success), allDone: false, labelled: true });
   });
 });
 
@@ -412,6 +422,49 @@ describe("an earlier checklist update", () => {
     act(() => wrapToggle(root)!.props.onPress());
     expect(wrapToggle(root)!.props.accessibilityLabel).toBe("Wrap lines");
     expect(titles(sideways(root)[0]!).map((node) => node.props.numberOfLines)).toEqual([0, 0, 0]);
+  });
+
+  it("omits the inner Tasks header and draws the checklist progress mark on the activity header", () => {
+    const rings = (root: Node) => root.findAll((node) => (node.type as unknown) === "View" && node.props.accessibilityRole === "progressbar");
+    const root = mount(React.createElement(TaskActivityRow, {
+      activities: [{ type: "created", count: data.tasks.length }],
+      data,
+      tokens,
+    })).root;
+    expect(rings(root)).toHaveLength(1);
+    expect(rings(root)[0]!.props.accessibilityValue).toEqual({
+      min: 0,
+      max: 3,
+      now: 1,
+    });
+    act(() => root.findByType(DisclosureHeader).props.onToggle());
+    const texts = root.findAll((node) => String(node.type) === "Text").map((node) =>
+      node.children.filter((part) => typeof part === "string").join(""),
+    );
+    expect(texts).not.toContain("Tasks");
+    expect(texts.filter((text) => text === "1/3")).toHaveLength(1);
+    expect(rings(root)).toHaveLength(1);
+    expect(titles(root).length).toBe(data.tasks.length);
+    expect(popOut(root)).toHaveLength(0);
+
+    // Completed snapshots trade the progress ring for CircleCheck without extra All done text.
+    const doneData = {
+      ...data,
+      tasks: data.tasks.map((task) => ({ ...task, status: "completed" as const })),
+    };
+    act(() => renderer!.update(React.createElement(TaskActivityRow, {
+      activities: [{ type: "completed", task: data.tasks[2]!.title }],
+      data: doneData,
+      tokens,
+    })));
+    expect(rings(root)).toHaveLength(0);
+    const doneTexts = root.findAll((node) => String(node.type) === "Text").map((node) =>
+      node.children.filter((part) => typeof part === "string").join(""),
+    );
+    expect(doneTexts).toContain("3/3");
+    expect(doneTexts).not.toContain("All done");
+    expect(doneTexts).not.toContain("全部完成");
+    expect(root.findAll((node) => (node.type as unknown) === "Icon" && node.props.name === "CircleCheck" && node.props.color === tokens.success).length).toBeGreaterThanOrEqual(1);
   });
 });
 

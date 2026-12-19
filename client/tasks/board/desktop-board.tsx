@@ -1,5 +1,5 @@
 import React, { createContext, memo, useCallback, useContext, useDeferredValue, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { Animated, findNodeHandle, PanResponder, Platform, Pressable, ScrollView, View, type GestureResponderEvent, type FlatList as NativeFlatList, type TextInput as NativeTextInput } from "react-native";
+import { Animated, Dimensions, findNodeHandle, PanResponder, Platform, Pressable, ScrollView, View, type GestureResponderEvent, type FlatList as NativeFlatList, type TextInput as NativeTextInput } from "react-native";
 import { FlatList, Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -269,7 +269,11 @@ export function DesktopBoard(props: {
   // Too narrow to float beside the lanes: the details rise from the bottom instead, and the lanes make room under them.
   const inSheet = floating && mode === "sheet";
   const [boardInsets, boardInsetProbe] = useSafeInsets("view");
-  const safeBottom = Platform.OS === "ios" ? boardInsets?.bottom ?? 0 : androidContentBottomPad(0);
+  const boardArea = useRef<View>(null);
+  const [boardTop, setBoardTop] = useState(0);
+  const [bottomClearance, setBottomClearance] = useState(0);
+  const hostBottomInset = Math.max(0, (props.screen as PluginScreenProps & { readonly safeAreaInsets?: { readonly bottom: number } }).safeAreaInsets?.bottom ?? 0);
+  const safeBottom = Platform.OS === "ios" ? Math.max(hostBottomInset, boardInsets?.bottom ?? 0) : Math.max(hostBottomInset, androidContentBottomPad(0) - bottomClearance);
   const sheetBottom = touch ? TABLET_SHEET.bottomGap + safeBottom : 0;
   const sheetArea = Math.max(0, boardHeight - sheetBottom);
   const lastSheetFit = useRef<number>(SHEET.half);
@@ -588,6 +592,8 @@ export function DesktopBoard(props: {
   // while the board is on screen and focus is not somewhere else in the app.
   useEffect(() => {
     if (Platform.OS !== "web" || typeof document === "undefined" || !board.visible) return;
+    const chatPanelOpen = () => (rootRef.current as unknown as HTMLElement | null)
+      ?.querySelector?.('[data-bcdetailchat] [data-testid="details-layer"]');
     const onKey = (event: KeyboardEvent, ownsActivation = false) => {
       if (event.metaKey || event.ctrlKey || event.altKey || (event.defaultPrevented && !ownsActivation)) return;
       if (isBoardMoveKey(event.key) && (hostOwnsNavigation() || event.isComposing)) return;
@@ -618,6 +624,7 @@ export function DesktopBoard(props: {
       }
       // Enter and Space on toolbar/sidebar/inner-card controls belong to those controls.
       if ((event.key === "Enter" || event.key === " ") && active && active !== document.body && active !== root && !domCardId) return;
+      if ((event.key === "Escape" || event.key === "Backspace") && chatPanelOpen()) return;
       if (event.key === "Escape" && now.menu) {
         setMenu(null);
         event.preventDefault();
@@ -714,7 +721,7 @@ export function DesktopBoard(props: {
     };
     // Esc reaches us before TextInput stops it from bubbling.
     const onCaptureKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey || chatPanelOpen()) return;
       const root = rootRef.current as unknown as HTMLElement | null;
       if (root?.querySelector?.('[data-testid="task-card-menu"]')) return;
       const active = document.activeElement as HTMLElement | null;
@@ -868,11 +875,19 @@ export function DesktopBoard(props: {
         </Modal.Content>
       </Modal>
       <View
+        ref={boardArea}
         testID="tasks-board-area"
         style={{ flex: 1, minHeight: 0, flexDirection: "row", overflow: "hidden" }}
         onLayout={(event) => {
+          setBoardTop(Math.floor(event.nativeEvent.layout.y));
           setBoardWidth(Math.floor(event.nativeEvent.layout.width));
           setBoardHeight(Math.floor(event.nativeEvent.layout.height));
+          if (Platform.OS === "android") {
+            // Fabric pageY and the window height share the root coordinate space.
+            boardArea.current?.measure((_x, _y, _width, height, _pageX, pageY) => {
+              setBottomClearance(Math.max(0, Math.round(Dimensions.get("window").height - pageY - height)));
+            });
+          }
         }}
       >
         {Platform.OS === "ios" && mode === "sheet" ? boardInsetProbe : null}
@@ -892,7 +907,7 @@ export function DesktopBoard(props: {
                 scrollEnabled={layout.scroll || coverRoom > 0}
                 showsHorizontalScrollIndicator={layout.scroll || coverRoom > 0}
                 style={{ flex: 1 }}
-                contentContainerStyle={{ width: layout.contentWidth + coverRoom, gap: touch ? 0 : LANES.gap, paddingLeft: LANES.edge, paddingRight: LANES.edge + coverRoom, paddingTop: 4, paddingBottom: 12 }}
+                contentContainerStyle={{ width: layout.contentWidth + coverRoom, gap: touch ? 0 : LANES.gap, paddingLeft: LANES.edge, paddingRight: LANES.edge + coverRoom, paddingTop: 4, paddingBottom: 12 + hostBottomInset }}
               >
                 {archivedSwitch.drawn.map((id, index) => (
                   <LaneFlashContext.Provider key={id} value={flashFor(id)}>
@@ -915,7 +930,7 @@ export function DesktopBoard(props: {
                       listRef={publishList[id]}
                       breathing={breathing}
                       room={laneRoom}
-                      onBlank={touch ? letGo : undefined}
+                      onBlank={letGo}
                       inView={wantedLanes.includes(`|${id}|`)}
                       hidden={board.hidden[id]}
                     />
@@ -928,33 +943,18 @@ export function DesktopBoard(props: {
           {unfilteredEmpty ? <BoardEmpty board={board} theme={theme} /> : null}
         </View>
         {mode === "inline" && !floating ? (
-          <SidebarColumn open={inline} width={panelWidth} theme={theme} label={strings.sidebar.resize} fit={fitInline} onDrag={dragSidebar} onResize={(width) => setPreference((current) => ({ ...current, width }))}>
+          <SidebarColumn open={inline} width={panelWidth} bottomInset={hostBottomInset} theme={theme} label={strings.sidebar.resize} fit={fitInline} onDrag={dragSidebar} onResize={(width) => setPreference((current) => ({ ...current, width }))}>
             {sidebar}
           </SidebarColumn>
         ) : null}
-        {mode === "sheet" ? (
-          <BoardSheet
-            ref={sheetRef}
-            area={sheetArea}
-            bottomInset={sheetBottom}
-            fit={sheetFit}
-            open={inSheet}
-            detent={detent}
-            onDetent={setDetent}
-            onShown={setSheetShown}
-            onClose={closeSheet}
-            theme={theme}
-            labels={{ grow: strings.sidebar.sheetGrow, shrink: strings.sidebar.sheetShrink }}
-          >
-            {sidebar}
-          </BoardSheet>
-        ) : !touch ? (
+        {mode === "sheet" ? null : !touch ? (
           <SidebarColumn open={floating} floating width={panelWidth} theme={theme} label={strings.sidebar.resize} fit={fitFloating} onDrag={dragSidebar} onResize={(width) => setPreference((current) => ({ ...current, width }))}>
             {sidebar}
           </SidebarColumn>
         ) : floating ? (
           <FloatingSidebar
             width={panelWidth}
+            bottomInset={hostBottomInset}
             theme={theme}
             flushRight={tabletFloating}
             resize={tabletFloating ? {
@@ -968,6 +968,24 @@ export function DesktopBoard(props: {
           </FloatingSidebar>
         ) : null}
       </View>
+      {mode === "sheet" ? (
+        <BoardSheet
+          ref={sheetRef}
+          area={sheetArea}
+          bottomInset={sheetBottom}
+          fit={sheetFit}
+          open={inSheet}
+          detent={detent}
+          onDetent={setDetent}
+          onShown={setSheetShown}
+          onClose={closeSheet}
+          theme={theme}
+          labels={{ grow: strings.sidebar.sheetGrow, shrink: strings.sidebar.sheetShrink }}
+          clipTop={boardTop}
+        >
+          {sidebar}
+        </BoardSheet>
+      ) : null}
       {menu ? (
         <Pressable
           accessibilityLabel={strings.closeMenu}
@@ -975,7 +993,7 @@ export function DesktopBoard(props: {
           style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 9 }}
         />
       ) : null}
-      {touch ? <BoardNoticeBanner notice={live.notice} theme={theme} onDismiss={live.dismissNotice} testID="tablet-board-notice" bottom={16 + sheetRoom} /> : null}
+      {touch ? <BoardNoticeBanner notice={live.notice} theme={theme} onDismiss={live.dismissNotice} testID="tablet-board-notice" bottom={16 + (sheetRoom > 0 ? sheetRoom : hostBottomInset)} /> : null}
       <BoardTips root={rootRef} theme={theme} color={colors.foreground} />
     </View>
   );
@@ -1133,6 +1151,7 @@ function SidebarColumn(props: {
   open: boolean;
   floating?: boolean;
   width: number;
+  bottomInset?: number;
   theme: PluginTheme;
   label: string;
   fit(width: number): number;
@@ -1317,7 +1336,7 @@ function SidebarColumn(props: {
         paddingLeft: pad.left,
         paddingRight: pad.right,
         paddingTop: 4,
-        paddingBottom: 12,
+        paddingBottom: 12 + (props.bottomInset ?? 0),
         minHeight: 0,
         ...(Platform.OS === "web" ? sidebarSurface(props.theme.colors.surface0, taskTokens(props.theme).isDark) : { backgroundColor: props.theme.colors.surface0 }),
         zIndex: 1,
@@ -1360,6 +1379,7 @@ function SidebarColumn(props: {
 /** A narrow board's sidebar: over the lanes' right side, on the board's surface with the menus' shadow. */
 function FloatingSidebar(props: {
   width: number;
+  bottomInset?: number;
   theme: PluginTheme;
   flushRight?: boolean;
   resize?: { label: string; max: number; onDrag(width: number | null): void; onResize(width: number): void };
@@ -1429,6 +1449,8 @@ function FloatingSidebar(props: {
     animation.start();
     return () => animation.stop();
   }, [x, opacity, reduced]);
+  const left = props.resize ? 12 : 8;
+  const right = props.flushRight ? 10 : 8;
   return (
     <Animated.View testID="floating-sidebar-motion" pointerEvents="box-none" style={{
       position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20,
@@ -1444,8 +1466,9 @@ function FloatingSidebar(props: {
           bottom: props.flushRight ? 0 : 12,
           width: dragging ? liveWidth : props.width,
           padding: 8,
-          paddingLeft: props.resize ? 12 : 8,
-          ...(props.flushRight ? { paddingTop: 4, paddingBottom: 12, paddingRight: 10 } : null),
+          paddingLeft: left,
+          paddingRight: right,
+          ...(props.flushRight ? { paddingTop: 4, paddingBottom: 12 + (props.bottomInset ?? 0) } : null),
           borderRadius: props.flushRight ? 0 : 16,
           borderWidth: props.flushRight ? 0 : HAIRLINE,
           borderColor: chrome.border,
@@ -1478,7 +1501,7 @@ function FloatingSidebar(props: {
             <View pointerEvents="none" testID="floating-sidebar-grabber" style={{ width: 3, height: 36, borderRadius: 2, backgroundColor: dragging ? props.theme.colors.accent : props.theme.colors.foregroundMuted, opacity: dragging ? 1 : 0.45 }} />
           </View>
         ) : null}
-        {props.children}
+        <SidebarFileBleed insets={{ left, right, inPlace: true }}>{props.children}</SidebarFileBleed>
       </Animated.View>
     </Animated.View>
   );
@@ -1639,8 +1662,8 @@ interface DesktopLaneProps {
   breathing: Animated.Value;
   /** The bottom sheet's height over the lanes: the list scrolls its last card above it. */
   room: LaneRoom;
-  /** Touch only: a tap on the header or under the cards lets go of the selection (see `letGo`). */
-  onBlank?(): void;
+  /** A tap under the cards or on a touch header clears the selection. */
+  onBlank(): void;
   /** In the row's view, or wanted there (focused, flashed, a card revealed): its cards draw now, not later. */
   inView: boolean;
   /** Its cards the filters leave out (`board.hidden`), passed alone so another lane's count does not draw this one again. */
@@ -1802,6 +1825,35 @@ function DesktopLaneView(props: DesktopLaneProps) {
   const readAllPending = Boolean(board.readAllPending || unreadReviewCards.some((card) => board.read?.pending(card.id)));
   const archivableDoneCards = lane.id === "done" ? lane.cards.filter(isArchivableDoneCard) : [];
   const archiveAllPending = Boolean(board.archiveAllPending || archivableDoneCards.some((card) => board.archive?.pending(card.id, card.host)));
+  const lastTap = useRef<{ time: number; x: number; y: number } | null>(null);
+  const canFold = ready && !lane.loading && !props.collapsed;
+  useEffect(() => {
+    if (!canFold) lastTap.current = null;
+  }, [canFold]);
+  // Browsers select text on the second mouse down, before onPress folds the lane.
+  const foldMouseProps = canFold && Platform.OS === "web" ? {
+    onMouseDown(event: React.MouseEvent) {
+      if (event.button === 0 && event.detail === 2) event.preventDefault();
+    },
+  } : null;
+  const pressBlank = (event: GestureResponderEvent) => {
+    const { pageX, pageY, detail } = event.nativeEvent as GestureResponderEvent["nativeEvent"] & { detail?: number };
+    blankTap.tap(() => {
+      props.onBlank();
+      if (Platform.OS === "web") {
+        if (detail === 2) props.onToggle();
+        return;
+      }
+      const time = Date.now();
+      const previous = lastTap.current;
+      if (previous && time - previous.time <= 300 && Math.hypot(pageX - previous.x, pageY - previous.y) <= 16) {
+        lastTap.current = null;
+        props.onToggle();
+        return;
+      }
+      lastTap.current = { time, x: pageX, y: pageY };
+    })!(event);
+  };
   const drawn = useDrawnOnce(props.inView);
   const shown = props.collapsed ? LANES.collapsed : props.width;
   const resized = useLaneWidth(shown, props.sizing);
@@ -1858,7 +1910,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
     <View style={{ width: props.width, minHeight: 0, borderRadius: PANEL_RADIUS, overflow: "hidden" }}>
       <Pressable
         accessible={false}
-        disabled={!props.onBlank}
+        disabled={Platform.OS === "web"}
         {...headerTap.pressIn}
         onPress={headerTap.tap(props.onBlank)}
         testID={`lane-header-${lane.id}`}
@@ -1949,7 +2001,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
 
           renderItem={renderItem}
           ItemSeparatorComponent={Separator}
-          contentContainerStyle={{ ...LANE_PAD, paddingTop: Platform.OS === "web" ? 4 : 2, paddingBottom: 8, ...(props.onBlank ? { flexGrow: 1 } : null) }}
+          contentContainerStyle={{ ...LANE_PAD, paddingTop: Platform.OS === "web" ? 4 : 2, paddingBottom: 8, flexGrow: 1 }}
           initialNumToRender={8}
           maxToRenderPerBatch={LANE_BATCH}
           windowSize={7}
@@ -1971,16 +2023,18 @@ function DesktopLaneView(props: DesktopLaneProps) {
             if (!board.params.query.trim() && isHistoryLane(lane.id) && lane.hasMore && !lane.loading) board.tasks.loadMoreDone();
           }}
           ListEmptyComponent={
-            <BoardEmptyState
-              theme={theme}
-              icon={LANE_EMPTY_ICON[lane.id]}
-              title={strings.laneEmpty[lane.id]}
-              hint={strings.laneEmptyHint[lane.id]}
-              narrow
-              style={{ marginTop: 36 }}
-            />
+            <Pressable accessible={false} disabled={!canFold} {...blankTap.pressIn} {...foldMouseProps} onPress={pressBlank} testID={`lane-empty-${lane.id}`}>
+              <BoardEmptyState
+                theme={theme}
+                icon={LANE_EMPTY_ICON[lane.id]}
+                title={strings.laneEmpty[lane.id]}
+                hint={strings.laneEmptyHint[lane.id]}
+                narrow
+                style={{ marginTop: 36 }}
+              />
+            </Pressable>
           }
-          ListFooterComponentStyle={props.onBlank ? { flexGrow: 1 } : undefined}
+          ListFooterComponentStyle={{ flexGrow: 1 }}
           ListFooterComponent={
             <>
               {/* Both history lanes can have no visible matches while later pages still have some. */}
@@ -1988,7 +2042,14 @@ function DesktopLaneView(props: DesktopLaneProps) {
                 <LoadMoreRow shown={count} sortedLoadedOnly={sortsLoadedOnly(board.params.sort)} loading={lane.loading} onPress={board.tasks.loadMoreDone} theme={theme} strings={strings} />
               ) : null}
               <LaneFilterHint board={board} lane={lane.id} count={props.hidden} theme={theme} />
-              {props.onBlank ? <Pressable accessible={false} {...blankTap.pressIn} onPress={blankTap.tap(props.onBlank)} testID={`lane-blank-${lane.id}`} style={{ flexGrow: 1, minHeight: 48 }} /> : null}
+              <Pressable
+                accessible={false}
+                {...blankTap.pressIn}
+                {...foldMouseProps}
+                onPress={canFold ? pressBlank : blankTap.tap(props.onBlank)}
+                testID={`lane-blank-${lane.id}`}
+                style={{ flexGrow: 1, minHeight: Platform.OS === "web" ? 0 : 48 }}
+              />
               <LaneRoomSpacer room={props.room} lane={lane.id} />
             </>
           }

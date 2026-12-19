@@ -142,8 +142,6 @@ export function RowText({ part, style, ...props }: TextProps & { part: keyof Row
 
 const ACTION_GAP = space.xs;
 
-export const TIMELINE_CARD_ACTION_SLOTS = 3;
-
 export interface DisclosureHeaderProps {
   expanded: boolean;
   onToggle(): void;
@@ -181,6 +179,7 @@ export interface DisclosureHeaderProps {
    * accessibility label.
    */
   verb: string;
+  verbSuffix?: string;
   /** Leave room for the target when the verb contains a user-visible title. */
   fitVerb?: boolean;
   /**
@@ -200,6 +199,8 @@ export interface DisclosureHeaderProps {
   meta?: ReadonlyArray<string | ReactNode>;
   /** A view before the meta Text that cannot be a span (a pressable path). */
   metaLead?: ReactNode;
+  /** A view after the meta Text that cannot be a span (a status icon). */
+  metaTrail?: ReactNode;
   /** Row-end buttons keep their slots when hovering or tabbing into the row. */
   actions?: ReactNode;
   /** Overlay the actions on a timeline row without a card surface. */
@@ -306,12 +307,14 @@ export function DisclosureHeader({
   icon,
   iconIsStatus = false,
   verb,
+  verbSuffix = "",
   fitVerb = false,
   target,
   targetTruncation = "middle",
   count,
   meta,
   metaLead,
+  metaTrail,
   actions,
   overlayActions: overlayRowActions = false,
   actionsOnTouch = false,
@@ -419,7 +422,8 @@ export function DisclosureHeader({
   // keeps its place, since it says more than the direction.
   const showChevron = !inert && ((capabilities.hover && hovered) || (expanded && !iconIsStatus));
 
-  const baseLabel = accessibilityLabel ?? (typeof target === "string" && target ? `${verb} ${target}` : verb);
+  const verbLabel = verb + verbSuffix;
+  const baseLabel = accessibilityLabel ?? (typeof target === "string" && target ? `${verbLabel} ${target}` : verbLabel);
   const label = count && count > 1 ? `${baseLabel}, ${count} operations` : baseLabel;
   const title = typeof detailsTitle === "object" ? detailsTitle.text : detailsTitle ?? baseLabel;
   const registration = useRef<BlockRegistration | null>(null);
@@ -642,12 +646,17 @@ export function DisclosureHeader({
                       },
                     ]}
                   >
-                    {verb}
+                    {verb}{verbSuffix ? <Text style={styles.verbSuffix}>{verbSuffix}</Text> : null}
                   </Text>
                 ) : null}
                 {countedTarget}
                 {metaLead}
                 {metaText}
+                {metaTrail !== null && metaTrail !== undefined ? (
+                  target === undefined && metaLead === undefined && metaText === null ? (
+                    <View style={styles.pushRight}>{metaTrail}</View>
+                  ) : metaTrail
+                ) : null}
                 {!floatActions ? rowActions : null}
                 {detailsEnabled && !inert ? (
                   <Pressable testID="details-chevron" accessibilityRole="button"
@@ -762,6 +771,7 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     flexShrink: 0,
   },
+  verbSuffix: { fontWeight: "400" },
   fitVerb: { maxWidth: "50%", flexShrink: 1 },
   targetText: {
     includeFontPadding: false,

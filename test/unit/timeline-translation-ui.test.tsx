@@ -1,3 +1,4 @@
+import { performanceLog } from "../../client/debug/metrics";
 import React from "react";
 import { Dimensions, StyleSheet } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -446,6 +447,22 @@ async function settle() {
 }
 
 describe("selection translation", () => {
+  it("records the client round trip for a translation made through the SDK hook", async () => {
+    const message = { agentId: "agent-1", kind: "assistant_message" as const, text: "Hello there", streaming: false, theme };
+    await act(async () => {
+      renderer = TestRenderer.create(<MessageTranslateButton {...message} testID="measure-translation" />);
+    });
+    mocks.rpc.mockResolvedValue(doneState("你好"));
+    performanceLog.setEnabled(true);
+    try {
+      const button = renderer!.root.find((node) => String(node.type) === "Pressable" && node.props.testID === "measure-translation");
+      await act(async () => button.props.onPress({ stopPropagation() {} }));
+      expect(performanceLog.drain()).toContainEqual(expect.objectContaining({ name: "translation.translate", count: 1 }));
+    } finally {
+      performanceLog.setEnabled(false);
+    }
+  });
+
   it("sends nothing until Translate, then exactly the selected text under the configured endpoint", async () => {
     mocks.rpc.mockResolvedValue(doneState("你好"));
     const job = selection("Hello there");
@@ -614,16 +631,18 @@ const markdownRoots = () => renderer!.root.findAll((node) =>
 describe("timeline translation", () => {
   it.each([
     { label: "plain paragraph", text: "Reply body" },
+    { label: "task sidebar paragraph", text: "Reply body", sidebar: true },
     { label: "one opening rule", text: "---\n\nReply body" },
     { label: "two opening rules", text: "---\n\n***\n\nReply body" },
     { label: "continued block", text: "---\n\nReply body", blockIndex: 1 },
-  ])("centers the right-click highlight on a $label without moving the text", async ({ text, blockIndex }) => {
+  ])("shows the available right-click actions and centers the highlight on a $label", async ({ text, blockIndex, sidebar }) => {
     const listeners = new Map<string, (event: MouseEvent) => void>();
     await act(async () => {
       renderer = TestRenderer.create(
         React.createElement(LiveAssistantRenderer, assistantProps({ text, phase: "complete", blockIndex }) as never),
         {
           createNodeMock: (node) => (node.props as { testID?: string }).testID ? {} : {
+            closest: (selector: string) => sidebar && selector === "[data-bcnocomposer]" ? {} : null,
             addEventListener: (name: string, listener: (event: MouseEvent) => void) => listeners.set(name, listener),
             removeEventListener: (name: string) => listeners.delete(name),
           },
@@ -640,6 +659,8 @@ describe("timeline translation", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+    const menu = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "reply-block-menu");
+    expect(collectTexts(menu)).toEqual(sidebar ? ["Copy", "C", "Translate", "T"] : ["Copy", "C", "Quote", "Q", "Translate", "T"]);
     const highlight = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "reply-block-menu-highlight");
     const frames = measureHostTree(renderer!.root, { width: 640 });
     const after = frames.get(paragraph)!;
@@ -866,6 +887,76 @@ describe("timeline translation", () => {
       renderer = undefined;
     }
   });
+
+  it.each(["web", "ios", "android"] as const)("draws a system error reply card full width with the translate button inside its top-right corner on %s", async (platform) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = platform;
+    mocks.rpc.mockResolvedValue(doneState("[系统错误] OMP 提供方空闲超时"));
+    const errorText = "[System Error] OMP provider idle deadline exceeded";
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer,
+        assistantProps({ text: errorText, phase: "complete" }, platform) as never));
+    });
+    const root = markdownRoots()[0]!;
+    const proseBox = firstTextBlock(root) ?? root.find((node) => String(node.type) === "EnrichedMarkdown");
+    const slot = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "reply-translation-slot");
+    const button = renderer!.root.find((node) => String(node.type) === "Pressable" && node.props.testID === "reply-translate");
+    const frames = measureHostTree(renderer!.root, { width: 320 });
+    const cardFrame = frames.get(root)!;
+    const proseFrame = frames.get(proseBox)!;
+    const slotFrame = frames.get(slot)!;
+    const buttonFrame = frames.get(button)!;
+    // Warning card spans the full row width instead of shrinking for an outer gutter.
+    expect(cardFrame.left).toBe(0);
+    expect(cardFrame.width).toBe(320);
+    // Translate button sits inside the card's top-right corner with clearance from the text.
+    expect(slotFrame.left).toBeGreaterThanOrEqual(cardFrame.left);
+    expect(slotFrame.left + slotFrame.width).toBeLessThan(cardFrame.left + cardFrame.width);
+    expect(slotFrame.top).toBeGreaterThanOrEqual(cardFrame.top);
+    // On iOS `EnrichedMarkdown` is an unmeasured host view (height 0 in Yoga); web/android measure text height.
+    if (platform !== "ios") expect(slotFrame.top + slotFrame.height).toBeLessThanOrEqual(cardFrame.top + cardFrame.height);
+    expect(proseFrame.left + proseFrame.width).toBeLessThanOrEqual(slotFrame.left);
+    expect(buttonFrame.left).toBeGreaterThanOrEqual(slotFrame.left);
+    expect(buttonFrame.left + buttonFrame.width).toBeLessThanOrEqual(slotFrame.left + slotFrame.width);
+    // Pressing the button translates and restores the warning card.
+    const readShown = () => platform === "ios"
+      ? String(root.find((node) => String(node.type) === "EnrichedMarkdown").props.markdown ?? "")
+      : textContent(root);
+    await act(async () => button.props.onPress({ stopPropagation() {} }));
+    expect(mocks.rpc).toHaveBeenCalledWith(expect.objectContaining({ text: errorText }));
+    expect(readShown()).toContain("OMP 提供方空闲超时");
+    await act(async () => button.props.onPress({ stopPropagation() {} }));
+    expect(readShown()).toContain("OMP provider idle deadline exceeded");
+  });
+
+  it("keeps a long multi-paragraph system error reply clear of the top-right translate button and full width when translation is off", async () => {
+    const errorText = "[System Error] API Error: Request blocked before it reached Anthropic's API (HTTP 403)\n\nSecond paragraph explaining the fallback steps and region policy.";
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer,
+        assistantProps({ text: errorText, phase: "complete" }, "web") as never));
+    });
+    const root = markdownRoots()[0]!;
+    const text = firstTextBlock(root)!;
+    const slot = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "reply-translation-slot");
+    const frames = measureHostTree(renderer!.root, { width: 320 });
+    const cardFrame = frames.get(root)!;
+    const textFrame = frames.get(text)!;
+    const slotFrame = frames.get(slot)!;
+    expect(cardFrame.width).toBe(320);
+    expect(slotFrame.top).toBeLessThanOrEqual(cardFrame.top + 16);
+    expect(textFrame.left + textFrame.width).toBeLessThanOrEqual(slotFrame.left);
+
+    await act(async () => {
+      publishTranslationSettings({ ...CONFIGURED, enabled: false }, "warning-off");
+    });
+    expect(renderer!.root.findAll((node) => node.props.testID === "reply-translation-slot")).toHaveLength(0);
+    const disabledFrames = measureHostTree(renderer!.root, { width: 320 });
+    const disabledCard = disabledFrames.get(markdownRoots()[0]!)!;
+    const disabledText = disabledFrames.get(firstTextBlock(markdownRoots()[0]!)!)!;
+    expect(disabledCard.width).toBe(320);
+    // Without the translate button, trailing padding returns to the symmetric card padding (12).
+    expect(disabledCard.left + disabledCard.width - (disabledText.left + disabledText.width)).toBe(12);
+  });
+
   it("keeps a tool header mounted as a translatable result arrives", async () => {
     const tool = (status: "running" | "completed", result?: string) => <SelectionTranslationScope agentId="agent-1" kind="tool_output" streaming={status === "running"}>
       <ToolCallout timelineCard tokens={makeTokens()} data={classifyTool({
@@ -900,7 +991,7 @@ describe("timeline translation", () => {
     const errorFrame = frames.get(error)!;
     expect(actions.left + actions.width).toBe(375);
     expect(slot.findAll((node) => String(node.type) === "Pressable").map((node) => node.props.accessibilityLabel)).toEqual([
-      "Copy command", "Copy output", "Copy command and output",
+      "Copy command",
     ]);
     expect(StyleSheet.flatten(slot.props.style).opacity).toBe(0);
     expect(slot.findAllByProps({ testID: "row-action-fade" })).toHaveLength(0);
@@ -916,43 +1007,61 @@ describe("timeline translation", () => {
     expect(focused.get(error)).toEqual(errorFrame);
   });
 
-  it("folds extra copies into a three-button row and keeps translation at the right edge", async () => {
+  it("keeps only the primary copy and translate buttons on timeline tool cards", async () => {
     vi.mocked(copyText).mockClear();
-    const data = classifyTool({ name: "Task", status: "completed", detail: {
-      type: "sub_agent", description: "Review files", prompt: "Read the open files", log: "Notes from the review",
-    } });
-    await act(async () => {
-      renderer = TestRenderer.create(<SelectionTranslationScope agentId="agent-1" kind="tool_output" streaming={false}>
-        <ToolCallout timelineCard tokens={makeTokens()} data={data} />
-      </SelectionTranslationScope>, {
-        createNodeMock: (node) => (node.props as { testID?: string }).testID === "timeline-copy-overflow"
-          ? { measureInWindow: (measure: (x: number, y: number, width: number, height: number) => void) => measure(323, 0, 24, 24) }
-          : null,
+    const cases = [
+      {
+        data: classifyTool({ name: "paseo.create_agent", status: "completed", detail: {
+          type: "unknown",
+          input: { title: "Review Tasks paging", provider: "codex/gpt-5", initialPrompt: "Check the paging invariants" },
+          output: { content: [], structuredContent: { agentId: "12345678-1234-1234-1234-1234567890ab", status: "running" } },
+        } }),
+        labels: ["Copy prompt", "Translate"],
+        copied: "Check the paging invariants",
+        menuCopies: ["Copy prompt"],
+      },
+      {
+        data: classifyTool({ name: "paseo.send_agent_prompt", status: "completed", detail: {
+          type: "unknown",
+          input: { agentId: "12345678-1234-1234-1234-1234567890ab", prompt: "Follow up on the findings" },
+          output: { content: [], structuredContent: { success: true, disposition: "turn_started", status: "running" } },
+        } }),
+        labels: ["Copy prompt", "Translate"],
+        copied: "Follow up on the findings",
+        menuCopies: ["Copy prompt", "Copy result", "Copy arguments"],
+      },
+      {
+        data: classifyTool({ name: "Task", status: "completed", detail: {
+          type: "sub_agent", description: "Review files", prompt: "Read the open files", log: "Notes from the review",
+        } }),
+        labels: ["Copy description", "Translate"],
+        copied: "Review files",
+        menuCopies: ["Copy description", "Copy prompt", "Copy log"],
+      },
+    ];
+    for (const { data, labels, copied, menuCopies } of cases) {
+      await act(async () => {
+        renderer = TestRenderer.create(<SelectionTranslationScope agentId="agent-1" kind="tool_output" streaming={false}>
+          <ToolCallout timelineCard tokens={makeTokens()} data={data} />
+        </SelectionTranslationScope>);
       });
-    });
-    const root = renderer!.root;
-    const slot = root.find((node) => String(node.type) === "View" && node.props.testID === "timeline-row-actions");
-    const buttons = slot.findAll((node) => String(node.type) === "Pressable");
-    expect(buttons.map((button) => button.props.accessibilityLabel)).toEqual([
-      "Copy description", "More", "Translate",
-    ]);
-    const frames = measureHostTree(root, { width: 375 });
-    expect(frames.get(slot)?.width).toBe(80);
-    const translate = frames.get(buttons[2]!)!;
-    expect(translate.left + translate.width).toBe(375);
-    const frame = root.find((node) => String(node.type) === "View" && node.props.testID === "timeline-row-action-frame");
-    await act(async () => frame.props.onPointerEnter());
-    await act(async () => buttons[1]!.props.onPress({ stopPropagation() {} }));
-    await act(async () => frame.props.onPointerLeave());
-    expect(slot.props.pointerEvents).toBe("auto");
-    const menu = root.find((node) => String(node.type) === "View" && node.props.testID === "timeline-copy-menu");
-    const items = menu.findAll((node) => String(node.type) === "Pressable");
-    expect(items.map((item) => item.props.accessibilityLabel)).toEqual(["Copy prompt", "Copy log"]);
-    await act(async () => items[1]!.props.onPress());
-    expect(copyText).toHaveBeenCalledWith("Notes from the review");
-    expect(root.findAllByProps({ testID: "timeline-copy-menu" })).toHaveLength(0);
-    expect(slot.props.pointerEvents).toBe("none");
-    expect(measureHostTree(root, { width: 375 }).get(slot)).toEqual(frames.get(slot));
+      const root = renderer!.root;
+      const header = root.findByType(DisclosureHeader);
+      expect(header.props.copyItems().map((item: { label: string }) => item.label)).toEqual(menuCopies);
+      const slot = root.find((node) => String(node.type) === "View" && node.props.testID === "timeline-row-actions");
+      const buttons = slot.findAll((node) => String(node.type) === "Pressable");
+      expect(buttons.map((button) => button.props.accessibilityLabel)).toEqual(labels);
+      expect(buttons[0]!.findAll((node) => String(node.type) === "Icon").map((icon) => icon.props.name)).toEqual(["Copy"]);
+      expect(root.findAllByProps({ testID: "timeline-copy-overflow" })).toHaveLength(0);
+      const frames = measureHostTree(root, { width: 375 });
+      expect(frames.get(slot)?.width).toBe(52);
+      const translate = frames.get(buttons[1]!)!;
+      expect(translate.left + translate.width).toBe(375);
+      await act(async () => buttons[0]!.props.onPress({ stopPropagation() {} }));
+      expect(copyText).toHaveBeenLastCalledWith(copied);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
   });
 
   it.each([
@@ -1232,8 +1341,9 @@ describe("timeline translation", () => {
     ["last", { blockIndex: 1, messageText: "Neighbor block\n\nOriginal block" }],
   ] as const)("streams the %s block in place and restores the original after a failed stream", async (_label, shape) => {
     vi.useFakeTimers();
+    const first = deferred<TranslationJobState>();
     mocks.rpc.mockResolvedValueOnce({ state: "running" })
-      .mockResolvedValueOnce({ state: "running", text: "第一段" })
+      .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce({ state: "running", text: "第一段\n\n第二段" })
       .mockResolvedValueOnce({ state: "error", error: "disconnected" })
       .mockResolvedValueOnce(doneState("完整译文"));
@@ -1245,7 +1355,8 @@ describe("timeline translation", () => {
     const poll = async (ms = 80) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
     await act(async () => button().props.onPress({ stopPropagation() {} }));
     expect(displayed()).toContain("Original block");
-    await poll(0);
+    expect(mocks.rpc.mock.calls[1]?.[0]).toMatchObject({ action: "status", afterLength: 0 });
+    await act(async () => first.resolve({ state: "running", text: "第一段" }));
     expect(displayed()).toContain("第一段");
     expect(displayed()).not.toContain("Original block");
     expect(displayed()).toContain("Neighbor block");
@@ -1265,8 +1376,9 @@ describe("timeline translation", () => {
   });
   it("streams whole-reply footer translation in place, restores on failure, and keeps unrelated replies from re-rendering", async () => {
     vi.useFakeTimers();
+    const first = deferred<TranslationJobState>();
     mocks.rpc.mockResolvedValueOnce({ state: "running" })
-      .mockResolvedValueOnce({ state: "running", text: "第一段" })
+      .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce({ state: "running", text: "第一段\n\n第二段" })
       .mockResolvedValueOnce({ state: "error", error: "network" })
       .mockResolvedValueOnce(doneState("整条完整译文"));
@@ -1294,7 +1406,8 @@ describe("timeline translation", () => {
     expect(displayed()).toContain("Split one");
     expect(displayed()).toContain("Split two");
 
-    await poll(0);
+    expect(mocks.rpc.mock.calls[1]?.[0]).toMatchObject({ action: "status", afterLength: 0 });
+    await act(async () => first.resolve({ state: "running", text: "第一段" }));
     expect(displayed()).toContain("第一段");
     expect(displayed()).not.toContain("Split one");
     expect(displayed()).not.toContain("Split two");
@@ -1759,7 +1872,7 @@ describe.each(["ios", "android"] as const)("%s double-tapped block menu", (platf
     const modelRow = renderer!.root.findByProps({ testID: "translation-model" }).parent!;
     expect(modelRow.findAll((node) => String(node.type) === "Icon" && node.props.name === "Plug")).toHaveLength(1);
     const header = renderer!.root.find((node) => String(node.type) === "View" && node.props.testID === "translation-header");
-    expect(StyleSheet.flatten(header.props.style)).toMatchObject({ minHeight: 36, alignItems: "center", marginHorizontal: -6 });
+    expect(StyleSheet.flatten(header.props.style)).toMatchObject({ minHeight: 32, alignItems: "center", marginHorizontal: -6 });
     const footer = renderer!.root.findByProps({ testID: "translation-footer" });
     expect(footer.findAll((node) => node.props.testID === "translation-language").length).toBeGreaterThan(0);
     expect(footer.findAll((node) => node.props.testID === "translation-model").length).toBeGreaterThan(0);
@@ -2135,14 +2248,15 @@ describe("task list translation", () => {
     const root = renderer!.root;
     const slot = root.find((node) => String(node.type) === "View" && node.props.testID === "timeline-row-actions");
     const button = slot.find((node) => String(node.type) === "Pressable" && node.props.testID === "task-list-translate");
-    const done = root.find((node) => String(node.type) === "Text" && node.props.children === "All done");
+    const check = root.find((node) => String(node.type) === "Icon" && node.props.name === "CircleCheck");
+    expect(root.findAll((node) => String(node.type) === "Text" && node.props.children === "All done")).toHaveLength(0);
     expect(slot.props.pointerEvents).toBe("auto");
     expect(slot.findAllByProps({ testID: "row-action-fade" })).toHaveLength(0);
     const frames = measureHostTree(root, { width: 390, textScale: 1.3 });
-    const doneFrame = frames.get(done)!;
+    const checkFrame = frames.get(check)!;
     const buttonFrame = frames.get(button)!;
-    expect(doneFrame.width).toBeGreaterThan(0);
-    expect(doneFrame.left + doneFrame.width).toBeLessThanOrEqual(buttonFrame.left);
+    expect(checkFrame.width).toBeGreaterThan(0);
+    expect(checkFrame.left + checkFrame.width).toBeLessThanOrEqual(buttonFrame.left);
     expect(buttonFrame.left + buttonFrame.width).toBeLessThanOrEqual(390);
   });
 

@@ -186,7 +186,7 @@ export function TabletToolbar(props: {
         <ToolbarButton icon="X" label={strings.closeMenu} theme={theme} onPress={() => setSearchOpen(false)} testID="tablet-search-close" />
       </View> : null}
       {props.filters ? (
-        <View testID="tablet-filter-popover" onAccessibilityEscape={props.filters.onClose} style={{ position: "absolute", top: height + 6, right: filterRight, width: menuWidth(320, scale, props.width - 24), height: Math.min(600, Math.max(0, props.filters.height * 0.8)), borderRadius: 12, ...floatEdge(menuChrome(theme).edge, menuChrome(theme).shadow), backgroundColor: colors.surface1, elevation: 8, paddingBottom: 16, overflow: "hidden", zIndex: 30 }}>
+        <View testID="tablet-filter-popover" onAccessibilityEscape={props.filters.onClose} style={{ position: "absolute", top: height + 6, right: filterRight, width: menuWidth(320, scale, props.width - 24), height: Math.min(600, Math.max(0, Math.min(props.filters.height * 0.8, props.filters.height - 14))), borderRadius: 12, ...floatEdge(menuChrome(theme).edge, menuChrome(theme).shadow), backgroundColor: colors.surface1, elevation: 8, paddingBottom: 16, overflow: "hidden", zIndex: 30 }}>
           <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, height: taskControlHeight(48, scale), borderBottomWidth: HAIRLINE, borderBottomColor: colors.border }}>
             <Text accessibilityRole="header" style={{ flex: 1, fontSize: F.base, fontWeight: "600", color: colors.foreground }}>{strings.filters}</Text>
             <ToolbarButton size={compact ? 28 : 44} icon="X" label={strings.closeMenu} theme={theme} testID="tablet-filter-close" onPress={props.filters.onClose} />
@@ -243,13 +243,16 @@ function ToolbarButton(props: { icon: string | React.ReactElement; label: string
   const scale = useTasksFontScale();
   const target = taskControlHeight(props.size ?? TASK_TOOLBAR_METRICS.touch.button, scale);
   const iconSize = TASK_TOOLBAR_METRICS.touch.icon;
+  // Mount the badge on the full button box rather than the 18px icon wrapper so
+  // Yoga's AtMost parent-width clamp does not wrap "99+" on native.
+  const badgeInset = (target - iconSize) / 2 - 4;
   return (
     <HoverPressable hoverTheme={props.theme} lift="toolbar" accessibilityRole="button" accessibilityLabel={props.label} accessibilityState={{ ...(props.selected === undefined ? {} : { selected: props.selected }), ...(props.expanded === undefined ? {} : { expanded: props.expanded }) }} {...tipProps(props.label)} onPress={props.onPress} testID={props.testID} style={(hovered, pressed, input) => ({ width: target, height: target, flexShrink: 0, borderRadius: target / 2, backgroundColor: props.expanded || (props.selected && !props.toggle && !props.hideSelectedBackground) ? colors.surface1 : "transparent", ...liftStyle(() => taskTokens(props.theme), surfaceLift(hovered, pressed, undefined, "toolbar", input)), flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 })}>
       <View style={{ width: iconSize, height: iconSize, alignItems: "center", justifyContent: "center" }}>
         {typeof props.icon === "string" ? <Icon name={props.icon} size={iconSize} color={colors.foreground} /> : props.icon}
         {props.slashed ? <SlashMark size={iconSize} color={colors.foreground} gap={colors.surface0} /> : null}
-        <CornerBadge count={props.badge ?? 0} theme={props.theme} style={props.badgeTop ? { top: -4, right: -4 } : { bottom: -4, right: -4 }} testID={props.badgeTestID ?? "tablet-filter-count"} />
       </View>
+      <CornerBadge count={props.badge ?? 0} theme={props.theme} style={props.badgeTop ? { top: badgeInset, right: badgeInset } : { bottom: badgeInset, right: badgeInset }} testID={props.badgeTestID ?? "tablet-filter-count"} />
     </HoverPressable>
   );
 }

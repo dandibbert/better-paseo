@@ -265,12 +265,13 @@ describe("task question dialog", () => {
     await act(async () => { store.open(current); tree = TestRenderer.create(<TaskQuestionDialog store={store} cards={[current, second]} cardById={(id) => [current, second].find((item) => item.id === id)} submit={async () => {}} theme={theme} language="zh" compact />); });
     expect(host("task-question-card-pager")).toBeDefined();
     expect(tree!.root.findAll((node) => typeof node.type === "string" && node.props.testID === "task-question-pager")).toHaveLength(0);
-    // 8 pt from the task pager to the task card: the pager adds no bottom padding and the content's top shrinks to 8.
-    expect(host("task-question-card-pager").props.style).toMatchObject({ paddingTop: 8 });
-    expect(host("task-question-card-pager").props.style.padding).toBeUndefined();
+    // Compact 32 pt task pager aligned to the sheet's content line (inset 7 for 36/18), 2 pt above the task card.
+    expect(host("task-question-card-pager").props.style).toMatchObject({ minHeight: 32, paddingHorizontal: 7 });
+    expect(host("task-question-card-pager").props.style.paddingTop).toBeUndefined();
     expect(host("task-question-card-pager").props.style.paddingBottom).toBeUndefined();
     const scroll = tree!.root.findAll((node) => node.props.keyboardShouldPersistTaps === "handled")[0]!;
-    expect(scroll.props.contentContainerStyle).toMatchObject({ paddingTop: 8 });
+    expect(scroll.props.contentContainerStyle).toMatchObject({ paddingTop: 2 });
+
     const count = host("task-question-answer-count");
     // The count shares its row with the tabs: the nearest host view above it holds the tablist too.
     let row = count.parent;
@@ -363,6 +364,10 @@ describe("task question dialog", () => {
       const current = { ...hosted(studio({ color: "sky", glyph: "Laptop", display: "name" })), providerLabel: "Claude", modelLabel: "Opus" };
       current.location = { ...current.location, branch: "feat/pill" };
       await mount(current);
+      const pills = host("task-question-context").findAll((node) =>
+        typeof node.type === "string" && /^task-question-(host|model|branch)$/.test(node.props.testID),
+      );
+      expect(pills.map((node) => node.props.testID)).toEqual(["task-question-host", "task-question-model", "task-question-branch"]);
       const tokens = taskTokens(theme as never);
       for (const [id, text] of [["task-question-host", "Studio"], ["task-question-model", "Opus"], ["task-question-branch", "feat/pill"]] as const) {
         expect(flat(host(id)).boxShadow ?? "").not.toContain(tokens.card.buttonShadowHover);
@@ -906,5 +911,15 @@ describe("agent note above the question", () => {
     expect(shown()).toContain("需要处理两项");
     await act(async () => tree!.update(<TaskInlineQuestions card={current} source={source} submit={vi.fn(async () => {})} theme={theme} language="zh" context={null} />));
     expect(tree!.root.findAll((node) => node.props.testID === "task-question-note")).toHaveLength(0);
+  });
+
+  it("passes imagePaths to question note MarkdownView so images render without the card header", async () => {
+    const source = createQuestionDialogStore();
+    const current = asked();
+    const read = { context: { state: "ready" as const, text: "![shot](file:///tmp/question-shot.webp)", timestamp: "2026-11-13T08:51:57Z" }, retry: vi.fn() };
+    await act(async () => { tree = TestRenderer.create(<TaskInlineQuestions card={current} source={source} submit={vi.fn(async () => {})} theme={theme} language="zh" context={read} />); });
+    const note = host("task-question-note");
+    expect(note.findByType(MarkdownView).props.imagePaths).toEqual(["/tmp/question-shot.webp"]);
+    expect(note.findAll((node) => node.props.testID === "timeline-image-wrapper").length).toBeGreaterThan(0);
   });
 });

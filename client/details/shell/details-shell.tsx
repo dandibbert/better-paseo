@@ -19,10 +19,10 @@
  */
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Platform, StyleSheet, View, useWindowDimensions, type ViewStyle } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "../../debug/use-rpc";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { ExtendedThemeTokens } from "../../components/theme-tokens";
-import { DETAILS_FONT_SIZE_REFERENCE, DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
+import { DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
 import { SelectionTranslationScope } from "../../translation/ui";
 import { TranslationSettingsParentCloseContext } from "../../translation/navigation";
 import { useBlock, useBlockList } from "../block-registry";
@@ -44,6 +44,7 @@ import { revealWithSetting } from "../../i18n/file-open-error";
 import { DETAILS_MOTION, animate, useNativeAnimatedValue } from "./motion";
 import { OVERDRAG, panelResponder, type DragTarget } from "./gestures";
 import { useSafeInsets } from "./safe-area";
+import { KEY_OWNER } from "../../ui/key-owner";
 import { useDetailsLayout } from "./use-details-layout";
 import { bindDetailsLayer, bindTimelineSpace, bindWorkOutsideClick, keepOffWindowDrag, layerTakesKey, webBodyAtTop } from "./web-layer";
 import { bindDetailsKeys, registerDetailsKeyboardActions } from "../keyboard";
@@ -55,9 +56,7 @@ import { BottomDrawer } from "./bottom-drawer";
 import { FloatingPanel } from "./floating-panel";
 import { SidePanel, sideWidth } from "./side-panel";
 import type { Entrance } from "./bottom-panel";
-import { clampDetailsFontSize, DETAILS_FONT_SIZE_DEFAULT } from "../../../shared/preferences-settings";
-
-// Keep the scale of saved sizes when the initial and reset value changes.
+import { clampDetailsZoom, DETAILS_ZOOM_DEFAULT, DETAILS_ZOOM_STEP } from "../../../shared/preferences-settings";
 
 /** Where the open block sits among the navigable blocks: 1-based, 0 when it is not one. */
 export function navigationOf(list: readonly BlockEntry[], id: string): { index: number; count: number; first: string | null } {
@@ -378,21 +377,16 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const bodyScroll = useMemo(() => createBodyScroll(), []);
   const zoomControls = useMemo(() => createZoomControls(), []);
 
-  const { detailsFontSize } = useEnhancerPreferences();
+  const { detailsZoomPercent } = useEnhancerPreferences();
   const [liveZoom, setLiveZoom] = useState<number | null>(null);
-  const zooms = Platform.OS !== "web";
   const window = useWindowDimensions();
   const tabletSize = Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
-  // Reset matches the timeline on native tablets. Phones and web keep their existing scale.
-  const reference = zooms && tabletSize ? DETAILS_FONT_SIZE_DEFAULT : DETAILS_FONT_SIZE_REFERENCE;
-  const textSize = liveZoom ?? detailsFontSize;
-  const textZoom = useMemo(() => zooms ? Math.round(tokens.typography.content.size * textSize / reference)
-    : textSize === reference ? 0 : { scale: textSize / reference },
-  [zooms, tokens.typography.content.size, textSize, reference]);
-  const zoomRef = useRef(textSize);
-  zoomRef.current = textSize;
+  const percent = liveZoom ?? detailsZoomPercent;
+  const textZoom = useMemo(() => ({ scale: percent / 100, source: tokens }), [percent, tokens]);
+  const zoomRef = useRef(percent);
+  zoomRef.current = percent;
   const zoom = useMemo<DetailsZoom>(() => ({
-    base: DETAILS_FONT_SIZE_DEFAULT,
+    base: DETAILS_ZOOM_DEFAULT,
     current: () => zoomRef.current,
     preview(next) {
       zoomRef.current = next;
@@ -400,7 +394,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     },
     commit(next) {
       zoomRef.current = next;
-      if (getEnhancerPreferences().detailsFontSize !== next) updateEnhancerPreferences({ detailsFontSize: next });
+      if (getEnhancerPreferences().detailsZoomPercent !== next) updateEnhancerPreferences({ detailsZoomPercent: next });
       setLiveZoom(null);
     },
   }), []);
@@ -420,19 +414,20 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
         const page = zoomControls.read();
         if (page) return change === 0 ? page.reset() : page.step(change);
         const zoom = keys.current.zoom;
-        zoom.commit(change === 0 ? zoom.base : clampDetailsFontSize(zoom.current() + change));
+        zoom.commit(change === 0 ? zoom.base : clampDetailsZoom(zoom.current() + change * DETAILS_ZOOM_STEP));
       },
       copyPrimary: () => {
         const primary = latest.current.entry.copies()[0];
         if (primary?.text) void keys.current.copy(primary.text, { label: primary.label });
       },
     });
-    const unbind = bindDetailsKeys(agentId, (event) => layerTakesKey(layerRef.current, event));
+    const owner = layout.sidebarChat ? (layerRef.current as unknown as HTMLElement)?.closest(KEY_OWNER) : null;
+    const unbind = bindDetailsKeys(agentId, (event) => layerTakesKey(layerRef.current, event), owner);
     return () => {
       unbind();
       unregister();
     };
-  }, [agentId, leaving, zoomControls]);
+  }, [agentId, leaving, zoomControls, layout.sidebarChat]);
   const bodyAtTop = useCallback(() => (Platform.OS === "web" ? webBodyAtTop(layerRef.current) : bodyScroll.atTop()), [bodyScroll]);
 
   const shellValue = useMemo<DetailsShellValue>(() => ({
@@ -478,7 +473,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
             <PreviewActionsContext.Provider value={actions}>
               <DetailsBodyScrolledContext.Provider value={bodyScrolled}>
               <DetailsBodyContext.Provider value={bodyScroll}>
-                <TimelineProseContext.Provider value={zooms || form === "drawer"}>
+                <TimelineProseContext.Provider value={true}>
                   <TextZoomContext.Provider value={textZoom}>
                     <View style={styles.content}>
                       <Animated.View testID="details-content" style={[styles.content, { opacity: slideOpacity, transform: [{ translateX: slide }] }] as never}>
@@ -544,7 +539,8 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     body: bodyScroll,
     tokens,
     stage: panelStage,
-    insets,
+    inSidebar: layout.sidebarChat,
+    insets: layout.boardTop === undefined ? insets : { top: 0, bottom: 0 },
     detent,
     reduced,
     entrance,
@@ -564,14 +560,18 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   // pane so the panel never draws over a split pane beside it.
   const stage = (
     <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill,
-      { left: phoneDrawer ? 0 : layout.left, width: panelStage.width, opacity: formFade }, form === "side" ? styles.clip : null] as never}>
+      { left: phoneDrawer ? 0 : layout.left, width: panelStage.width, opacity: formFade },
+      layout.boardTop !== undefined && { top: layout.boardTop, height: panelStage.height, bottom: undefined },
+      form === "side" ? styles.clip : null] as never}>
       {frame}
     </Animated.View>
   );
   if (Platform.OS === "web") {
     return <>
       <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} collapsable={false} style={styles.paneProbe} />
-      <WebLayer layerRef={layerRef} catches={form === "drawer"}>{stage}</WebLayer>
+      <WebLayer layerRef={layerRef} catches={form === "drawer"}>
+        {stage}
+      </WebLayer>
     </>;
   }
   return (
@@ -589,7 +589,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
 
 /**
  * The web layer: raised to the top layer over the window on mount. It lets
- * the pointer through outside the panel, except for the drawer's scrim.
+ * the pointer through outside the pane. A floating panel catches presses in its own stage.
  */
 function WebLayer({ layerRef, catches, children }: {
   layerRef: React.RefObject<View | null>;
@@ -597,7 +597,6 @@ function WebLayer({ layerRef, catches, children }: {
   children: React.ReactNode;
 }) {
   useLayoutEffect(() => bindDetailsLayer(layerRef.current), [layerRef]);
-  // The drawer's scrim catches the whole window, title bar included; the other forms let it through.
   useLayoutEffect(() => (catches ? keepOffWindowDrag(layerRef.current) : undefined), [layerRef, catches]);
   return (
     <View ref={layerRef} testID="details-layer" pointerEvents={catches ? "auto" : "box-none"} style={styles.webLayer}>

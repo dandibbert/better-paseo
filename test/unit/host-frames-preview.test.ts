@@ -45,7 +45,8 @@ import { MarkdownView } from "../../client/components/markdown/markdown-view";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
 import { BlockPlacementContext } from "../../client/details/contracts";
 import { detailsApi, readDetails } from "../../client/details/details-store";
-import { getBlock } from "../../client/details/block-registry";
+import { HoverPreviewBody } from "../../client/ui/hover-preview";
+import { getBlock, getBlockList } from "../../client/details/block-registry";
 import { PdfFilePanel, registerPdfFilePanel } from "../../client/details/host-frames";
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 
@@ -72,6 +73,18 @@ afterEach(() => {
 });
 
 describe("HtmlFrame code fences (html / svg)", () => {
+  it.each(["html", "svg"])("only renders HTML edge to edge in the %s panel", (lang) => {
+    platform.__rnMockOS = "web";
+    updateEnhancerPreferences({ blockDetails: true });
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(BlockPlacementContext.Provider, { value: { agentId: "frame-agent", at: 1, kind: "activity" } },
+        React.createElement(MarkdownView, { text: "```" + lang + "\n<svg/>\n```", tokens, variant: "document" })));
+    });
+    const entry = getBlockList("frame-agent").find((block) => block.kind === "code" && block.mounted)!;
+    act(() => { renderer!.update(React.createElement(React.Fragment, null, entry.render())); });
+    expect(renderer!.root.findByType(HoverPreviewBody).props.fullBleed).toBe(lang === "html");
+  });
+
   it("toggles ```html fences between source and live HtmlFrame preview", () => {
     platform.__rnMockOS = "web";
     const md = "```html\n<div id=\"app\">Hello</div>\n```";
@@ -140,7 +153,14 @@ describe("HtmlFrame code fences (html / svg)", () => {
     expect(openId).toMatch(/^frame-agent:2:mermaid:/);
     const entry = getBlock("frame-agent", openId!)!;
     expect(entry.title).toBe("Mermaid");
+    act(() => { renderer!.update(React.createElement(React.Fragment, null, entry.render())); });
+    const start = renderer!.root.findByProps({ testID: "hover-preview-start" });
+    const end = renderer!.root.findByProps({ testID: "hover-preview-end" });
+    expect(start.findAll((n) => String(n.type) === "Pressable").map((n) => n.props.accessibilityLabel)).toEqual([]);
+    expect(end.findAll((n) => String(n.type) === "Pressable").map((n) => n.props.accessibilityLabel))
+      .toEqual(["View source", "Copy code"]);
   });
+
 });
 
 describe("DocumentFrame PDF file panel registration", () => {

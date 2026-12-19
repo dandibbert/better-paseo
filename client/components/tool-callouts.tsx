@@ -26,14 +26,13 @@ import type { ImageFile } from "../image-file";
 import { selectableSurface, unselectable } from "./selection";
 import { selectionCodeText, selectionSurface } from "./selection-actions";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon, RowPaletteContext, RowText, TIMELINE_CARD_ACTION_SLOTS } from "../ui/disclosure-header";
-import { CopyOverflowMenu, foldCopies } from "../details/chrome/copy-overflow";
+import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon, RowPaletteContext, RowText } from "../ui/disclosure-header";
 import { STICKY_SUPPORTED, StickyCard } from "../ui/sticky-header";
 import { DetailsStickyCard, DetailsStickySourceContext, StickyStepContext, type StickyStepHandle } from "../details/sticky-step";
 import { useScrollAnchor } from "../ui/scroll-anchor";
 import { PathContext, PathText } from "../ui/path-text";
 import { RunningDot } from "../ui/running-dot";
-import { exitMark, parseExitMeta } from "../ui/exit-mark";
+import { ExitMark, parseExitMeta } from "../ui/exit-mark";
 import { useCopy } from "../ui/use-copy";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { AlwaysWrapPreview, HoverPreviewBody, HoverPreviewHeader, PreviewActionsContext, PreviewChromeContext } from "../ui/hover-preview";
@@ -315,19 +314,29 @@ function ToolCalloutContent({
   );
 
   const meta: React.ReactNode[] = [];
-  let hasFailureMark = false;
+  let failureExitCode: number | undefined;
   for (const entry of provider ? [] : summaryMeta) {
     const exitCode = parseExitMeta(entry);
     if (exitCode === 0) continue;
     if (exitCode !== undefined && failed) {
-      meta.push(<Text style={{ color: tokens.danger }}>{exitMark(exitCode)}</Text>);
-      hasFailureMark = true;
+      failureExitCode = exitCode;
       continue;
     }
     const color = agentStateColor ?? (failed && FAILURE_META.test(entry) ? tokens.danger : undefined);
     meta.push(color ? <Text style={{ color }}>{entry}</Text> : diffCountSpans(entry));
   }
-  if (failed && !hasFailureMark) meta.push(<Text style={{ color: tokens.danger }}>✗</Text>);
+  const metaTrail = failureExitCode !== undefined ? (
+    <ExitMark code={failureExitCode} color={tokens.danger} iconSize={DISCLOSURE_HEADER.icon}
+      textStyle={{
+        color: tokens.danger,
+        fontFamily: summary.agent ? tokens.fontUi : tokens.fontMono,
+        fontSize: tokens.typography.block.meta.size,
+        lineHeight: tokens.typography.block.meta.lineHeight,
+        fontVariant: ["tabular-nums"],
+      }} />
+  ) : failed ? (
+    <RowIcon name="X" size={DISCLOSURE_HEADER.icon} color={tokens.danger} />
+  ) : undefined;
   const metaLead = summary.metaPath ? (
     <MetaPath path={summary.metaPath} tokens={tokens} compact={compact} />
   ) : webQuery ? (
@@ -354,6 +363,7 @@ function ToolCalloutContent({
     result: translatedToolField(translations.result),
   }) : data;
   const copies = useMemo(() => previewCopyActions(toolCopyPlan(data, resolvePath)), [data, resolvePath]);
+  const rowCopies = timelineCard ? copies.slice(0, 1) : copies;
   // A laid-out Paseo row or a step list swaps for the call as it came; the
   // switch sits in the opened card's header, as it does in a preview's toolbar.
   const stepList = useMemo(() => groupCalls ? undefined : readStepList(data), [data, groupCalls]);
@@ -364,18 +374,13 @@ function ToolCalloutContent({
   const rawButton = rawToggle ? <ToolbarButton timelineAction checked={showsRaw} onPress={toggleRaw} tokens={tokens}
     icon={stepList ? (showsRaw ? "ListChecks" : "FileJson") : showsRaw ? "LayoutList" : "Code"}
     label={stepList ? (showsRaw ? "Show steps" : "Show raw data") : showsRaw ? "Show formatted view" : "Show raw text"} /> : null;
-  const actionCount = copies.length + Number(Boolean(translationAction)) + Number(rawToggle);
-  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
-  const { shown, folded } = timelineCard && actionCount > TIMELINE_CARD_ACTION_SLOTS
-    ? foldCopies(copies, TIMELINE_CARD_ACTION_SLOTS - Number(Boolean(translationAction)) - Number(rawToggle)) : { shown: copies, folded: [] };
-  const overflowItems = folded.map(({ id, label, text }) => ({
-    label, icon: COPY_ICON[id], text, copy: () => void copy(text, { feedback: "toast", label }),
-  }));
+  const actionCount = rowCopies.length + Number(Boolean(translationAction)) + Number(rawToggle);
   const actionsOnTouch = Boolean(translationAction);
   const actions = actionCount ? <>
     {rawButton}
-    <CopyButtons actions={shown} tokens={tokens} />
-    {overflowItems.length ? <CopyOverflowMenu timeline items={overflowItems} tokens={tokens} onOpenChange={setCopyMenuOpen} /> : null}
+    {timelineCard
+      ? rowCopies.map((action) => <ToolbarCopyButton key={action.id} text={action.text} label={action.label} tokens={tokens} />)
+      : <CopyButtons actions={rowCopies} tokens={tokens} />}
     {translationAction ? <InlineTranslateButtonWithTokens state={translationAction} tokens={tokens} testID="tool-card-translate" timeline /> : null}
   </> : undefined;
 
@@ -479,9 +484,10 @@ function ToolCalloutContent({
       count={groupCalls?.length}
       meta={meta}
       metaLead={metaLead}
+      metaTrail={metaTrail}
       actions={actions}
       actionsOnTouch={actionsOnTouch}
-      actionsActive={inlineTranslationLoading(translationAction) || copyMenuOpen || rawToggle}
+      actionsActive={inlineTranslationLoading(translationAction) || rawToggle}
       onLongPress={viewsImage ? openViewer : capabilities.touch ? onLongPress : undefined}
       accessibilityLabel={[verb, displayTarget, ...summaryMeta].filter(Boolean).join(" ")}
       onPreviewOpen={requestImage}
@@ -696,10 +702,12 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
   const translating = Boolean(group && inlineTranslationPending(group)) && Object.keys(values).length === 0;
   const questions = useMemo(() => readUserQuestions(data), [data]);
   if (questions) {
+    const rawQuestionText = !data.questionData && data.tool === "plain_text" ? data.text : undefined;
     return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={translationAgentId}
-      rawBody={<ToolBody data={data} {...rest} preview raw />}
-      renderHeader={(controls, translate) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
-        title={data.name ?? "Questions"} streaming={streaming} pager={controls} translate={translate} fitControls />}>
+      rawText={rawQuestionText}
+      rawBody={(translatedText) => <ToolBody data={translatedText !== undefined ? { ...data, text: translatedText } : data} {...rest} preview raw />}
+      renderHeader={(controls, toggle, translate) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        title={data.name ?? "Questions"} streaming={streaming} pager={controls} toggle={toggle} translate={translate} fitControls />}>
       {data.error ? <PreviewError text={data.error} tokens={tokens} /> : null}
     </UserQuestions>;
   }
@@ -708,21 +716,22 @@ function ToolPreviewContentInner({ data, resolvePath, drawsImage = false, pager,
     return <RawToggleView key={data.callId ?? data.id} tokens={tokens} running={streaming}
       body={<>{<ToolBody data={data} {...rest} preview inToggle />}{error}</>}
       rawBody={<>{<ToolBody data={data} {...rest} preview inToggle raw />}{error}</>}
-      renderHeader={(controls) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
-        streaming={streaming} pager={<>{pager}{controls}</>} fitControls />} />;
+      renderHeader={(toggle) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        streaming={streaming} pager={pager} toggle={toggle} fitControls />} />;
   }
   const steps = readStepList(data);
   if (steps) {
     return <StepListView key={data.callId ?? data.id} steps={steps} tokens={tokens} compact={rest.compact} running={streaming}
       translationAgentId={translationAgentId} rawBody={<ToolBody data={data} {...rest} preview raw />}
-      renderHeader={(controls) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
-        title={data.name ?? "Steps"} streaming={streaming} pager={controls} fitControls />} />;
+      renderHeader={(toggle) => <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens}
+        title={data.name ?? "Steps"} streaming={streaming} toggle={toggle} fitControls />} />;
   }
   const content = (
     <>
       <ToolPreviewActions call={data} resolvePath={resolvePath} tokens={tokens} translations={raw ? {} : translations} streaming={streaming} fitControls={agentTool || subAgent || Boolean(data.agentStatus)}
-        pager={<>{pager}{markdown ? <ToolbarFoldButton icon={raw ? "FileText" : "Code"}
-          label={raw ? "Render Markdown" : "Show raw text"} onPress={() => setRaw((value) => !value)} tokens={tokens} /> : null}</>}
+        pager={pager}
+        toggle={markdown ? <ToolbarFoldButton icon={raw ? "FileText" : "Code"}
+          label={raw ? "Render Markdown" : "Show raw text"} onPress={() => setRaw((value) => !value)} tokens={tokens} /> : null}
         meta={drawsImage ? <ImageMeta file={imageFile ?? null} tokens={tokens} /> : undefined} />
       <HoverPreviewBody key={markdown && !raw ? "markdown" : "raw"} streaming={streaming}>
         {!raw && Object.entries(translations).map(([id, state]) => state ? <InlineTranslationNoticeWithTokens key={id} state={state} tokens={tokens} /> : null)}
@@ -772,7 +781,7 @@ function GroupedPreview({ calls, resolvePath, path, onViewImage, ...rest }: Grou
 
 function FileTitlePath(props: React.ComponentProps<typeof PathText>) {
   const { tokens, path } = props;
-  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } }, path);
+  const open = useFilePreview({ tokens }, path);
   const { copy } = useCopy();
   const openFile = open ? (absolutePath: string) => open(absolutePath, () => void copy(path, { feedback: "toast" })) : undefined;
   return <PathText {...props} onOpen={props.onOpen ?? openFile} />;
@@ -781,7 +790,7 @@ function FileTitlePath(props: React.ComponentProps<typeof PathText>) {
 function ToolPreviewPath({ path, tokens }: { path: string; tokens: ExtendedThemeTokens }) {
   const preview = useContext(PreviewActionsContext);
   const chrome = useContext(PreviewChromeContext);
-  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } }, path);
+  const open = useFilePreview({ tokens }, path);
   const onOpen = open ? () => {
     if (open(path, undefined, undefined, { surviveUnmount: chrome === "hover" }) && chrome === "hover") preview?.close();
   } : undefined;
@@ -864,19 +873,9 @@ export function previewCopyActions(plan: CopyPlan): CopyAction[] {
 
 /** The row menu uses the preview's copy order, including Paseo's prompt-only card. */
 export function toolRowCopyItems(call: ToolCallView, resolvePath: ResolvePath): CopyItem[] {
-  const plan = toolCopyPlan(call, resolvePath);
-  const prompt = call.paseo?.sendAgentPrompt?.prompt;
-  const create = call.tool === "paseo" ? call.paseo?.createAgent : undefined;
-  const actions: CopyAction[] = prompt
-    ? [{ id: "prompt", label: "Copy prompt", text: prompt }, ...previewCopyActions(plan)]
-    : create ? [{ id: "prompt", label: "Copy prompt", text: create.initialPrompt }]
-    : previewCopyActions(plan);
-  const seen = new Set<string>();
-  return actions.filter((action) => {
-    if (!action.text || seen.has(action.text)) return false;
-    seen.add(action.text);
-    return true;
-  }).map((action) => ({ ...action, icon: COPY_ICON[action.id] }));
+  return previewCopyActions(toolCopyPlan(call, resolvePath))
+    .filter((action) => Boolean(action.text))
+    .map((action) => ({ ...action, icon: COPY_ICON[action.id] }));
 }
 
 function imageMenuSubtitle(file: ImageFile | null | undefined, path: string | undefined): string[] {
@@ -914,9 +913,10 @@ function CopyButtons({ actions, tokens }: { actions: CopyAction[]; tokens: Exten
 
 /**
  * The preview's toolbar: a merged row's pager at the left, the tool's icon
- * and name or picture size in the middle, and copies at the right.
+ * and name or picture size in the middle, and the render / raw toggle and
+ * copies at the right.
  */
-function ToolPreviewActions({ call, resolvePath, tokens, title, pager, translate, meta, translations, streaming = false, fitControls = false }: {
+function ToolPreviewActions({ call, resolvePath, tokens, title, pager, toggle, translate, meta, translations, streaming = false, fitControls = false }: {
   translations?: PreviewTranslations;
   call: ToolCallView;
   resolvePath: ResolvePath;
@@ -925,6 +925,8 @@ function ToolPreviewActions({ call, resolvePath, tokens, title, pager, translate
   title?: string;
   /** A merged row's pager, after the line-wrap button at the left. */
   pager?: React.ReactNode;
+  /** The body's render / raw toggle, at the right ahead of the copies. */
+  toggle?: React.ReactNode;
   /** The body's own translate button, at the right after the copies. */
   translate?: React.ReactNode;
   /** A picture's size and weight, centred in the toolbar. */
@@ -951,16 +953,13 @@ function ToolPreviewActions({ call, resolvePath, tokens, title, pager, translate
       translate={group ? <InlineTranslateButtonWithTokens state={group} tokens={tokens} timeline
         testID={call.paseo?.createAgent ? "create-agent-prompt-translate" : "detail-translate"} /> : translate}>
       <ToolbarGroup style={styles.previewActions}>
-        {call.paseo?.sendAgentPrompt ? <>
-          <ToolbarCopyButton text={call.paseo.sendAgentPrompt.prompt} icon={COPY_ICON.prompt} label="Copy prompt" tokens={tokens} />
-          <ToolCopyButtons call={call} resolvePath={resolvePath} tokens={tokens} />
-        </> : call.tool === "paseo" && call.paseo?.createAgent ?
-          <ToolbarCopyButton text={call.paseo.createAgent.initialPrompt} icon={COPY_ICON.prompt} label="Copy prompt" tokens={tokens} /> :
-          <ToolCopyButtons call={call} resolvePath={resolvePath} tokens={tokens} />}
+        {toggle}
+        <ToolCopyButtons call={call} resolvePath={resolvePath} tokens={tokens} />
       </ToolbarGroup>
     </HoverPreviewHeader>
   );
 }
+
 
 /** A path among the header's meta (a shell's cwd, a worktree's directory).
  * Shown only for a directory inside a known root: the root itself says
@@ -1076,7 +1075,7 @@ function CodeHeaderPath({
   onReveal?: () => void;
   hoverPreview?: boolean;
 }) {
-  const open = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } });
+  const open = useFilePreview({ tokens });
   return (
     <View style={codeHeaderStyles.row}>
       <PathText
@@ -1160,8 +1159,10 @@ function ToolBodyInner({ data, tokens: given, compact, imageFile, revealFile, di
   if (data.tool === "sub_agent" && data.subAgent) return <SubAgentView data={data} tokens={tokens} compact={compact} raw={raw} />;
   if (data.agentStatus) return <AgentStatusView data={data.agentStatus} tokens={tokens} compact={compact} raw={raw} />;
   if (questions) {
+    const rawQuestionText = !data.questionData && data.tool === "plain_text" ? data.text : undefined;
     return <UserQuestions key={data.callId ?? data.id} questions={questions} tokens={tokens} translationAgentId={questionTranslationAgentId}
-      rawBody={<ToolBody data={data} tokens={tokens} compact={compact} preview={preview} raw />} />;
+      rawText={rawQuestionText}
+      rawBody={(translatedText) => <ToolBody data={translatedText !== undefined ? { ...data, text: translatedText } : data} tokens={tokens} compact={compact} preview={preview} raw />} />;
   }
   const steps = raw ? undefined : readStepList(data);
   if (steps) {
@@ -1441,9 +1442,12 @@ function ToolBodyInner({ data, tokens: given, compact, imageFile, revealFile, di
                 </SelectableText>
                 {step.status === "running" ? <RunningDot color={tokens.accent} /> : null}
                 {step.exitCode !== null && step.status !== "running" ? (
-                  <Text style={[styles.metaText, step.exitCode !== 0 && { color: tokens.danger }]}>
-                    {exitMark(step.exitCode)}
-                  </Text>
+                  <ExitMark
+                    code={step.exitCode}
+                    color={step.exitCode === 0 ? tokens.foregroundMuted : tokens.danger}
+                    iconSize={tokens.typography.block.meta.size}
+                    textStyle={[styles.metaText, step.exitCode !== 0 && { color: tokens.danger }]}
+                  />
                 ) : null}
               </View>
               {step.log ? (

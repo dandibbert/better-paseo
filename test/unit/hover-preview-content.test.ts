@@ -135,11 +135,15 @@ describe("full hover preview content", () => {
         children: React.createElement(ToolPreviewContent, { data, tokens, compact: false, resolvePath: (path) => path }),
       })); });
       const start = () => body.root.findByProps({ testID: "hover-preview-start" });
+      const end = () => body.root.findByProps({ testID: "hover-preview-end" });
       const controls = () => start().findAll((node) => (node.type as unknown) === "Pressable");
-      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Do not wrap lines", "Show raw text"]);
+      const actions = () => end().findAll((node) => (node.type as unknown) === "Pressable");
+      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Do not wrap lines"]);
+      expect(actions()[0]!.props.accessibilityLabel).toBe("Show raw text");
       expect(controls()[0]!.props.disabled).toBe(true);
       await press(body, "Show raw text");
-      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Wrap lines", "Render Markdown"]);
+      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Wrap lines"]);
+      expect(actions()[0]!.props.accessibilityLabel).toBe("Render Markdown");
       expect(controls()[0]!.props.disabled).toBe(false);
       await press(body, "Wrap lines");
       expect(controls()[0]!.props.accessibilityLabel).toBe("Do not wrap lines");
@@ -148,6 +152,7 @@ describe("full hover preview content", () => {
       await press(body, "Show raw text");
       expect(controls()[0]!.props.accessibilityLabel).toBe("Do not wrap lines");
       expect(controls()[0]!.props.disabled).toBe(false);
+
     } finally {
       act(() => body?.unmount());
       delete platform.__rnMockOS;
@@ -675,6 +680,7 @@ describe("preview line numbers and shading", () => {
     expect((gutter.children as JsonNode[]).map((node) => styleOf(node).top)).toEqual([0, 2 * line, 3 * line, 4 * line]);
     const stripes = findJson(lines, (node) => node.props.testID === "preview-line-stripes")!;
     expect((stripes.children as JsonNode[]).map((node) => [styleOf(node).top, styleOf(node).height])).toEqual([[2 * line, line], [4 * line, line]]);
+    expect((stripes.children as JsonNode[]).map((node) => styleOf(node).backgroundColor)).toEqual([tokens.row.stripe, tokens.row.stripe]);
     // The layout that follows says the same, and draws nothing again.
     const before = commits;
     act(() => text().props.onTextLayout({ nativeEvent: { lines: ["a long ", "line\n", "b\n", "c\n", "d"] } }));

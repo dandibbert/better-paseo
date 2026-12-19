@@ -1,16 +1,13 @@
 /**
- * What lies behind the details panel. The phone drawer dims the timeline and
- * closes on a tap there; the floating and side panels on iOS and Android sit
- * on a clear catcher that closes them the same way, since nothing under a
- * Modal reaches the timeline anyway (host facts §1). On web those two have
- * neither: the timeline behind stays live.
+ * The phone drawer and floating panel dim their pane. Native side panels
+ * keep their transparent outside target.
  */
 import React from "react";
 import { Animated, Pressable, StyleSheet } from "react-native";
 import type { ExtendedThemeTokens } from "../../components/theme-tokens";
 import { toolbarLabel } from "../../i18n/toolbar-strings";
 import { useEnhancerPreferences } from "../../preferences";
-import { SHEET_SCRIM } from "../../ui/tokens/sheet";
+import { FLOATING_SCRIM, SHEET_SCRIM } from "../../ui/tokens/sheet";
 
 /** Colours the design adds (table 5.6), from the theme. */
 export function detailsPalette(tokens: ExtendedThemeTokens) {
@@ -40,14 +37,28 @@ export function Scrim({ tokens, opacity, onPress }: {
   );
 }
 
-/** A clear full-screen press target under a panel with no scrim. Native only. */
-export function OutsideCatcher({ onPress }: { onPress(): void }) {
+/** Only floating panels supply an animated scrim. */
+export function OutsideCatcher({ onPress, opacity, top = 0, frame }: {
+  onPress(): void;
+  opacity?: Animated.Value;
+  top?: number;
+  /** A rectangle from the stage's origin; defaults to the stage below `top`. */
+  frame?: { left: number; top: number; width: number; height: number };
+}) {
   return (
     <Pressable
       testID="details-outside"
       accessible={false}
       onPress={onPress}
-      style={StyleSheet.absoluteFill}
-    />
+      style={frame
+        ? [styles.frame, frame]
+        : [StyleSheet.absoluteFill, { top }]}
+    >
+      {opacity && <Animated.View testID="details-floating-scrim" pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: FLOATING_SCRIM, opacity }]} />}
+    </Pressable>
   );
 }
+
+const styles = StyleSheet.create({
+  frame: { position: "absolute" },
+});

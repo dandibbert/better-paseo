@@ -10,7 +10,7 @@ import { nativeProseText } from "./helpers/native-prose-text";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 import { PixelRatio, StyleSheet, View } from "react-native";
-import { hostChildren, measureHostTree } from "./helpers/yoga-host-layout";
+import { hostChildren, measureHostTree, wrapLines } from "./helpers/yoga-host-layout";
 import { TodoRow } from "../../client/tasks/cards/todo-row";
 import { startErrorDismissals } from "../../client/tasks/data/error-dismissals";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
@@ -1014,7 +1014,7 @@ describe("TaskCardView rows", () => {
     const rails = root.findAll((node) => typeof node.type === "string" && node.props.testID === "todo-rail");
     const marks = root.findAll((node) => typeof node.type === "string" && node.props.testID === "todo-mark-mask");
     const rows = root.findAll((node) => typeof node.type === "string" && node.props.testID === "todo-row-pending");
-    expect(frames.get(rows[0]!)!.height).toBeGreaterThan(compact ? 32 : 24);
+    expect(frames.get(rows[0]!)!.height).toBeGreaterThan(compact ? 28 : 22);
     for (let index = 0; index < rails.length; index++) {
       const rail = frames.get(rails[index]!)!;
       const nextMark = frames.get(marks[index + 1]!)!;
@@ -1028,7 +1028,7 @@ describe("TaskCardView rows", () => {
     const tree = await render(React.createElement(TasksTypographyScale, {
       factor: 1.5,
       children: React.createElement(View, { testID: "todo-layout-scaled" }, items.map((text, index) =>
-        React.createElement(TodoRow, { key: text, item: { text, completed: false }, last: index === 1, compact, minHeight: compact ? 72 : 60, theme: LIGHT, tokens, background: tokens.card.background, animated: false }))),
+        React.createElement(TodoRow, { key: text, item: { text, completed: false }, last: index === 1, compact, theme: LIGHT, tokens, background: tokens.card.background, animated: false }))),
     }));
     const root = hostByTestId(tree.root, "todo-layout-scaled");
     const frames = measureHostTree(root, { width: 150, wrapText: true });
@@ -1083,7 +1083,7 @@ describe("TaskCardView rows", () => {
     const scrolls = () => hostByTestId(tree.root, "task-card-todo").findAll((node) => String(node.type) === "ScrollView");
     expect(scrolls()).toHaveLength(0);
     expect(flat(hostByTestId(tree.root, "task-card-todo-panel").props.style).marginRight).toBe(-6);
-    const heights = compact ? [[1, 52], [1.5, 72]] as const : [[1, 42], [1.5, 60]] as const;
+    const heights = compact ? [[1, 48], [1.5, 68]] as const : [[1, 40], [1.5, 58]] as const;
     for (const [factor, height] of heights) {
       await act(async () => tree.update(element(13, factor)));
       expect(scrolls()).toHaveLength(1);
@@ -1095,13 +1095,46 @@ describe("TaskCardView rows", () => {
       expect(flat(scroll.props.contentContainerStyle)).toMatchObject({ paddingLeft: 6, paddingRight: rightBleed });
       const rows = scroll.findAllByType(TodoRow);
       expect(rows.map((row) => row.props.item.id)).toEqual(items.map((item) => item.id));
-      for (const row of rows) expect(flat(row.find((node) => typeof node.type === "string" && String(node.props.testID).startsWith("todo-row-")).props.style).minHeight).toBe(height);
+      for (const row of rows) expect(flat(row.find((node) => typeof node.type === "string" && String(node.props.testID).startsWith("todo-row-")).props.style).minHeight).toBe(Math.round((compact ? 28 : 22) * Math.max(1, factor)));
     }
     await act(async () => tree.update(element(8)));
     expect(scrolls()).toHaveLength(0);
     expect(flat(hostByTestId(tree.root, "task-card-todo-panel").props.style).marginRight).toBe(-6);
     expect(tree.root.findAllByType(TodoRow)).toHaveLength(8);
     expect(tree.root.findAll((node) => typeof node.type === "string" && (node.props.testID === "task-card-todo-fade-top" || node.props.testID === "task-card-todo-fade-bottom"))).toHaveLength(0);
+  });
+
+  it.each([false, true])("keeps uniform vertical rhythm after single-line rows in scrolling checklists beyond eight items (compact=%s)", async (compact) => {
+    const card = sample("sample-running");
+    const twoLine = "统一首屏加载骨架屏并重写 ProjectsPageSkeleton 对齐 2x2 总览页面布局";
+    const oneLine = "精简正文长句口径";
+    const items = Array.from({ length: 10 }, (_, i) => ({
+      id: `todo-${i}`,
+      text: i === 5 ? oneLine : twoLine,
+      completed: false,
+      status: "pending" as const,
+    }));
+    const tree = await render(cardElement(card, {
+      todo: { completed: 0, total: items.length, items },
+      compact,
+      todoExpanded: true,
+      animated: false,
+    }));
+    const scroll = hostByTestId(tree.root, "task-card-todo-scroll");
+    const frames = measureHostTree(scroll, { width: 340, wrapText: true, wordWrap: true });
+    const rows = scroll.findAll((node) => typeof node.type === "string" && node.props.testID === "todo-row-pending");
+    const rowTexts = rows.map((row) => row.find((node) => String(node.type) === "Text"));
+    const fontSize = compact ? 13 : 12;
+    const lineHeight = compact ? 20 : 18;
+    const glyphBottom = (index: number) => {
+      const tf = frames.get(rowTexts[index]!)!;
+      const lines = Math.min(2, wrapLines(items[index]!.text, fontSize, tf.width).length);
+      return tf.top + lines * lineHeight;
+    };
+    const twoLineGap = frames.get(rowTexts[4]!)!.top - glyphBottom(3);
+    const oneLineGap = frames.get(rowTexts[6]!)!.top - glyphBottom(5);
+    expect(oneLineGap).toBeCloseTo(twoLineGap, 5);
+    expect(frames.get(rows[5]!)!.height).toBeLessThan(frames.get(rows[4]!)!.height);
   });
 
   it.each([false, true])("shows top and bottom edge fades only on obscured edges for checklists beyond eight items without arrows or hover tips (compact=%s)", async (compact) => {
@@ -1112,7 +1145,7 @@ describe("TaskCardView rows", () => {
       completed: i === 0,
       status: i === 0 ? "completed" as const : "pending" as const,
     }));
-    const rowH = compact ? 52 : 42;
+    const rowH = compact ? 48 : 40;
     const viewportH = 8 * rowH;
     const contentH = 13 * rowH;
     const tree = await render(cardElement(card, {
@@ -1129,11 +1162,14 @@ describe("TaskCardView rows", () => {
     expect(tree.root.findAll((node) => typeof node.type === "string" && (node.props.testID === "task-card-todo-scroll-up" || node.props.testID === "task-card-todo-scroll-down"))).toHaveLength(0);
     expect(hostByTestId(tree.root, "task-card-todo").findAll((node) => (node.type as unknown) === "Icon" && (node.props.name === "ChevronsUp" || node.props.name === "ChevronsDown"))).toHaveLength(0);
 
-    // At top: only bottom fade overlays the obscured bottom edge.
+    // At top: only bottom fade overlays the obscured bottom edge as one continuous gradient.
     expect(topFade()).toHaveLength(0);
     expect(bottomFade()).toHaveLength(1);
     expect(bottomFade()[0]!.props.pointerEvents).toBe("none");
-    expect(flat(bottomFade()[0]!.props.style)).toMatchObject({ position: "absolute", bottom: 0 });
+    expect(bottomFade()[0]!.children).toHaveLength(0);
+    const bottomStyle = flat(bottomFade()[0]!.props.style);
+    expect(bottomStyle).toMatchObject({ position: "absolute", bottom: 0 });
+    expect(bottomStyle.experimental_backgroundImage ?? bottomStyle.backgroundImage).toMatch(/^linear-gradient\(to bottom, rgba\(/);
 
     // Mid-scroll: both top and bottom fades appear.
     await act(async () => scroll().props.onScroll({
@@ -2341,21 +2377,24 @@ describe("TaskCardView context ring", () => {
     await layout(row, 200);
     await layout(textBox, 120);
     expect(fades(tree)).toHaveLength(0);
-    // Text cut off by the ring fades out over its last 20 pt in bands of the card's fill.
+    // Text cut off by the ring fades out over its last 20 pt as one continuous gradient of the card's fill.
     await layout(textBox, 200);
     const fade = fades(tree)[0]!;
-    expect(flat(fade.props.style)).toMatchObject({ position: "absolute", right: 0, width: 20 });
+    const fadeStyle = flat(fade.props.style);
+    expect(fadeStyle).toMatchObject({ position: "absolute", right: 0, width: 20 });
     expect(fade.props.pointerEvents).toBe("none");
-    const bands = fade.children.filter((child): child is ReactTestInstance => typeof child !== "string");
-    expect(bands).toHaveLength(10);
+    expect(fade.children).toHaveLength(0);
     const fill = String(flat(hostByTestId(tree.root, "task-card-sample-running").props.style).backgroundColor);
-    expect(flat(bands[9]!.props.style).backgroundColor).toBe(withAlpha(fill, 1));
-    expect(flat(bands[0]!.props.style).backgroundColor).toBe(withAlpha(fill, 0.1));
+    const expectedGradient = `linear-gradient(to right, ${withAlpha(fill, 0)}, ${fill})`;
+    expect(fadeStyle.experimental_backgroundImage ?? fadeStyle.backgroundImage).toBe(expectedGradient);
     // Hover leaves the fill alone, so the fade stays on that same colour.
     await act(async () => hostByTestId(tree.root, "task-card-sample-running").props.onHoverIn());
     const hovered = String(flat(hostByTestId(tree.root, "task-card-sample-running").props.style).backgroundColor);
     expect(hovered).toBe(fill);
-    expect(flat(fades(tree)[0]!.children.filter((child): child is ReactTestInstance => typeof child !== "string")[9]!.props.style).backgroundColor).toBe(withAlpha(hovered, 1));
+    const hoveredFadeStyle = flat(fades(tree)[0]!.props.style);
+    expect(hoveredFadeStyle.experimental_backgroundImage ?? hoveredFadeStyle.backgroundImage).toBe(
+      `linear-gradient(to right, ${withAlpha(hovered, 0)}, ${hovered})`,
+    );
     // Without a ring the text ends in an ellipsis as before.
     await act(async () => tree.update(noAgentPill({ ...sample("sample-running"), context: null })));
     expect(hostByTestId(tree.root, "task-card-meta-location").props.ellipsizeMode).toBe("tail");
@@ -3050,7 +3089,7 @@ describe("TaskCardView actions", () => {
       expect(flat(hostByTestId(row, `subtask-status-${child.id}`).props.style).flexShrink).toBe(0);
       const open = byLabel(row, cardStrings("zh").openInWorkspace);
       const openStyle = flat(open.props.style);
-      // The jump button occupies only the title line; metadata reaches the right edge.
+      // On mobile/native the jump button is persistent and reserves space on the title line; metadata reaches the right edge.
       expect(openStyle).toMatchObject({ position: "absolute", top: 0, right: 0, flexShrink: 0 });
       expect(openStyle.height).toBe(flat(title.props.style).lineHeight);
       expect(flat(hostByTestId(row, `subtask-title-row-${child.id}`).props.style).marginRight).toBe(Number(openStyle.width) + 8);
@@ -4753,7 +4792,7 @@ describe("TaskDetailCards", () => {
     expect(body.props.style).toMatchObject({ maxHeight: 10 * variantMetrics("document", size).bodyLineHeight, overflow: "scroll" });
     const limit = hostByTestId(tree.root, "detail-prompt-text").props.style.maxHeight;
     await act(async () => hostByTestId(tree.root, "detail-prompt-measure").props.onLayout({ nativeEvent: { layout: { height: limit * 1.1 } } }));
-    expect(texts(hostByTestId(tree.root, "detail-prompt"))).toEqual(["First prompt", "Check whether this issue is handled:", "The board\nThe sidebar\nThe sheet\nThe phone\nOne\nTwo\nThree\nFour\nFive", "Show all · 11 lines"]);
+    expect(texts(hostByTestId(tree.root, "detail-prompt"))).toEqual(["First prompt", "Check whether this issue is handled:", "The board\nThe sidebar\nThe sheet\nThe phone\nOne\nTwo\nThree\nFour\nFive", "Show all"]);
     await act(async () => hostByTestId(tree.root, "detail-prompt-more").props.onPress());
     expect(hostByTestId(tree.root, "detail-prompt-more").props.accessibilityState.expanded).toBe(true);
     await act(async () => byLabel(tree.root, "Copy prompt").props.onPress({ stopPropagation: vi.fn() }));
@@ -4780,13 +4819,13 @@ describe("TaskDetailCards", () => {
     await act(async () => hostByTestId(tree.root, "detail-title-measure").props.onLayout({ nativeEvent: { layout: { height: 8 * 20 } } }));
     expect(hostByTestId(tree.root, "detail-title-fade")).toBeDefined();
     expect(texts(hostByTestId(tree.root, "detail-title"))).toEqual([card.title]);
-    expect(texts(hostByTestId(tree.root, "detail-title-more"))).toEqual(["Show all · 8 lines"]);
+    expect(texts(hostByTestId(tree.root, "detail-title-more"))).toEqual(["Show all"]);
     await act(async () => hostByTestId(tree.root, "detail-title-more").props.onPress());
     expect(hostByTestId(tree.root, "detail-title-more").props.accessibilityState).toMatchObject({ expanded: true });
     expect(texts(hostByTestId(tree.root, "detail-title-more"))).toEqual(["Show less"]);
     expect(tree.root.findAll((node) => node.props.testID === "detail-title-fade")).toHaveLength(0);
     await act(async () => hostByTestId(tree.root, "detail-title-more").props.onPress());
-    expect(texts(hostByTestId(tree.root, "detail-title-more"))).toEqual(["Show all · 8 lines"]);
+    expect(texts(hostByTestId(tree.root, "detail-title-more"))).toEqual(["Show all"]);
     expect(hostByTestId(tree.root, "detail-title-fade")).toBeDefined();
 
     // A title whose lines fit stays whole: no clamp, no row.
@@ -4897,6 +4936,54 @@ describe("TaskDetailCards", () => {
     expect(chips("detail-human")).toHaveLength(0);
     expect(texts(hostByTestId(tree.root, "detail-message")).join("")).not.toContain("[完成]");
   });
+
+  it("previews uploads in both human messages and leaves the reply untouched", async () => {
+    const text = "[图片 1]\nUploaded file: pic.png\nPath: /home/alice/.paseo/uploads/upload_01234567-0123-4123-8123-0123456789ab/pic.png\nMIME: image/png\nSize: 12 bytes";
+    const read = { prompt: { state: "ready", text } as const, load: vi.fn() };
+    const tree = await render(details(sample("sample-failed"), { firstPrompt: read, humanMessage: { ...read, prompt: { state: "ready", text: "Again\n" + text.replaceAll("pic.png", "two.png") } }, lastMessage: read }, "zh"));
+    for (const id of ["detail-prompt", "detail-human"]) {
+      expect(hostByTestId(tree.root, id).findAll(node => node.props.testID === "timeline-image-wrapper").length).toBeGreaterThan(0);
+    }
+    expect(tree.root.findAllByType(MarkdownView).map(node => node.props.text)).toEqual(["Again", text]);
+  });
+
+  it("renders structured prompt images above text in detail sections and deduplicates inline uploads", async () => {
+    const img1 = { name: "image.png", path: "/home/alice/.paseo/uploads/upload_01234567-0123-4123-8123-0123456789ab/image.png", mime: "image/png", size: 42 };
+    const img2 = { name: "two.png", path: "/home/alice/.paseo/uploads/upload_11234567-0123-4123-8123-0123456789ab/two.png", mime: "image/png", size: 64 };
+    const img3 = { name: "three.png", path: "/home/alice/.paseo/uploads/upload_21234567-0123-4123-8123-0123456789ab/three.png", mime: "image/png", size: 80 };
+    const inlineDup = `Uploaded file: image.png\nPath: ${img1.path}\nMIME: image/png\nSize: 42 bytes`;
+    const firstRead = { prompt: { state: "ready", text: "", images: [img1], timestamp: "2026-12-18T15:50:00Z" } as const, load: vi.fn() };
+    const humanRead = { prompt: { state: "ready", text: "报错了", images: [img2, img3], timestamp: "2026-12-18T15:58:00Z" } as const, load: vi.fn() };
+    const replyRead = { prompt: { state: "ready", text: "已定位" } as const, load: vi.fn() };
+    const tree = await render(details(sample("sample-failed"), { firstPrompt: firstRead, humanMessage: humanRead, lastMessage: replyRead }, "zh"));
+    const wrappers = (section: typeof tree.root) => section.findAll(node => typeof node.type === "string" && node.props.testID === "timeline-image-wrapper");
+    const promptSection = hostByTestId(tree.root, "detail-prompt");
+    expect(wrappers(promptSection)).toHaveLength(1);
+    expect(promptSection.findAll(node => node.props.testID === "detail-prompt-copy")).toHaveLength(0);
+    const humanSection = hostByTestId(tree.root, "detail-human");
+    expect(wrappers(humanSection)).toHaveLength(2);
+    const humanTexts = texts(humanSection).join("|");
+    expect(humanTexts.indexOf("two.png")).toBeGreaterThan(-1);
+    expect(humanTexts.indexOf("two.png")).toBeLessThan(humanTexts.indexOf("报错了"));
+    // Deduplicate when the same image appears both in structured images and inline text.
+    await act(async () => tree.update(details(sample("sample-failed"), {
+      firstPrompt: { prompt: { state: "ready", text: `${inlineDup}\n看看`, images: [img1, img2] }, load: vi.fn() },
+      lastMessage: replyRead,
+    }, "zh")));
+    expect(wrappers(hostByTestId(tree.root, "detail-prompt"))).toHaveLength(2);
+  });
+
+  it("renders sidebar markdown images with TimelineImage (no ImagePreview path header)", async () => {
+    const promptRead = { prompt: { state: "ready", text: "![Image](file:///tmp/sidebar-prompt.webp)" } as const, load: vi.fn() };
+    const replyRead = { prompt: { state: "ready", text: "![Image](file:///tmp/sidebar-reply.webp)" } as const, load: vi.fn() };
+    const tree = await render(details(sample("sample-failed"), { firstPrompt: promptRead, lastMessage: replyRead }, "zh"));
+    for (const id of ["detail-prompt", "detail-message"]) {
+      const section = hostByTestId(tree.root, id);
+      expect(section.findAll(node => node.props.testID === "timeline-image-wrapper").length).toBeGreaterThan(0);
+      expect(section.findAll(node => typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.includes("Hide the image"))).toHaveLength(0);
+    }
+  });
+
 
   it("shows a bridge message's own words in the prompt and sent message, the bridge's text folded", async () => {
     const load = vi.fn();
@@ -5520,6 +5607,29 @@ describe("TaskDetailCards", () => {
     expect(modeIcon("claude", "Something new")).toBe("Bot");
   });
 
+  it("shows the detail host pill only for visible multi-host badges", async () => {
+    const host: TaskHost = { id: "studio", label: "Studio", local: false, online: true };
+    const row = async (value?: TaskHost) => hostByTestId((await render(details({ ...sample("sample-running"), host: value }))).root, "detail-agent");
+    const badge = { color: "emerald", glyph: "Laptop", display: "icon" } as const;
+    for (const agent of [await row(), await row({ ...host, badge: { ...badge, display: "hidden" } })]) {
+      expect(agent.findAllByProps({ testID: "detail-host" })).toHaveLength(0);
+    }
+    const named = await row(host);
+    expect(texts(hostByTestId(named, "detail-host"))).toEqual(["Studio"]);
+    expect(texts(named)[0]).toBe("Studio");
+    const icon = hostByTestId(await row({ ...host, badge }), "detail-host");
+    expect(icons(icon)).toEqual(["Laptop"]);
+    expect(texts(icon)).toEqual([]);
+    expect(icon.props.accessibilityLabel).toBe("Studio");
+    const label = "Build workstation — development environment 02";
+    const offline = hostByTestId(await row({ ...host, label, online: false }), "detail-host");
+    expect(texts(offline)).toEqual([label, "离线"]);
+    const [name, state] = offline.findAll((node) => String(node.type) === "Text");
+    expect(name!.props.numberOfLines).toBe(1);
+    expect(state!.props.numberOfLines).toBe(1);
+    expect(flat(state!.props.style)).toMatchObject({ flexShrink: 0 });
+  });
+
   it("lists model, thinking and mode with icons", async () => {
     const tree = await render(details(sample("sample-input")));
     const agent = hostByTestId(tree.root, "detail-agent");
@@ -5740,6 +5850,16 @@ describe("TaskCardView chrome", () => {
     expect(texts(hostByTestId(tree.root, "task-card-reason"))).toEqual([card.error]);
     await act(async () => tree.update(cardElement({ ...card, error: "API Error: 529 Overloaded", stoppedManually: true })));
     expect(tree.root.findAll((node) => node.props.testID === "task-card-error-action")).toHaveLength(0);
+  });
+
+  it("keeps a failed parent red while its children run, even without error text", async () => {
+    const tokens = buildTaskTokens(LIGHT.colors);
+    const card = { ...sample("sample-running"), waitingOnSubtasks: true, failedWhileWaiting: true, error: null };
+    const tree = await render(cardElement(card));
+    expect(flat(hostByTestId(tree.root, "task-card-sample-running").props.style).borderColor).toBe(tokens.card.failedBorder);
+    await act(async () => tree.update(cardElement({ ...card, error: "Worker failed" })));
+    const reason = tree.root.find((node) => (node.type as unknown) === "Text" && node.props.children === "Worker failed");
+    expect(flat(reason.props.style).color).toBe(tokens.danger);
   });
 
   it("tints a failed card in danger red, unless it is the sidebar's card", async () => {

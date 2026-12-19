@@ -4,7 +4,8 @@ import React, { useCallback, useInsertionEffect, useLayoutEffect, useMemo, useRe
 import { Platform, Pressable, View } from "react-native";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { usePaseo, useRpc, useSettings } from "@getpaseo/plugin/client";
+import { usePaseo, useSettings } from "@getpaseo/plugin/client";
+import { useRpc } from "../../debug/use-rpc";
 import { SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { TASKS_SETTINGS, effectiveCard, type SidebarCount, type TasksSettings } from "../../../shared/tasks-settings";
 import { StatusIcon, useTaskTokens } from "../cards";
@@ -179,7 +180,7 @@ function useSidebarQuestionsAndHidden(
   props: PluginSidebarItemProps & { settings: TasksSettings },
   paseo: PaseoApi,
   counts: SidebarCounts,
-  mode: Exclude<SidebarCount, "none">,
+  mode: Exclude<SidebarCount, "none"> | "overview",
   dialog: QuestionDialogStore,
   committedQuestions: React.MutableRefObject<readonly TaskCard[]>,
 ) {
@@ -218,7 +219,7 @@ function useSidebarQuestionsAndHidden(
   };
   const rawHidden = counts.ready ? counts.hidden : undefined;
   const hidden = useMemo(
-    () => (rawHidden ? rawHidden.filter((card) => mode === "all" || card.lane === "needs_input") : []),
+    () => (rawHidden ? rawHidden.filter((card) => mode !== "input-only" || card.lane === "needs_input") : []),
     [rawHidden, mode],
   );
   const fields = useMemo(
@@ -229,24 +230,26 @@ function useSidebarQuestionsAndHidden(
   useInsertionEffect(() => {
     navRef.current = { hostId: props.host.id, screenId: props.currentScreen?.screenId, openScreen: props.openScreen };
   });
-  const onClearFilters = useCallback(() => {
+  const clearFilters = useCallback((openBoard: boolean) => {
     const { hostId, screenId, openScreen } = navRef.current;
     const cleared = clearedParams(lastBoardParams(hostId));
     // The store keeps the sidebar's own counts honest; an open board cannot
     // take new props, so it applies the request itself.
     rememberBoardParams(hostId, cleared);
     requestBoardClear(hostId);
-    if (screenId !== SCREEN_ID) {
-      const route = encodeBoardParams(cleared);
-      // A newly mounted board restores this route before reading the session.
-      rememberBoardRoute(hostId, route, cleared);
+    const route = encodeBoardParams(cleared);
+    // A newly mounted board restores this route before reading the session.
+    rememberBoardRoute(hostId, route, cleared);
+    if (openBoard && screenId !== SCREEN_ID) {
       openScreen({ screenId: SCREEN_ID, params: route });
     }
   }, []);
+  const onClearFilters = useCallback(() => clearFilters(true), [clearFilters]);
+  const onResetFilters = useCallback(() => clearFilters(false), [clearFilters]);
   const clearLabel = BOARD_STRINGS[language].clearFilters;
   const hiddenControl = useMemo(
-    () => (hidden.length > 0 ? <HiddenCount tasks={hidden} theme={props.theme} language={language} fields={fields} compact={props.layout.compact} hostId={props.host.id} clearLabel={clearLabel} onClearFilters={onClearFilters} /> : null),
-    [hidden, props.theme, language, fields, props.layout.compact, props.host.id, clearLabel, onClearFilters],
+    () => (hidden.length > 0 ? <HiddenCount overview={mode === "overview"} tasks={hidden} theme={props.theme} language={language} fields={fields} compact={props.layout.compact} hostId={props.host.id} clearLabel={clearLabel} onClearFilters={onClearFilters} onResetFilters={onResetFilters} /> : null),
+    [hidden, mode, props.theme, language, fields, props.layout.compact, props.host.id, clearLabel, onClearFilters, onResetFilters],
   );
   const questionDialog = (
     <TaskQuestionDialog
@@ -371,7 +374,7 @@ function OverviewTasksEntry(props: PluginSidebarItemProps & { settings: TasksSet
   useInsertionEffect(() => {
     previousCountsRef.current = overviewCounts;
   }, [overviewCounts]);
-  const { dialog, cards, hiddenControl, questionDialog, language } = useSidebarQuestionsAndHidden(props, paseo, overviewCounts, "all", props.dialog, props.committedQuestionsRef);
+  const { dialog, cards, hiddenControl, questionDialog, language } = useSidebarQuestionsAndHidden(props, paseo, overviewCounts, "overview", props.dialog, props.committedQuestionsRef);
 
   const history = ready && !tasks.historyError && tasks.settled !== false && !tasks.historyBlocked;
   return (

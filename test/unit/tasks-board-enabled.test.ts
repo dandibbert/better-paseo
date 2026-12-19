@@ -91,7 +91,7 @@ const theme = {
     statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20",
   },
 } as never;
-const hostProps = { theme, host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" as const } };
+const hostProps = { theme, openScreen: vi.fn(), host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" as const } };
 
 let fake: ReturnType<typeof createFakePaseo>;
 let renderer: ReturnType<typeof TestRenderer.create> | undefined;
@@ -320,16 +320,16 @@ describe("Tasks board screen, opt-in", () => {
   it("opens straight onto the board on a reload: registered first, settings later", async () => {
     // contribute runs before the settings read answers; the route resolves against the screen at once.
     let answer!: (value: unknown) => void;
-    const registered: string[] = [];
+    const registered: Array<{ id: string; safeAreaBottom?: boolean }> = [];
     contributeTasks({
-      addScreen: (screen: { id: string }) => (registered.push(screen.id), () => {}),
+      addScreen: (screen: { id: string; safeAreaBottom?: boolean }) => (registered.push({ id: screen.id, safeAreaBottom: screen.safeAreaBottom }), () => {}),
       addSidebarHeaderItem: () => () => {},
       addSettingsScreen: () => () => {},
       addCommandCenterItem: () => () => {},
       openSettings: vi.fn(),
       rpc: () => new Promise((resolve) => (answer = resolve)),
     } as never);
-    expect(registered).toEqual(["tasks"]);
+    expect(registered).toEqual([{ id: "tasks", safeAreaBottom: false }]);
     await mount(screen());
     expect(textOf(renderer!.root)).toBe("");
     expect(fake.openSubscriptions()).toBe(0);

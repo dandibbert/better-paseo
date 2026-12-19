@@ -402,7 +402,7 @@ describe("create_agent preview", () => {
 
 const statusBody = "# Result\n\n**Cursor OK**\n\n" + "Long response\n".repeat(80);
 const messageEvent: Record<AgentStatus, AgentMessage["event"]> = {
-  message: "message", finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed", "was canceled": "errored",
+  message: "message", finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed", "was archived": "closed", "was deleted": "closed", "was canceled": "errored",
 };
 function statusView(status: AgentStatus = "finished") {
   const text = status === "message" ? statusBody : `Agent ${agentId} (卡片测试 · Cursor) ${status}.\n\n<agent-response>\n${statusBody}\n</agent-response>`;
@@ -495,8 +495,12 @@ describe("agent status card presentation", () => {
     act(() => row.props.onPress());
     expect(renderer!.root.findAllByProps({ testID: "agent-status-title" })).toHaveLength(0);
     expect(renderer!.root.findByType(MarkdownView).props.text).toBe(statusBody);
-    // Inline, the long reply folds under "Show all"; the preview never folds.
+    // Inline, the long reply folds under "Show all" with one continuous gradient; the preview never folds.
     expect(renderer!.root.findByProps({ testID: "agent-body-folded" })).toBeDefined();
+    const fade = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "agent-body-fade");
+    expect(fade.children).toHaveLength(0);
+    const fadePaint = Object.assign({}, ...[fade.props.style].flat(Infinity));
+    expect(fadePaint.experimental_backgroundImage ?? fadePaint.backgroundImage).toMatch(/^linear-gradient\(to bottom, rgba\(/);
     expect(textOf(renderer!.toJSON())).toContain(`Show all · ${statusBody.split("\n").length} lines`);
   });
 
@@ -733,8 +737,11 @@ describe("whole detail translations", () => {
     configured();
     await act(async () => { renderer = TestRenderer.create(draw(agentTool("send_agent_prompt", { success: true }))); });
     expect(renderer!.root.findByProps({ testID: "hover-preview-start" }).findAllByProps({ testID: "detail-translate" })).toHaveLength(0);
-    // The translate button sits at the right, just after the copy buttons.
+    expect(renderer!.root.findByProps({ testID: "hover-preview-start" }).findAll((node) =>
+      String(node.type) === "Pressable" && node.props.accessibilityLabel === "Show raw text")).toHaveLength(0);
+    // The raw toggle leads the right-hand actions, followed by the copies and the translate button.
     const end = renderer!.root.findByProps({ testID: "hover-preview-end" });
+    expect(end.findAll((node) => String(node.type) === "Pressable")[0]!.props.accessibilityLabel).toBe("Show raw text");
     const order = end.findAll((node) => String(node.type) === "Pressable" && typeof node.props.testID === "string").map((node) => node.props.testID as string);
     expect(order.indexOf("detail-translate")).toBeGreaterThan(-1);
     expect(order.findIndex((id) => id !== "detail-translate")).toBeLessThan(order.indexOf("detail-translate"));
@@ -881,6 +888,77 @@ describe("whole detail translations", () => {
     await press("Show raw data");
     expect(textOf(renderer!.toJSON())).toContain("Pick a platform");
     expect(textOf(renderer!.toJSON())).not.toContain("译文");
+    expect(renderer!.root.findAllByProps({ testID: "question-translate" })).toHaveLength(0);
+  });
+
+  it("translates plain-text raw question data and keeps question and raw translation states separate", async () => {
+    configured();
+    const rawText = "Next step\nOptimize OpenClash script and Wi-Fi roaming";
+    const data = classifyTool({
+      name: "AskUserQuestion",
+      callId: "question-plain-raw",
+      status: "completed",
+      detail: { type: "plain_text", label: "Next step", text: rawText },
+    });
+    await act(async () => { renderer = TestRenderer.create(draw(data)); });
+    await press("Show raw data");
+    expect(textOf(renderer!.toJSON())).toContain(rawText);
+    await act(async () => translateButton("question-translate").props.onPress({ stopPropagation() {} }));
+    expect(host.rpc).toHaveBeenCalledWith(expect.objectContaining({ action: "start", text: rawText, sourceKind: "tool_output" }));
+    expect(textOf(renderer!.toJSON())).toContain("译文");
+    expect(textOf(renderer!.toJSON())).not.toContain(rawText);
+    // Copy still copies the original raw text, not the translation.
+    await press("Copy");
+    expect(clipboard.copyText).toHaveBeenLastCalledWith(rawText);
+    // Switching back to formatted questions leaves the formatted view untranslated until requested there.
+    await press("Show questions");
+    expect(textOf(renderer!.toJSON())).toContain("Next step");
+    expect(textOf(renderer!.toJSON())).not.toContain("译文");
+    // Returning to raw data retains the raw translation and restores original on second click.
+    await press("Show raw data");
+    expect(textOf(renderer!.toJSON())).toContain("译文");
+    await act(async () => translateButton("question-translate").props.onPress({ stopPropagation() {} }));
+    expect(textOf(renderer!.toJSON())).toContain(rawText);
+    expect(textOf(renderer!.toJSON())).not.toContain("译文");
+  });
+
+  it("translates plain-text raw question data inside an expanded inline ToolCallout", async () => {
+    configured();
+    const rawText = "Rollout scope\nStaging only";
+    const data = classifyTool({
+      name: "ask",
+      callId: "question-inline-plain-raw",
+      status: "completed",
+      detail: { type: "plain_text", label: "Rollout scope", text: rawText },
+    });
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SelectionTranslationContext.Provider, {
+        value: { agentId: "parent-agent", kind: "tool_output", streaming: false },
+      }, React.createElement(ToolCallout, {
+        data, tokens, defaultExpanded: true, timelineCard: true,
+      })));
+    });
+    await press("Show raw data");
+    expect(textOf(renderer!.toJSON())).toContain(rawText);
+    await act(async () => translateButton("question-translate").props.onPress({ stopPropagation() {} }));
+    expect(host.rpc).toHaveBeenCalledWith(expect.objectContaining({ action: "start", text: rawText, sourceKind: "tool_output" }));
+    expect(textOf(renderer!.toJSON())).toContain("译文");
+    expect(textOf(renderer!.toJSON())).not.toContain(rawText);
+  });
+
+  it("keeps raw JSON questionData without a translate button in raw view", async () => {
+    configured();
+    const data = classifyTool({
+      name: "request_user_input",
+      callId: "question-json-raw",
+      status: "completed",
+      detail: { type: "plain_text", text: "Choose?\nA" },
+      questionData: { questions: [{ id: "0", question: "Choose?", options: ["A", "B"] }], answers: { "0": ["A"] } },
+    });
+    await act(async () => { renderer = TestRenderer.create(draw(data)); });
+    expect(renderer!.root.findAllByProps({ testID: "question-translate" }).length).toBeGreaterThan(0);
+    await press("Show raw data");
+    expect(renderer!.root.findAllByProps({ testID: "question-translate" })).toHaveLength(0);
   });
 
   it("translates every question page and retains translations while paging", async () => {

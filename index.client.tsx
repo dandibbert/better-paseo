@@ -1,3 +1,4 @@
+import { startPerformanceLog } from "./client/debug/performance-log";
 import type { PluginTimelineTransformResult } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
@@ -7,6 +8,8 @@ import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
 import { removeEmbeddedFonts, setEmbeddedFontLoader } from "./client/components/embed-fonts";
 import { installChatFind } from "./client/components/chat-find";
 import { installPointerFocusRing } from "./client/components/focus-ring";
+import { extractPromptImages } from "./client/prompt-images";
+import { uploadImages } from "./shared/upload-images";
 import { getEnhancerPreferences } from "./client/preferences";
 import { followPreference } from "./client/state/follow-preference";
 import { readPreferencesAtStartup, watchPreferenceChanges } from "./client/state/preference-sync-slot";
@@ -30,7 +33,11 @@ import { contributeTasks } from "./client/tasks/contribute";
 import { NativeTurnFooterItem, type NativeTurnFooterItemProps } from "./client/components/native-turn-footer";
 import { setNativeTurnFooterActive } from "./client/state/native-turn-footer";
 import { setComposersGetter, type RuntimeComposersGetter } from "./client/composer-prefill";
+import { registerImageFilePanel } from "./client/details/image-file-panel";
+import { registerTextFilePanel } from "./client/details/text-file-panel";
+import { registerHtmlFilePanel } from "./client/details/html-file-panel";
 import { registerPdfFilePanel } from "./client/details/host-frames";
+import { registerMarkdownFilePanel } from "./client/details/markdown-file-panel";
 import {
   LiveToolCallRenderer,
   LiveReasoningRenderer,
@@ -46,7 +53,8 @@ function toJsonValue(value: unknown): JsonValue {
   return value as JsonValue;
 }
 
-export default function contribute(client: PluginClientContext) {
+export default function contribute(hostContext: PluginClientContext) {
+  const { client, stop: stopLog } = startPerformanceLog(hostContext);
   loadMark("contribute.start");
   // The daemon's preferences, asked for before anything else: iOS and Android
   // have no local copy, and a row's settings hook would ask only once rows
@@ -231,7 +239,29 @@ export default function contribute(client: PluginClientContext) {
     Component: LiveTodoRenderer,
   });
 
-  // Render previously projected rows only. New prompts stay with Paseo.
+  // Leave native attachments and ordinary prompts with Paseo, including its rewind actions.
+  const removeUploadTransformer = addChatTransformer({
+    id: "omp-upload-images",
+    query: { itemType: "user_message" },
+    transform({ item }) {
+      if (item.type !== "user_message" || !uploadImages(item.text).length) return undefined;
+      const native = extractPromptImages(item);
+      if (native.hasUnrenderable || native.uris.length) return undefined;
+      return {
+        items: [{
+          type: "plugin" as const,
+          kind: "omp-user-message",
+          version: 1,
+          data: toJsonValue({
+            text: item.text,
+            ...(item.messageId ? { messageId: item.messageId } : {}),
+            ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
+          }),
+        }],
+      };
+    },
+  });
+
   const removeUserRenderer = client.addTimelineRenderer({
     kind: "omp-user-message",
     version: 1,
@@ -328,16 +358,25 @@ export default function contribute(client: PluginClientContext) {
   const removeTasks = contributeTasks(client);
   // Paseo 0.21+: DocumentFrame PDF preview panel for workspace .pdf files.
   const removePdfFilePanel = registerPdfFilePanel(client);
+  const removeHtmlFilePanel = registerHtmlFilePanel(client);
+  const removeImageFilePanel = registerImageFilePanel(client);
+  const removeTextFilePanel = registerTextFilePanel(client);
+  const removeMarkdownFilePanel = registerMarkdownFilePanel(client);
 
   // Bench builds send this load's timing marks to the daemon machine.
   const stopLoadTrace = scheduleLoadTraceDump(client);
   loadMark("contribute.end");
 
   return () => {
+    stopLog();
     stopLoadTrace();
     stopPreferenceRead();
     stopPreferenceWatch();
     removePdfFilePanel?.();
+    removeHtmlFilePanel?.();
+    removeMarkdownFilePanel?.();
+    removeTextFilePanel?.();
+    removeImageFilePanel?.();
     removeTasks();
     removeSettings();
     removeUpdateIndicator?.();
@@ -358,6 +397,7 @@ export default function contribute(client: PluginClientContext) {
     removeReasoningRenderer();
     removeTodoTransformer();
     removeTodoRenderer();
+    removeUploadTransformer();
     removeUserRenderer();
     removeAssistantTransformer();
     removeAssistantRenderer();

@@ -4,10 +4,8 @@
  * inside the row on its own: a virtualized row's transform would make the row
  * its containing block (host facts §6); the top layer has the viewport.
  *
- * The layer is non-modal. Its stage lets the pointer through outside the
- * panel (`pointerEvents="box-none"`), so the timeline behind stays live and a
- * click on another row switches the panel to it; only the phone-width drawer
- * catches the pointer, on its scrim.
+ * The layer lets the pointer through outside the pane. Drawers and floating
+ * panels catch an outside press on the scrim inside their stage.
  */
 import { Platform } from "react-native";
 
@@ -121,7 +119,7 @@ export function keepOffWindowDrag(node: unknown): () => void {
 export function layerTakesKey(node: unknown, event?: KeyboardEvent): boolean {
   const layer = node as HTMLElement | null;
   if (!layer || typeof layer.getClientRects !== "function" || layer.getClientRects().length === 0) return false;
-  if (event?.key !== "Escape") return true;
+  if (event?.key !== "Escape" && event?.key !== "Backspace") return true;
   // The copy menu's or fullscreen image viewer's own Escape closes that layer first.
   if (layer.querySelector?.('[data-testid="details-copy-menu"]')) return false;
   if (layer.ownerDocument.querySelector?.('[data-testid="image-viewer-layer"]')) return false;

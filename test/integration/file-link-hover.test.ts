@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 import { connect, createPrivateDaemon, installDirectoryPlugin, paseo, paseoBin } from "./helpers/real-daemon";
 import { allowPlugin, connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
+import { MAX_HTML_BYTES } from "../../server/text-file";
 import { LINK_CARD } from "../../client/components/link-card-model";
 import { expectDarkFavicon, installFaviconFixture } from "./helpers/favicon";
 import { pluginCopy } from "./helpers/plugin-copy";
@@ -53,14 +54,15 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     fs.writeFileSync(path.join(configDirectory, "config"), Buffer.alloc(1024));
     fs.mkdirSync(path.join(directory, "verification.xcresult"));
     fs.writeFileSync(path.join(directory, "notes.md"), "# Sidebar report");
-    // Above 10 MB, desktop links still open in the external browser.
-    fs.writeFileSync(html, "<title>Report</title>" + " ".repeat(10 * 1024 * 1024));
+    fs.writeFileSync(path.join(directory, "guide.md"), "# Relative guide");
+    // Above the HTML preview limit, desktop links still open in the external browser.
+    fs.writeFileSync(html, "<title>Report</title>" + " ".repeat(MAX_HTML_BYTES));
     fs.writeFileSync(file, "");
     fs.truncateSync(file, 198 * 1024 * 1024);
     connection = await connect(daemon.host, "better-paseo-file-link");
     const agent = await connection.api.agents.create({
       config: { provider: "bp-footer/footer" }, cwd, title: "File card",
-      prompt: `reply:打开[插件首页预览](build%20output/app%20release.apk)，请在[我的工单](https://example.com/)查看_[Report](${encodeURI(html)})_已提交至[\`abcdef0\`](https://git.fixture-forge.dev/example/project/commit/abcdef0)。[Results](build%20output/verification.xcresult)，[Notes](build%20output/notes.md)。[Preview](${encodeURI(preview)})。配置位于\`${homeConfig}\`。`,
+      prompt: `reply:打开[插件首页预览](build%20output/app%20release.apk)，请在[我的工单](https://example.com/)查看_[Report](${encodeURI(html)})_已提交至[\`abcdef0\`](https://git.fixture-forge.dev/example/project/commit/abcdef0)。[Results](build%20output/verification.xcresult)，[Guide](build%20output/guide.md)，[Notes](sandbox:${encodeURI(path.join(directory, "notes.md"))})。[Preview](${encodeURI(preview)})。配置位于\`${homeConfig}\`。`,
     });
 
     browser = await launchChrome();
@@ -84,14 +86,19 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     expect(fileMargins.every((value) => parseFloat(value) > 0)).toBe(true);
     await page.keyboard.press("ControlOrMeta+c");
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("打开插件首页预览，");
-    const { fragments, originalStyle } = await link.evaluate((element) => {
+    const originalStyle = await link.evaluate((element) => {
+      window.getSelection()!.removeAllRanges();
       const paragraph = element.parentElement!;
       const originalStyle = paragraph.style.cssText;
       paragraph.style.display = "block";
       paragraph.style.width = "7em";
-      const fragments = Array.from(element.getClientRects(), ({ left, right, top, bottom }) => ({ left, right, top, bottom }));
-      return { fragments, originalStyle };
+      return originalStyle;
     });
+    // Reflow can move the first link above the visible part of a bottom-aligned reply.
+    await link.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "instant" }));
+    await link.scrollIntoViewIfNeeded();
+    const fragments = await link.evaluate((element) =>
+      Array.from(element.getClientRects(), ({ left, right, top, bottom }) => ({ left, right, top, bottom })));
     expect(fragments.length).toBeGreaterThan(1);
     const card = page.getByRole("dialog", { name: filename, exact: true });
     for (const fragment of [fragments[0]!, fragments[1]!]) {
@@ -182,16 +189,51 @@ it.skipIf(!runnable)("shows a Markdown file card with its size and runs its acti
     fs.unlinkSync(opened);
     await panel.getByRole("button", { name: "Open containing folder" }).click();
     await expect.poll(() => fs.existsSync(opened) && fs.readFileSync(opened, "utf8").trimEnd()).toBe(directory);
-    await panel.getByRole("button", { name: "Close details" }).click();
+    await panel.getByTestId("details-floating").getByRole("button", { name: "Close details" }).click();
     await reply.getByRole("link", { name: path.join(directory, "notes.md"), exact: true }).click();
     await panel.getByText("Sidebar report", { exact: true }).waitFor();
-    await panel.getByRole("button", { name: "Close details" }).click();
+    const floating = panel.getByTestId("details-floating");
+    const handle = floating.getByTestId("details-handle");
+    const available = (await panel.boundingBox())!.height;
+    const height = async () => (await floating.boundingBox())!.height;
+    await expect.poll(height).toBeCloseTo(Math.round(available * 0.5), 0);
+    await handle.click();
+    await expect.poll(height).toBeCloseTo(Math.round(available - 24), 0);
+    await handle.click();
+    await expect.poll(height).toBeCloseTo(Math.round(available * 0.5), 0);
+    await handle.hover();
+    const grip = (await handle.boundingBox())!;
+    const x = grip.x + grip.width / 2;
+    await page.mouse.move(x, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, grip.y + 160, { steps: 15 });
+    await page.mouse.up();
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
+    await reply.getByRole("link", { name: path.join(directory, "guide.md"), exact: true }).click();
+    await panel.getByText("Relative guide", { exact: true }).waitFor();
+    await floating.waitFor();
+    const scrim = panel.getByTestId("details-floating-scrim");
+    expect(await scrim.count()).toBe(1);
+    await expect.poll(() => scrim.evaluate((node) => getComputedStyle(node).opacity)).toBe("1");
+    await expect.poll(async () => {
+      const box = (await floating.boundingBox())!;
+      return Math.round(box.y + box.height);
+    }).toBe(Math.round((await panel.boundingBox())!.y + available));
+    await panel.getByTestId("details-outside").click({ position: { x: 40, y: 24 } });
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
     const previewLink = reply.getByRole("link", { name: preview, exact: true });
     for (const inside of [false, true]) {
       for (const key of ["Escape", "Backspace"]) {
         await previewLink.click();
         const frame = panel.frameLocator("iframe");
         await frame.getByText("Preview body").waitFor();
+        if (!inside && key === "Escape") {
+          await expect.poll(height).toBeCloseTo(Math.round(available * 0.5), 0);
+          const before = (await panel.locator("iframe").boundingBox())!.height;
+          await handle.click();
+          await expect.poll(height).toBeCloseTo(Math.round(available - 24), 0);
+          expect((await panel.locator("iframe").boundingBox())!.height).toBeGreaterThan(before);
+        }
         if (inside) {
           const field = frame.locator("input");
           await field.press("End");

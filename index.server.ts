@@ -1,3 +1,4 @@
+import { startServerLog } from "./server/performance-log";
 import { createHash } from "node:crypto";
 import { open, realpath, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -18,10 +19,11 @@ import { homeDirectoryRpc, isHtmlPath, installedEditorsRpc, MISSING_PREFIX, reve
 import { embeddedFontsRpc } from "./shared/font-rpc";
 import { highlightRpc } from "./shared/highlight-rpc";
 import { replyAttachment } from "./server/image-attachments";
+import { readUploadImage } from "./server/upload-images";
 import { readCodexImage } from "./server/codex-image";
 import { imageRpc } from "./shared/image-rpc";
 import { fileStatRpc } from "./shared/file-stat-rpc";
-import { isPdfPath, pdfFileRpc, previewsAsText, textFileRpc } from "./shared/text-file-rpc";
+import { isPdfPath, pdfFileRpc, previewsAsText, textFileRpc, workspacePanelOnly } from "./shared/text-file-rpc";
 import { previewPdfFile, previewTextFile } from "./server/text-file";
 import { faviconRpc } from "./shared/favicon-rpc";
 import { createFaviconLookup } from "./server/favicon";
@@ -35,6 +37,7 @@ import { createHighlightService } from "./server/highlight-service";
 import { HIGHLIGHT_WORKER } from "./server/highlight-worker-source";
 import { MARK_BITMAPS } from "./server/mark-bitmaps";
 import { writePerfDump } from "./server/perf-dump";
+import { workspaceApi } from "./server/tasks/provider-subagents";
 import { registerTasksServer } from "./server/tasks/register";
 import { registerTimelineTranslation } from "./server/translation/service";
 import { registerTurnUsageServer } from "./server/turn-usage";
@@ -267,11 +270,12 @@ function revealFailure(error: unknown, errorKind?: FileOpenErrorKind, errorApp?:
  */
 const highlighter = createHighlightService({ workerSource: HIGHLIGHT_WORKER });
 
-export default function contribute(server: PluginServerContext) {
+export default function contribute(hostContext: PluginServerContext) {
   // Presentation preferences live in the daemon (host scope), so every
   // client — including iOS and Android, which have no localStorage — reads
   // and saves the same record (S5 fix round 1).
-  const preferences = server.registerSettings(PREFERENCES_SETTINGS);
+  const preferences = hostContext.registerSettings(PREFERENCES_SETTINGS);
+  const { server, stop: stopLog } = startServerLog(hostContext, preferences);
   const checkUpdate = createUpdateCheck(undefined, join(pluginDataDir(), "update-check.json"));
   const stopAutomaticUpdateCheck = startAutomaticUpdateCheck(preferences, checkUpdate);
   server.handle(updateCheckRpc, ({ action }) => checkUpdate(action));
@@ -389,7 +393,7 @@ export default function contribute(server: PluginServerContext) {
       try {
         const entry = await stat(target);
         if (!entry.isFile()) return { path: target, inWorkspace: false, text: null, bytes: null, error: "Not a file", errorKind: "not_file" as const };
-        if (!previewsAsText(target)) return { path: target, inWorkspace: false, text: null, bytes: null, error: "Not a text file type", errorKind: "unsupported" as const };
+        if (!previewsAsText(target) && !workspacePanelOnly(target)) return { path: target, inWorkspace: false, text: null, bytes: null, error: "Not a text file type", errorKind: "unsupported" as const };
         return { path: target, inWorkspace: true, text: null, bytes: entry.size, error: null };
       } catch (error) {
         const errorKind = isMissing(error) ? "missing" as const : "read_failed" as const;
@@ -465,22 +469,26 @@ export default function contribute(server: PluginServerContext) {
     const target = isAbsolute(requested) ? requested : resolve(input.cwd, requested);
     let handle: FileHandle | null = null;
     try {
-      const confined = await resolveInsideWorkspace(target, input.cwd)
+      const home = expandHome(process.env.PASEO_HOME || join(homedir(), ".paseo"));
+      const upload = dirname(dirname(target)) === join(home, "uploads") && basename(dirname(target)).startsWith("upload_");
+      const confined = upload ? null : await resolveInsideWorkspace(target, input.cwd)
         ?? await resolveMaterializedProviderImage(target);
       if (!confined) {
         const denied = { ...empty, error: "Image is outside the workspace" };
         if (!input.agentId || !context?.paseo) return denied;
-        const owner = context.paseo.agents.ref(input.agentId);
+        const owner = (await workspaceApi(context.paseo)).agents.ref(input.agentId);
         const agent = (await owner.refresh())?.agent;
         if (!agent || agent.cwd !== input.cwd) return denied;
         const attachment = input.imageReplyAt !== undefined && input.imageBatch?.includes(input.path)
           ? replyAttachment(input.agentId, input.imageReplyAt, target) : null;
-        let bytes: Buffer | null | undefined = await attachment?.read();
+        let bytes: Buffer | null | undefined = upload
+          ? await readUploadImage(owner.timeline, home, target, mime, MAX_IMAGE_BYTES)
+          : await attachment?.read();
         if (!bytes && input.importPath) {
           if (!attachment) return denied;
           bytes = await attachment.save(input.importPath, mime, MAX_IMAGE_BYTES);
         }
-        const source = bytes ? "attachment:" : "codex:";
+        const source = upload ? "upload:" : bytes ? "attachment:" : "codex:";
         bytes ??= await readCodexImage(agent, target, mime, MAX_IMAGE_BYTES, input.imageBatch, input.imageReplyAt, owner.timeline);
         if (!bytes) {
           const importPath = await attachment?.offer(mime, MAX_IMAGE_BYTES);
@@ -559,5 +567,5 @@ export default function contribute(server: PluginServerContext) {
 
   // The highlighter and its cache sit at module scope on purpose, shared by
   // every contribution, so a single teardown must not dispose them.
-  return () => { stopAutomaticUpdateCheck(); stopTasksServer(); };
+  return () => { stopLog(); stopAutomaticUpdateCheck(); stopTasksServer(); };
 }

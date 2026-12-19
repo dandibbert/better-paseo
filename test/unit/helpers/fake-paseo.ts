@@ -371,7 +371,63 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
   /** Archived workspaces: their records are kept, so their agents are still listed, but the workspace list leaves them out. */
   const archivedWorkspaceIds = new Set<string>(options.archivedWorkspaceIds ?? []);
   let projects = [...(options.projects ?? [])];
-  let labels = [...(options.labels ?? [])];
+  const normalizeLabelName = (name: string) => name.replace(/\s+/g, " ").trim();
+  const labelKey = (name: string) => normalizeLabelName(name).toLowerCase();
+  const validateLabelList = (entries: readonly FakeLabelDefinition[]): FakeLabelDefinition[] => {
+    const seen = new Set<string>();
+    const out: FakeLabelDefinition[] = [];
+    for (const entry of entries) {
+      const name = normalizeLabelName(entry.name);
+      if (!name) throw new Error("label_name_empty");
+      const key = name.toLowerCase();
+      if (seen.has(key)) throw new Error("label_name_taken");
+      seen.add(key);
+      out.push({ name, color: entry.color });
+    }
+    return out;
+  };
+  let labels = validateLabelList(options.labels ?? []);
+  const labelGeneration = "labels-gen-1";
+  let labelSeq = 0;
+  let labelListFailure: Error | null = null;
+  const labelSync = () => ({ mode: "snapshot" as const, generation: labelGeneration, headSeq: labelSeq, removals: [] as Array<{ name: string; seq: number }> });
+  const emitWorkspaceUpsert = (workspace: PaseoWorkspace) => {
+    for (const sub of workspaceSubs) {
+      const payload = workspace.background && !sub.workspaceFilter?.includeBackground
+        ? { subscriptionId: sub.id, kind: "remove", id: workspace.id }
+        : { subscriptionId: sub.id, kind: "upsert", workspace };
+      deliverUpdate(sub, { type: "workspace_update", payload });
+    }
+  };
+  const rewriteWorkspaceLabels = (fromKey: string, to?: string) => {
+    for (const workspace of [...workspaces.values()]) {
+      const current = workspace.labels ?? [];
+      if (!current.some((entry) => labelKey(entry) === fromKey)) continue;
+      const next = current.flatMap((entry) => {
+        if (labelKey(entry) !== fromKey) return [entry];
+        return to ? [to] : [];
+      });
+      const updated: PaseoWorkspace = {
+        ...workspace,
+        labels: next.length > 0 ? next : undefined,
+      };
+      workspaces.set(updated.id, updated);
+      emitWorkspaceUpsert(updated);
+    }
+  };
+  const pushLabelChange = (
+    change:
+      | { kind: "upsert"; label: FakeLabelDefinition; previousName?: string }
+      | { kind: "remove"; name: string },
+  ) => {
+    const seq = ++labelSeq;
+    for (const sub of labelSubs) {
+      deliverUpdate(sub, {
+        type: "workspace.label.update",
+        payload: { subscriptionId: sub.id, ...change, generation: labelGeneration, seq },
+      });
+    }
+  };
   const calls: FakeCall[] = [];
   const permissionResponses: Array<{ agentId: string } & PaseoAgentRespondToPermissionOptions> = [];
   const agentSubs = new Set<AgentSubscription>();
@@ -649,15 +705,17 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
   if (options.withLabelsAndIcons) {
     workspaceActions.listLabels = async (listOptions: { subscribe?: {} } = {}) => {
       calls.push({ method: "workspaces.listLabels", input: listOptions });
-      const result = { requestId: `req-${nextId++}`, labels: [...labels] };
-      if (!listOptions.subscribe) return result;
+      if (labelListFailure) throw labelListFailure;
+      const requestId = `req-${nextId++}`;
+      const snapshot = () => ({ requestId, labels: labels.map((label) => ({ ...label })), sync: labelSync() });
+      if (!listOptions.subscribe) return snapshot();
       const sub: PlainSubscription = {
         id: `sub-${nextId++}`,
         observers: new Set(),
         released: false,
       };
       labelSubs.add(sub);
-      const subscription = makeSubscription(sub, () => ({ requestId: result.requestId, labels: [...labels] }), () => labelSubs.delete(sub));
+      const subscription = makeSubscription(sub, snapshot, () => labelSubs.delete(sub));
       return { ...(await subscription.ready), subscription };
     };
     projectActions.icon = async (projectId: string) => {
@@ -795,13 +853,7 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
     },
     upsertWorkspace(workspace: PaseoWorkspace) {
       workspaces.set(workspace.id, workspace);
-      for (const sub of workspaceSubs) {
-        const payload = workspace.background && !sub.workspaceFilter?.includeBackground
-          ? { subscriptionId: sub.id, kind: "remove", id: workspace.id }
-          : { subscriptionId: sub.id, kind: "upsert", workspace };
-        const message = { type: "workspace_update", payload };
-        deliverUpdate(sub, message);
-      }
+      emitWorkspaceUpsert(workspace);
     },
     /** Hold every list call past the first page until the returned release is called. */
     holdPages(): () => void {
@@ -914,12 +966,106 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
         deliverUpdate(sub, message);
       }
     },
-    setLabels(next: FakeLabelDefinition[]) {
-      labels = [...next];
-      for (const sub of labelSubs) {
-        const message = { type: "workspace.label.update", payload: { subscriptionId: sub.id, labels } };
-        deliverUpdate(sub, message);
+    /**
+     * Add a new label or recolor an existing one (preserving the existing catalog name casing,
+     * as the real daemon's `update` without `newName` does) and push an incremental upsert.
+     */
+    upsertLabel(label: FakeLabelDefinition) {
+      const name = normalizeLabelName(label.name);
+      if (!name) throw new Error("label_name_empty");
+      const key = name.toLowerCase();
+      const index = labels.findIndex((entry) => labelKey(entry.name) === key);
+      if (index >= 0) {
+        const existing = labels[index]!;
+        if (existing.color === label.color) return;
+        const updated = { name: existing.name, color: label.color };
+        labels = labels.map((entry, idx) => (idx === index ? updated : entry));
+        pushLabelChange({ kind: "upsert", label: updated });
+        return;
       }
+      const added = { name, color: label.color };
+      labels = [...labels, added];
+      pushLabelChange({ kind: "upsert", label: added });
+    },
+    /**
+     * Rename (and optionally recolor) an existing label, matching the real daemon:
+     * rejects colliding onto another existing key (`label_name_taken`), rewrites affected
+     * workspaces and emits `workspace_update` before publishing `workspace.label.update`
+     * (unless `rewriteWorkspaces: false` is passed to test out-of-order / pre-workspace arrival).
+     */
+    renameLabel(previousName: string, next: FakeLabelDefinition, options: { rewriteWorkspaces?: boolean } = {}) {
+      const fromKey = labelKey(previousName);
+      const newName = normalizeLabelName(next.name);
+      if (!fromKey || !newName) throw new Error("label_name_empty");
+      const existingIndex = labels.findIndex((entry) => labelKey(entry.name) === fromKey);
+      if (existingIndex < 0) throw new Error("label_not_found");
+      const existing = labels[existingIndex]!;
+      const toKey = newName.toLowerCase();
+      if (toKey !== fromKey && labels.some((entry) => labelKey(entry.name) === toKey)) {
+        throw new Error("label_name_taken");
+      }
+      const nameChanged = newName !== existing.name;
+      const colorChanged = next.color !== existing.color;
+      if (!nameChanged && !colorChanged) return;
+      const updated = { name: newName, color: next.color };
+      labels = labels.map((entry, idx) => (idx === existingIndex ? updated : entry));
+      if (nameChanged && options.rewriteWorkspaces !== false) rewriteWorkspaceLabels(fromKey, updated.name);
+      pushLabelChange({
+        kind: "upsert",
+        label: updated,
+        ...(nameChanged ? { previousName: existing.name } : {}),
+      });
+    },
+    /**
+     * Delete a label definition, matching the real daemon: rewrites affected workspaces and
+     * emits `workspace_update` before publishing `workspace.label.update` (unless
+     * `rewriteWorkspaces: false` is passed to test a label removed before its workspace update).
+     */
+    removeLabel(name: string, options: { rewriteWorkspaces?: boolean } = {}) {
+      const key = labelKey(name);
+      if (!key) throw new Error("label_name_empty");
+      const existing = labels.find((entry) => labelKey(entry.name) === key);
+      if (!existing) return;
+      labels = labels.filter((entry) => entry !== existing);
+      if (options.rewriteWorkspaces !== false) rewriteWorkspaceLabels(key);
+      pushLabelChange({ kind: "remove", name: existing.name });
+    },
+    /**
+     * Replace the label table via daemon-valid incremental removes and upserts:
+     * normalizes names, rejects empty names (`label_name_empty`) and duplicate keys
+     * (`label_name_taken`), rewrites affected workspaces (`workspace_update`) before
+     * each `workspace.label.update` remove, and emits upserts only for added/recolored labels.
+     */
+    setLabels(next: FakeLabelDefinition[]) {
+      const normalized = validateLabelList(next);
+      const nextByKey = new Map(normalized.map((entry) => [labelKey(entry.name), entry]));
+      const prevByKey = new Map(labels.map((entry) => [labelKey(entry.name), entry]));
+      const removed = labels.filter((entry) => !nextByKey.has(labelKey(entry.name)));
+      const upserted: Array<{ label: FakeLabelDefinition; previousName?: string }> = [];
+      for (const entry of normalized) {
+        const key = labelKey(entry.name);
+        const existing = prevByKey.get(key);
+        if (!existing) {
+          upserted.push({ label: entry });
+        } else if (existing.name !== entry.name) {
+          upserted.push({ label: entry, previousName: existing.name });
+        } else if (existing.color !== entry.color) {
+          upserted.push({ label: entry });
+        }
+      }
+      labels = normalized;
+      for (const entry of removed) {
+        rewriteWorkspaceLabels(labelKey(entry.name));
+        pushLabelChange({ kind: "remove", name: entry.name });
+      }
+      for (const change of upserted) {
+        if (change.previousName) rewriteWorkspaceLabels(labelKey(change.previousName), change.label.name);
+        pushLabelChange({ kind: "upsert", label: change.label, ...(change.previousName ? { previousName: change.previousName } : {}) });
+      }
+    },
+    /** Make every later `workspaces.listLabels` call fail (null: answer again). */
+    failLabelLists(error: Error | null) {
+      labelListFailure = error;
     },
     upsertProject(project: PaseoProject) {
       projects = [...projects.filter((entry) => entry.projectId !== project.projectId), project];
@@ -957,6 +1103,18 @@ export function createFakePaseo(options: FakePaseoOptions = {}) {
       const sub = [...workspaceSubs][0];
       if (!sub) throw new Error("no workspace subscription");
       failResubscribe(sub, message, () => workspaceSubs.delete(sub));
+    },
+    /** As `failAgentResubscribeWhere`, for the oldest label subscription. */
+    failLabelResubscribe(message = "resubscribe failed") {
+      const sub = [...labelSubs][0];
+      if (!sub) throw new Error("no label subscription");
+      failResubscribe(sub, message, () => labelSubs.delete(sub));
+    },
+    /** Send a fresh snapshot to the oldest label subscription, as its own reconnect would. */
+    reconnectOldestLabelSubscription() {
+      const sub = [...labelSubs][0];
+      if (!sub) throw new Error("no label subscription");
+      sub.reconnect!();
     },
     reconnectSubscriptions() {
       for (const sub of [...agentSubs, ...workspaceSubs, ...labelSubs]) sub.reconnect!();

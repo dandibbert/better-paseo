@@ -9,7 +9,7 @@
  * the other clients follow one switch; the transformers re-register on it
  * (`followPreference`).
  */
-import { createElement, useEffect, useSyncExternalStore, type ComponentType } from "react";
+import { createElement, useEffect, useSyncExternalStore, type ComponentType, type FunctionComponent } from "react";
 import { Platform } from "react-native";
 import type { PaseoApi, PaseoAgentListOptions } from "@getpaseo/client";
 import type {
@@ -41,7 +41,7 @@ const STRINGS: Readonly<Record<SettingsLanguage, { title: string; settings: stri
     settings: "Chat settings",
     chat: "Enhance conversation timeline",
     levels: { simple: "Simple", standard: "Standard", detailed: "Detailed" },
-    descriptions: { simple: "Conversation and results", standard: "Summarize changes, show failures", detailed: "Every step" },
+    descriptions: { simple: "Conversation and results", standard: "Summarize work and file changes", detailed: "Every step" },
     command: "Switch how many agent steps the chat shows",
     hint: "1 simple | 2 standard | 3 detailed",
     switched: "Agent steps: {level}",
@@ -51,7 +51,7 @@ const STRINGS: Readonly<Record<SettingsLanguage, { title: string; settings: stri
     settings: "聊天设置",
     chat: "优化对话时间线",
     levels: { simple: "简洁", standard: "标准", detailed: "详细" },
-    descriptions: { simple: "只看对话和结果", standard: "汇总改动，列出失败", detailed: "显示每一步" },
+    descriptions: { simple: "只看对话和结果", standard: "汇总工作过程与文件改动", detailed: "显示每一步" },
     command: "切换对话里显示多少工作过程",
     hint: "1 简洁 | 2 标准 | 3 详细",
     switched: "工作过程：{level}",
@@ -230,7 +230,7 @@ export function watchAgentPills(paseo: Pick<PaseoApi, "agents"> | undefined, con
 interface PillItem {
   id: string;
   title: string;
-  Component: ComponentType<{ openPopover(Content: ComponentType<PluginPopoverProps>): void }>;
+  Component: FunctionComponent<{ openPopover(Content: FunctionComponent<PluginPopoverProps>): void }>;
 }
 
 type HostPill = ComponentType<{ title: string; label: string; icon: string; onPress(): void }>;

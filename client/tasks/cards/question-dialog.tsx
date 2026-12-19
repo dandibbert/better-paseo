@@ -1,5 +1,5 @@
 import { pluginRoot } from "../../components/focus-ring";
-import { SHEET_EDGE, SHEET_SURFACE_BLEED, sheetFooterStyle } from "../../ui/tokens/sheet";
+import { SHEET_EDGE, SHEET_SURFACE_BLEED, sheetFooterStyle, sheetIconRowInset } from "../../ui/tokens/sheet";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Keyboard, Platform, Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -58,11 +58,11 @@ export function TaskQuestionDialog(props: {
   const paged = cards.length > 1 && index >= 0;
   return <Modal title={cardStrings(props.language).questions.title} open onOpenChange={(open) => { if (!open) props.store.close(); }}>
     <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, minHeight: 0, padding: 0, gap: 0 }}>
-      {/* The pager keeps 8 pt to the header's line above and, with the content's top trimmed to match, 8 pt to the task card below. */}
-      {paged ? <View {...pluginRoot} testID="task-question-card-pager" style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingHorizontal: 8, paddingTop: 8 }}>
-        <HoverControl base={props.theme.colors.surface0} foreground={props.theme.colors.foreground} testID="task-question-previous-card" accessibilityRole="button" accessibilityLabel={props.language === "zh" ? "上一个任务" : "Previous task"} disabled={index === 0 || state?.pending} onPress={() => props.store.open(cards[index - 1]!)}><Icon name="ChevronLeft" size={18} color={props.theme.colors.foregroundMuted} /></HoverControl>
-        <Text style={{ color: props.theme.colors.foregroundMuted }}>{props.language === "zh" ? `任务 ${index + 1} / ${cards.length}` : `Task ${index + 1} / ${cards.length}`}</Text>
-        <HoverControl base={props.theme.colors.surface0} foreground={props.theme.colors.foreground} testID="task-question-next-card" accessibilityRole="button" accessibilityLabel={props.language === "zh" ? "下一个任务" : "Next task"} disabled={index === cards.length - 1 || state?.pending} onPress={() => props.store.open(cards[index + 1]!)}><Icon name="ChevronRight" size={18} color={props.theme.colors.foregroundMuted} /></HoverControl>
+      {/* Compact secondary bar directly under the host Modal header, aligned to the sheet's content line. */}
+      {paged ? <View {...pluginRoot} testID="task-question-card-pager" style={{ minHeight: QUESTION_CARD_STEP.height, flexDirection: "row", alignItems: "center", paddingHorizontal: sheetIconRowInset(QUESTION_CARD_STEP) }}>
+        <HoverControl base={props.theme.colors.surface0} foreground={props.theme.colors.foreground} testID="task-question-previous-card" accessibilityRole="button" accessibilityLabel={props.language === "zh" ? "上一个任务" : "Previous task"} disabled={index === 0 || state?.pending} onPress={() => props.store.open(cards[index - 1]!)} hitSlop={4} style={{ width: QUESTION_CARD_STEP.button, height: QUESTION_CARD_STEP.height, borderRadius: 8, alignItems: "center", justifyContent: "center", opacity: index === 0 || state?.pending ? 0.35 : 1 }}><Icon name="ChevronLeft" size={QUESTION_CARD_STEP.icon} color={props.theme.colors.foreground} /></HoverControl>
+        <Text style={{ flex: 1, textAlign: "center", fontSize: F.sm, color: props.theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{props.language === "zh" ? `任务 ${index + 1} / ${cards.length}` : `Task ${index + 1} / ${cards.length}`}</Text>
+        <HoverControl base={props.theme.colors.surface0} foreground={props.theme.colors.foreground} testID="task-question-next-card" accessibilityRole="button" accessibilityLabel={props.language === "zh" ? "下一个任务" : "Next task"} disabled={index === cards.length - 1 || state?.pending} onPress={() => props.store.open(cards[index + 1]!)} hitSlop={4} style={{ width: QUESTION_CARD_STEP.button, height: QUESTION_CARD_STEP.height, borderRadius: 8, alignItems: "center", justifyContent: "center", opacity: index === cards.length - 1 || state?.pending ? 0.35 : 1 }}><Icon name="ChevronRight" size={QUESTION_CARD_STEP.icon} color={props.theme.colors.foreground} /></HoverControl>
       </View> : null}
       <TranslationSettingsParentCloseContext.Provider value={props.store.close}>
         <PreferenceSyncSlot />
@@ -91,6 +91,8 @@ export function TaskInlineQuestions(props: { card: TaskCard; source: QuestionDia
   if (!state) return null;
   return <QuestionDialogBody key={key} store={store} state={state} cardById={() => props.card} submit={props.submit} theme={props.theme} language={props.language} compact={props.compact} context={props.context} inline />;
 }
+
+const QUESTION_CARD_STEP = { button: 36, height: 32, icon: 18 } as const;
 
 /** How far the Open button's 28 pt circle reaches past its 16 pt arrow: it overlaps the card's padding by this much. */
 const OPEN_INSET = 6;
@@ -215,12 +217,13 @@ function QuestionDialogBody(props: Parameters<typeof TaskQuestionDialog>[0] & { 
                 {props.onOpen ? <HoverControl base={colors.surface0} foreground={colors.foreground} testID="task-question-open" accessibilityRole="button" accessibilityLabel={cardStrings(props.language).openTab} onPress={() => openOnHost(card.id, card, props.onOpen)} style={{ width: 28, height: 28, marginVertical: -OPEN_INSET, marginRight: -OPEN_INSET, alignItems: "center", justifyContent: "center", borderWidth: 1, borderRadius: 14, borderColor: "transparent" }}><Icon name="ArrowUpRight" size={16} color={colors.foregroundMuted} /></HoverControl> : null}
               </View>
               <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}><StatusIcon kind={card.status} size={16} height={HOST_LINE.base} theme={props.theme} animated={false} /><Text selectable {...selectionColorProps()} style={[prose, { flex: 1, fontWeight: "600" }]}>{card.title}</Text></View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}><DialogPill tokens={tokens} language={props.language} copy={card.modelLabel ? { text: card.modelLabel, toast: "Copy model name" } : { text: card.providerLabel, toast: "Copy agent" }} tip={modelHint} testID="task-question-model" accessibilityLabel={[card.providerLabel, card.modelLabel, card.thinkingLabel].filter(Boolean).join(" ")} style={{ backgroundColor: agent.background }}><BrandMark hostId={card.host?.id} provider={card.provider} size={14} tokens={tokens} /><Text style={[meta, { color: agent.text }]}>{[card.providerLabel, card.modelLabel, card.thinkingLabel].filter(Boolean).join(" · ")}</Text></DialogPill>
-                {card.location.branch ? <DialogPill tokens={tokens} language={props.language} copy={{ text: card.location.branch, toast: "Copy branch name" }} tip={branchHint(card.location, strings)} testID="task-question-branch" accessibilityLabel={card.location.branch} style={{ backgroundColor: branch.background }}><Icon name="GitBranch" size={14} color={branch.icon} /><Text style={[meta, { color: branch.text }]}>{card.location.branch}</Text></DialogPill> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                 {card.host ? <QuestionHostPill host={card.host} tokens={tokens} meta={meta} strings={strings} language={props.language} /> : null}
+                <DialogPill tokens={tokens} language={props.language} copy={card.modelLabel ? { text: card.modelLabel, toast: "Copy model name" } : { text: card.providerLabel, toast: "Copy agent" }} tip={modelHint} testID="task-question-model" accessibilityLabel={[card.providerLabel, card.modelLabel, card.thinkingLabel].filter(Boolean).join(" ")} style={{ backgroundColor: agent.background }}><BrandMark hostId={card.host?.id} provider={card.provider} size={14} tokens={tokens} /><Text style={[meta, { color: agent.text }]}>{[card.providerLabel, card.modelLabel, card.thinkingLabel].filter(Boolean).join(" · ")}</Text></DialogPill>
+                {card.location.branch ? <DialogPill tokens={tokens} language={props.language} copy={{ text: card.location.branch, toast: "Copy branch name" }} tip={branchHint(card.location, strings)} testID="task-question-branch" accessibilityLabel={card.location.branch} style={{ backgroundColor: branch.background }}><Icon name="GitBranch" size={14} color={branch.icon} /><Text style={[meta, { color: branch.text }]}>{card.location.branch}</Text></DialogPill> : null}
               </View>
             </View> : null}
-            {note ? <QuestionContextNote read={note} theme={props.theme} language={props.language} compact={props.compact} translationAgentId={translationAgentId} provider={card?.provider} foreign={hostKeyOf(state) !== null} agentId={state.agentId} cwd={state.cwd ?? card?.location.cwd} /> : null}
+            {note ? <QuestionContextNote read={note} theme={props.theme} language={props.language} compact={props.compact} translationAgentId={translationAgentId} provider={card?.provider} foreign={hostKeyOf(state) !== null} remoteHostId={hostKeyOf(state) ?? undefined} agentId={state.agentId} cwd={state.cwd ?? card?.location.cwd} /> : null}
             {/* Tabs switch questions; on a phone the footer has no room for the count, so it ends the tab row instead. */}
             {multiple ? <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}><ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexShrink: 1 }}>
               {/* The details' segmented track (`detail-cards.tsx` `DetailTabBar`): an outlined pill, the picked tab filled. */}
@@ -279,7 +282,8 @@ function QuestionDialogBody(props: Parameters<typeof TaskQuestionDialog>[0] & { 
           </>;
   return <TasksTypography theme={props.theme}>
         <View {...pluginRoot} ref={tipRoot} testID="task-question-dialog" style={props.inline ? undefined : { flex: 1, minHeight: 0 }}>
-          {props.inline ? <View style={{ padding: 16, gap: 20 }}>{content}</View> : <ScrollView ref={scroll} onLayout={() => { if (inputFocused) revealInput(); }} style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 16, paddingHorizontal: SHEET_EDGE, paddingTop: props.paged ? 8 : 16, gap: 20 }} keyboardShouldPersistTaps="handled">{content}</ScrollView>}
+          {props.inline ? <View style={{ padding: 16, gap: 20 }}>{content}</View> : <ScrollView ref={scroll} onLayout={() => { if (inputFocused) revealInput(); }} style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 16, paddingHorizontal: SHEET_EDGE, paddingTop: props.paged ? 2 : 16, gap: 20 }} keyboardShouldPersistTaps="handled">{content}</ScrollView>}
+
           <View testID="task-question-actions" style={sheet ? { ...sheetFooterStyle(colors.surface2), flexWrap: "wrap", paddingBottom: 16 } : { flexDirection: "row", flexWrap: "wrap", gap: 10, padding: 16, borderTopWidth: 1, borderTopColor: colors.border }}>
             {multiple && !props.compact ? <Text testID="task-question-answer-count" style={[meta, { alignSelf: "center", marginRight: "auto" }]}>{words.answered(answered.filter(Boolean).length, answered.length)}</Text> : null}
             <HoverControl base={colors.surface2} foreground={colors.foreground} rest={colors.surface2} {...tipProps(state.submitted ? words.close : cardStrings(props.language).cancelTitle)} testID="task-question-close" accessibilityRole="button" disabled={state.pending} onPress={props.inline ? props.store.reset : props.store.close}

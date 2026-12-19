@@ -210,7 +210,7 @@ import { DetailsShellContext, type DetailsShellValue } from "../../client/detail
 import { TranslationSettingsParentCloseContext } from "../../client/translation/navigation";
 import { HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, type PreviewActions } from "../../client/ui/hover-preview";
 import { getEnhancerPreferences, resetEnhancerPreferences, subscribeEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
-import { TextZoomContext } from "../../client/ui/text-zoom";
+import { TextZoomContext, useZoomedTokens } from "../../client/ui/text-zoom";
 import { resetSafeInsets } from "../../client/details/shell/safe-area";
 import { resetSideWidth } from "../../client/details/shell/side-panel";
 import { registerHostList, resetTimelineSync, syncDelta } from "../../client/details/shell/timeline-sync";
@@ -276,6 +276,7 @@ const web = {
   row: 0,
   pane: null as { left: number; right: number; contentRight: number } | null,
   preview: false,
+  previewWidth: 0,
   handle: new EventTarget(),
   reserveHost: false,
   timelinePadding: "16px",
@@ -335,7 +336,25 @@ function fakeElement(testID?: string): unknown {
   content.ownerDocument = doc;
   return {
     setAttribute() {}, ownerDocument: doc,
-    closest: (selector: string) => web.preview && selector === '[data-testid="detail-chat"]' ? column : null,
+    closest: (selector: string) => {
+      if (!web.preview) return null;
+      if (selector === '[data-bcdetailchat]') return {
+        getBoundingClientRect: () => ({ top: 56 }),
+        closest: (inner: string) => {
+          if (!inner.includes("sidebar-inline")) return null;
+          const left = web.pane!.right - (web.previewWidth || web.pane!.right - web.pane!.left);
+          const width = web.previewWidth || web.pane!.right - web.pane!.left;
+          return {
+            getBoundingClientRect: () => ({ left: left - 12, top: 0, width: width + 28, height: screen.height }),
+          };
+        },
+      };
+      if (selector === '[data-bckeyowner]') return column;
+      if (selector === '[data-testid="detail-chat"]') return {
+        getBoundingClientRect: () => ({ top: 100, left: web.pane!.right - (web.previewWidth || web.pane!.right - web.pane!.left), right: web.pane!.right }),
+      };
+      return null;
+    },
     get parentElement() {
       if (testID !== "details-pane-probe") return null;
       if (nativeViewport.current) {
@@ -345,7 +364,11 @@ function fakeElement(testID?: string): unknown {
           parentElement: {
             id: "agent-chat-scroll-native-virtualized",
             getBoundingClientRect: () => ({ left, right: left + width, top }),
-            parentElement: null,
+            parentElement: nativeSheet.current && {
+              id: "tasks-board-sheet-clip",
+              getBoundingClientRect: () => nativeSheet.current,
+              parentElement: null,
+            },
           },
         };
       }
@@ -374,6 +397,7 @@ function fakeElement(testID?: string): unknown {
 }
 
 const nativePane: { current: { left: number; width: number } | null } = { current: null };
+const nativeSheet: { current: { left: number; right: number; top: number; bottom: number } | null } = { current: null };
 const nativeViewport: { current: { left: number; width: number; top?: number } | null } = { current: null };
 const mounted: ReactTestRenderer[] = [];
 function render(element: React.ReactElement): ReactTestRenderer {
@@ -482,6 +506,7 @@ beforeEach(() => {
   web.hidden = false;
   web.pane = null;
   web.preview = false;
+  web.previewWidth = 0;
   web.handle = new EventTarget();
   web.reserveHost = false;
   web.timelinePadding = "16px";
@@ -625,6 +650,33 @@ describe("form", () => {
     expect(byTestId(renderer, "details-side")).toBeNull();
   });
 
+  it.each([
+    { title: "/tmp/file.ts", compactTitle: true, subtitle: [], height: 38, hasTitleNode: true },
+    { title: "/tmp/file.ts", compactTitle: true, subtitle: ["Ready"], height: 48, hasTitleNode: true },
+    { title: "Work · 7 steps", compactTitle: false, subtitle: [], height: 38, hasTitleNode: true },
+    { title: "", compactTitle: false, subtitle: ["Done", "Codex"], height: 38, hasTitleNode: false },
+  ])("sizes the phone drawer header for %o", async ({ title, compactTitle, subtitle, height, hasTitleNode }) => {
+    fake.box.blocks = [block("file", 1, {
+      title, compactTitle, subtitle, navigable: false, icon: "FileText",
+      render: () => createElement(HoverPreviewHeader, { tokens, icon: "FileText" }),
+    })];
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "file"));
+    expect(flat(byTestId(renderer, "details-header")!.props.style).minHeight).toBe(height);
+    expect(byTestId(renderer, "details-header-title") !== null).toBe(hasTitleNode);
+  });
+
+  it("keeps a single-line file title compact on tablets", async () => {
+    screen.width = 834;
+    fake.box.blocks = [block("file", 1, {
+      compactTitle: true, subtitle: [], navigable: false, icon: "FileText",
+      render: () => createElement(HoverPreviewHeader, { tokens, icon: "FileText" }),
+    })];
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "file"));
+    expect(flat(byTestId(renderer, "details-header")!.props.style).minHeight).toBe(40);
+  });
+
   it("reserves the desktop timeline for work details, aligns the chrome and restores it on close", async () => {
     webDesktop();
     screen.width = 1280;
@@ -680,8 +732,50 @@ describe("form", () => {
     await act(async () => fake.api.open(AGENT, "a"));
     layOut(renderer, "details-floating", 220);
     act(() => byTestId(renderer, "details-handle")!.props.onPress());
-    const height = value(flat(byTestId(renderer, "details-floating")!.props.style).height);
-    expect(screen.height - 12 - Number(height)).toBe(preview ? 112 : 24);
+    const frame = flat(byTestId(renderer, "details-floating-frame")!.props.style);
+    const bottom = Number(frame.bottom);
+    const height = Number(value(flat(byTestId(renderer, "details-floating")!.props.style).height));
+    // The sidebar preview is a popup flush with the sidebar bottom; outside it the floating panel keeps its 12px gap.
+    expect(bottom).toBe(preview ? 0 : 12);
+    expect(screen.height - bottom - height).toBe(preview ? 112 : 24);
+  });
+
+  it.each([360, 640, 798])("aligns the popup to a %i px chat even above a narrower scroller", async (width) => {
+    const keys = webDesktop();
+    heldMotion.enabled = true;
+    heldMotion.holdOpen = true;
+    web.preview = true;
+    web.previewWidth = width;
+    web.pane = { left: 1140, right: 1440, contentRight: 1440 };
+    // A fresh block per width avoids a quiet handover from a previously open preview.
+    const id = `sidebar-slide-${width}`;
+    fake.box.blocks = [block(id, 1)];
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, id));
+    layOut(renderer, "details-floating", 220);
+    const frame = flat(byTestId(renderer, "details-floating-frame")!.props.style);
+    expect(value((frame.transform as { translateY: unknown }[])[0]!.translateY)).toBe(220);
+    expect(heldMotion.pending.some((item) => item.duration === 280)).toBe(true);
+    expect(flat(byTestId(renderer, "details-stage")!.props.style)).toMatchObject({ left: 1440 - width, width });
+    const panelWidth = Math.min(width - 32, 760);
+    expect(flat(byTestId(renderer, "details-floating-frame")!.props.style)).toMatchObject({ width: panelWidth, left: (width - panelWidth) / 2 });
+    // The sidebar popup dims the whole sidebar surface, padding included, and sits on its bottom edge.
+    expect(flat(byTestId(renderer, "details-outside")!.props.style)).toMatchObject({ left: -12, top: 0, width: width + 28, height: screen.height });
+    expect(flat(byTestId(renderer, "details-floating-scrim")!.props.style).backgroundColor).toBe("rgba(0, 0, 0, 0.2)");
+    expect(flat(byTestId(renderer, "details-floating-frame")!.props.style)).toMatchObject({ bottom: 0 });
+    expect(keys.press("Backspace").defaultPrevented).toBe(true);
+  });
+
+  it("closes the sidebar popup from its outside catcher", async () => {
+    webDesktop();
+    web.preview = true;
+    web.pane = { left: 1080, right: 1440, contentRight: 1440 };
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "a"));
+    layOut(renderer, "details-floating", 220);
+    expect(byTestId(renderer, "details-floating-scrim")).not.toBeNull();
+    act(() => byTestId(renderer, "details-outside")!.props.onPress());
+    expect(fake.api.close).toHaveBeenCalledWith(AGENT);
   });
 
   it.each([420, 460])("uses the release position after a move to %i and accepts the next click before timers run", async (lastY) => {
@@ -933,6 +1027,36 @@ describe("form", () => {
     } finally {
       nativeViewport.current = null;
       nativePane.current = null;
+    }
+  });
+
+  it.each(["ios", "android"])("bounds the embedded chat overlay to the board sheet on %s", async (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    screen.width = 704;
+    screen.height = 758;
+    nativeViewport.current = { left: 218, width: 470, top: 225 };
+    nativeSheet.current = { left: 210, right: 696, top: 124, bottom: 728 };
+    const context = (VirtualizedList as unknown as { contextType: React.Context<unknown> }).contextType;
+    const list = {
+      getOutermostParentListRef: () => ({
+        getScrollRef: () => ({ measureInWindow: (done: (x: number, y: number, width: number, height: number) => void) => done(218, 225, 470, 400) }),
+      }),
+    };
+    try {
+      const renderer = render(createElement(context.Provider, { value: os === "android" ? list : null }, slot()));
+      await act(async () => fake.api.open(AGENT, "a"));
+      const stage = () => flat(byTestId(renderer, "details-stage")!.props.style);
+      const frame = () => flat(byTestId(renderer, "details-floating-frame")!.props.style);
+      expect(stage()).toMatchObject({ left: 202, width: 502, top: 124, height: 608 });
+      expect(frame()).toMatchObject({ left: 8, width: 486, bottom: 4 });
+      nativeSheet.current = { left: 8, right: 696, top: 100, bottom: 744 };
+      nativeViewport.current = { left: 16, width: 672, top: 201 };
+      await act(async () => byTestId(renderer, "details-pane-probe")!.props.onLayout());
+      expect(stage()).toMatchObject({ left: 0, width: 704, top: 100, height: 648 });
+      expect(frame()).toMatchObject({ left: 8, width: 688, bottom: 4 });
+    } finally {
+      nativeSheet.current = null;
+      nativeViewport.current = null;
     }
   });
 
@@ -1510,12 +1634,12 @@ describe("Android bottom inset", () => {
       byTestId(renderer, "details-inset-probe")!.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 844 } } });
     });
     const drawer = byTestId(renderer, "details-drawer")!;
-    // The handle's strip is 24 tall too; the pad is the only other one.
-    // The host sheet's handle: a 30 × 4 bar in a 24 strip, without a border around the drawer.
-    expect(flat(byTestId(renderer, "details-handle-zone")!.props.style)).toMatchObject({ height: 24 });
+    // The handle's strip is 16 tall; the Android fallback bottom pad is 24.
+    expect(flat(byTestId(renderer, "details-handle-zone")!.props.style)).toMatchObject({ height: 16 });
     expect(flat(byTestId(renderer, "details-handle")!.findAll((node) => (node.type as unknown) === "View")[0]!.props.style)).toMatchObject({ width: 30, height: 4, borderRadius: 2 });
     expect(flat(drawer.props.style).borderWidth).toBe(0);
     const pad = drawer.findAll((node) => (node.type as unknown) === "View" && flat(node.props.style).height === 24 && node.props.testID !== "details-handle-zone");
+
     expect(pad.length).toBe(1);
   });
 });
@@ -1775,6 +1899,21 @@ describe("closing", () => {
     keys.press("c", { metaKey: true });
     await act(async () => {});
     expect(clipboard.copyText).toHaveBeenCalledWith("text of b");
+  });
+
+  it("limits the desktop floating scrim and its dismiss target to the conversation", async () => {
+    webDesktop();
+    web.pane = { left: 240, right: 1000, contentRight: 1000 };
+    const renderer = render(slot());
+    await act(async () => fake.api.open(AGENT, "a"));
+    layOut(renderer, "details-floating", 220);
+    const outside = byTestId(renderer, "details-outside")!;
+    expect(flat(byTestId(renderer, "details-stage")!.props.style)).toMatchObject({ left: 240, width: 760 });
+    expect(flat(outside.props.style).top).toBe(100);
+    expect(flat(byTestId(renderer, "details-floating-scrim")!.props.style).backgroundColor).toBe("rgba(0, 0, 0, 0.2)");
+    expect(byTestId(renderer, "details-layer")!.props.pointerEvents).toBe("box-none");
+    act(() => outside.props.onPress());
+    expect(fake.api.close).toHaveBeenCalledWith(AGENT);
   });
 
   it("catches the pointer on the phone-width web drawer's scrim", () => {
@@ -2063,6 +2202,10 @@ describe("content gestures in the drawer", () => {
     act(() => page.send!({ type: "bp-page-top", top: false }));
     expect(pull(panel, 40)).toBe(false);
     expect(pull(panel, 120, 1100)).toBe(false);
+    act(() => page.send!({ type: "bp-page-more", more: true }));
+    expect(byTestId(renderer, "details-bottom-fade")!.props.pointerEvents).toBe("none");
+    act(() => page.send!({ type: "bp-page-more", more: false }));
+    expect(byTestId(renderer, "details-bottom-fade")).toBeNull();
     act(() => page.send!({ type: "bp-page-top", top: true }));
     expect(pull(panel, 40)).toBe(true);
   });
@@ -2220,6 +2363,16 @@ describe("a phone body at its top", () => {
     });
     return { renderer, body, panel: byTestId(renderer, "details-body")!.props as Handlers };
   }
+
+  it.each(["ios", "android"])("only fades the %s drawer while content remains below", (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    const { renderer, body } = fresh(`fade-${os}`);
+    expect(byTestId(renderer, "details-bottom-fade")!.props.pointerEvents).toBe("none");
+    act(() => { body().onScroll!({ nativeEvent: { contentOffset: { y: 600 }, layoutMeasurement: { height: 300 }, contentSize: { height: 900 } } }); });
+    expect(byTestId(renderer, "details-bottom-fade")).toBeNull();
+    act(() => { body().onContentSizeChange!(390, 1000); });
+    expect(byTestId(renderer, "details-bottom-fade")).not.toBeNull();
+  });
 
   it.each(["ios", "android"])("on %s moves the drawer for a pull down without any scroll event", (os) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
@@ -2531,20 +2684,20 @@ describe("a pinch in the phone drawer", () => {
   function ZoomProbe() {
     const zoom = useContext(TextZoomContext);
     React.useEffect(() => { zoomMounts += 1; }, []);
-    zooms.push(zoom);
-    return createElement("Text", { testID: "zoom-probe" }, String(zoom));
+    zooms.push(typeof zoom === "number" ? zoom : { scale: zoom.scale });
+    return createElement("Text", { testID: "zoom-probe" }, String(useZoomedTokens(tokens).typography.content.size));
   }
   const zoomed = () => createElement(HoverPreviewBody, null, createElement(ZoomProbe));
   it.each([
-    { os: "ios", width: 390, height: 844, tablet: false },
-    { os: "ios", width: 844, height: 390, tablet: false },
-    { os: "ios", width: 834, height: 1194, tablet: true },
-    { os: "ios", width: 1194, height: 834, tablet: true },
-    { os: "android", width: 390, height: 844, tablet: false },
-    { os: "android", width: 844, height: 390, tablet: false },
-    { os: "android", width: 826, height: 889, tablet: true },
-    { os: "android", width: 1194, height: 834, tablet: true },
-  ])("sizes panel prose and code relative to the timeline on $os at $width×$height", ({ os, width, height, tablet }) => {
+    { os: "ios", width: 390, height: 844 },
+    { os: "ios", width: 844, height: 390 },
+    { os: "ios", width: 834, height: 1194 },
+    { os: "ios", width: 1194, height: 834 },
+    { os: "android", width: 390, height: 844 },
+    { os: "android", width: 844, height: 390 },
+    { os: "android", width: 826, height: 889 },
+    { os: "android", width: 1194, height: 834 },
+  ])("sizes panel prose and code relative to the timeline on $os at $width×$height", ({ os, width, height }) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     screen.width = width;
     screen.height = height;
@@ -2563,18 +2716,17 @@ describe("a pinch in the phone drawer", () => {
     open("relative-prose");
     const shown = () => renderer.root.findAll((node) => typeof node.type === "string" && flat(node.props.style).fontSize !== undefined)
       .map((node) => flat(node.props.style).fontSize);
-    // Both the Markdown body and the command output follow the timeline at tablet reset.
-    const initial = tablet ? 16 : 15;
-    expect(shown().filter((size) => size === initial)).toHaveLength(2);
+    const mono = tokens.typography.mono.size;
+    expect(shown()).toEqual(expect.arrayContaining([16, mono]));
     act(() => renderer.update(element(24)));
-    expect(shown()).toContain(tablet ? 24 : 22);
-    expect(shown()).not.toContain(initial);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 21 }));
-    expect(shown()).toContain(tablet ? 39 : 36);
-    expect(getEnhancerPreferences().detailsFontSize).toBe(21);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 14 }));
-    act(() => renderer.update(element(12)));
-    expect(shown()).toContain(tablet ? 13 : 12);
+    expect(shown()).toEqual(expect.arrayContaining([24, mono]));
+    expect(shown()).not.toContain(16);
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 150 }));
+    expect(shown()).toEqual(expect.arrayContaining([36, Math.round(mono * 1.5)]));
+    act(() => renderer.update(element(20)));
+    expect(shown()).toContain(30);
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 100 }));
+    expect(shown()).toEqual(expect.arrayContaining([20, mono]));
   });
   const fingers = (...ys: number[]) => ({ nativeEvent: { pageX: 100, pageY: ys[0], timestamp: 0, touches: ys.map((pageY) => ({ pageX: 100, pageY })) } });
   /** A drawer whose body is 300 tall from 400 down, over 900 of content scrolled to `offset`. */
@@ -2616,13 +2768,13 @@ describe("a pinch in the phone drawer", () => {
         act(() => byTestId(renderer, "details-zoom-increase")!.props.onPress());
         act(() => { vi.advanceTimersByTime(149); });
       }
-      expect(shown()).toBe("15");
+      expect(shown()).toBe("16");
       expect(zoomMounts).toBe(mounts);
       expect(notified).not.toHaveBeenCalled();
       const words = byTestId(renderer, "details-zoom-badge")!.findAll((node) => typeof node.props.children === "string").map((node) => node.props.children);
-      expect(words).toContain("Text size 20");
+      expect(words).toContain("Text size 170%");
       act(() => { vi.advanceTimersByTime(1); });
-      expect(shown()).toBe("23");
+      expect(shown()).toBe("27");
       expect(zoomMounts).toBe(mounts + 1);
       expect(notified).toHaveBeenCalledTimes(1);
       act(() => byTestId(renderer, "details-zoom-reset")!.props.onPress());
@@ -2644,23 +2796,23 @@ describe("a pinch in the phone drawer", () => {
     // Held still: the fingers moving apart do not scroll the body.
     expect(body().scrollEnabled).toBe(false);
     expect(byTestId(renderer, "details-zoom-badge")).not.toBeNull();
-    // 100 apart to 150: the relative zoom grows by 1.5, from 15 to 23.
+    // 100 apart to 150: the relative zoom grows by 1.5, from 16 to 24.
     act(() => { panel().onTouchMove!(fingers(475, 625)); });
-    expect(shown()).toBe("23");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
+    expect(shown()).toBe("24");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
     // The midpoint, 150 into the body, was half way down the content: still there at 1350.
     act(() => { body().onContentSizeChange!(390, 1350); });
     expect(web.scrolls.at(-1)).toBe(525);
     act(() => { panel().onTouchEnd!(fingers(475)); });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(20);
-    expect(shown()).toBe("23");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(150);
+    expect(shown()).toBe("24");
     expect(body().scrollEnabled).toBe(true);
     const words = byTestId(renderer, "details-zoom-badge")!.findAll((node) => typeof node.props.children === "string").map((node) => node.props.children);
-    expect(words).toEqual(expect.arrayContaining(["Text size 20", "Reset"]));
+    expect(words).toEqual(expect.arrayContaining(["Text size 150%", "Reset"]));
     act(() => { (byTestId(renderer, "details-zoom-reset")!.props.onPress as () => void)(); });
     act(() => { vi.advanceTimersByTime(150); });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
-    expect(shown()).toBe("15");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    expect(shown()).toBe("16");
     expect(byTestId(renderer, "details-zoom-badge")).not.toBeNull();
     expect(byTestId(renderer, "details-zoom-reset")).not.toBeNull();
   });
@@ -2677,16 +2829,16 @@ describe("a pinch in the phone drawer", () => {
     });
     // The badge counts; the text waits.
     const words = () => byTestId(renderer, "details-zoom-badge")!.findAll((node) => typeof node.props.children === "string").map((node) => node.props.children);
-    expect(words()).toContain("Text size 20");
-    expect(shown()).toBe("15");
+    expect(words()).toContain("Text size 150%");
+    expect(shown()).toBe("16");
     act(() => { panel().onTouchEnd!(fingers(475)); });
-    expect(shown()).toBe("23");
+    expect(shown()).toBe("24");
     // 3150 of 9000 under the midpoint: at 13500 that is 4725, 150 into the body.
     act(() => { body().onContentSizeChange!(390, 13500); });
     expect(web.scrolls.at(-1)).toBe(4575);
   });
 
-  it("keeps the saved size within 9 and 26 points", () => {
+  it("keeps the saved size within 60% and 190%", () => {
     const { panel, shown } = drawer("pinch-far");
     act(() => {
       panel().onTouchStart!(fingers(500, 600));
@@ -2699,8 +2851,8 @@ describe("a pinch in the phone drawer", () => {
       panel().onTouchMove!(fingers(545, 555));
       panel().onTouchEnd!(fingers());
     });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(9);
-    expect(shown()).toBe(String(Math.round(16 * 9 / 14)));
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(60);
+    expect(shown()).toBe(String(Math.round(16 * 0.6)));
   });
 
   it("lets go of the drawer's pull once a second finger comes down", () => {
@@ -2727,7 +2879,7 @@ describe("a pinch in the phone drawer", () => {
   });
 
   it("draws the saved size in the drawer and scales web details", async () => {
-    updateEnhancerPreferences({ detailsFontSize: 19 });
+    updateEnhancerPreferences({ detailsZoomPercent: 140 });
     const { panel, shown } = drawer("pinch-saved");
     expect(shown()).toBe("22");
     expect(panel().onTouchStart).toBeDefined();
@@ -2737,9 +2889,9 @@ describe("a pinch in the phone drawer", () => {
     const side = render(slot());
     open("pinch-side");
     await act(async () => {});
-    expect(zooms.at(-1)).toEqual({ scale: 19 / 14 });
-    act(() => updateEnhancerPreferences({ detailsFontSize: 14 }));
-    expect(zooms.at(-1)).toBe(0);
+    expect(zooms.at(-1)).toEqual({ scale: 1.4 });
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 100 }));
+    expect(zooms.at(-1)).toEqual({ scale: 1 });
     expect(byTestId(side, "details-body")!.props.onTouchStart).toBeUndefined();
   });
 
@@ -2753,16 +2905,16 @@ describe("a pinch in the phone drawer", () => {
     await act(async () => {});
     const button = (label: string) => renderer.root.find((node) => typeof node.type === "string" && node.props.accessibilityLabel === label);
     act(() => button("Increase text size").props.onPress());
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
-    expect(zooms.at(-1)).toBe(0);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(110);
+    expect(zooms.at(-1)).toEqual({ scale: 1.1 });
     act(() => fake.api.open(AGENT, "zoom-b"));
-    expect(zooms.at(-1)).toBe(0);
+    expect(zooms.at(-1)).toEqual({ scale: 1.1 });
     act(() => button("Decrease text size").props.onPress());
-    expect(zooms.at(-1)).toEqual({ scale: 13 / 14 });
+    expect(zooms.at(-1)).toEqual({ scale: 1 });
     act(() => button("Increase text size").props.onPress());
     act(() => button("Reset zoom").props.onPress());
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
-    expect(zooms.at(-1)).toEqual({ scale: 13 / 14 });
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    expect(zooms.at(-1)).toEqual({ scale: 1 });
   });
 
   it("leaves a rendered page's pinch to its frame in the phone drawer", () => {
@@ -2787,12 +2939,12 @@ describe("a pinch in the phone drawer", () => {
     page.update({ size: 100, canDecrease: true, canIncrease: true, step, reset, showBadge: vi.fn() });
     keys.press("+");
     expect(step).toHaveBeenCalledWith(1);
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
     keys.press("0");
     expect(reset).toHaveBeenCalledOnce();
     page.detach();
     keys.press("+");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(110);
   });
 
   it("changes and resets desktop text size from the keyboard within its bounds", async () => {
@@ -2802,19 +2954,19 @@ describe("a pinch in the phone drawer", () => {
     open("keyboard-zoom");
     await act(async () => {});
     keys.press("+");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
-    expect(zooms.at(-1)).toBe(0);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(110);
+    expect(zooms.at(-1)).toEqual({ scale: 1.1 });
     keys.press("-");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 26 }));
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 190 }));
     keys.press("+");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(26);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 9 }));
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(190);
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 60 }));
     keys.press("-");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(9);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(60);
     keys.press("0");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
-    expect(zooms.at(-1)).toEqual({ scale: 13 / 14 });
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    expect(zooms.at(-1)).toEqual({ scale: 1 });
   });
 
   it.each([
@@ -2829,7 +2981,7 @@ describe("a pinch in the phone drawer", () => {
     screen.width = width;
     screen.height = height;
     caps.hover = hover;
-    updateEnhancerPreferences({ detailsFontSize: 19 });
+    updateEnhancerPreferences({ detailsZoomPercent: 140 });
     const id = `tablet-pinch-${os}-${form}-${hover}`;
     fake.box.blocks = [block(id, 1, { render: zoomed })];
     const renderer = render(slot());
@@ -2842,7 +2994,7 @@ describe("a pinch in the phone drawer", () => {
       act(() => byTestId(renderer, `details-zoom-${control}`)!.props.onPress());
       act(() => { vi.advanceTimersByTime(150); });
     };
-    expect(shown()).toBe("23");
+    expect(shown()).toBe("22");
     act(() => {
       body().onContentSizeChange(420, 900);
       body().onScroll({ nativeEvent: { contentOffset: { y: 100 }, layoutMeasurement: { height: 300 }, contentSize: { height: 900 } } });
@@ -2851,20 +3003,20 @@ describe("a pinch in the phone drawer", () => {
     expect(body().scrollEnabled).toBe(false);
     expect(byTestId(renderer, "details-zoom-badge")).not.toBeNull();
     act(() => panel().onTouchMove(fingers(490, 610)));
-    expect(shown()).toBe("28");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(19);
+    expect(shown()).toBe("27");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(140);
     act(() => panel().onTouchEnd(fingers()));
     expect(body().scrollEnabled).toBe(true);
-    expect(getEnhancerPreferences().detailsFontSize).toBe(23);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(170);
     press("increase");
-    expect(shown()).toBe("30");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(24);
+    expect(shown()).toBe("29");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(180);
     press("decrease");
-    expect(shown()).toBe("28");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(23);
+    expect(shown()).toBe("27");
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(170);
     press("reset");
     expect(shown()).toBe("16");
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
     expect(byTestId(renderer, "details-zoom-badge")).not.toBeNull();
     press("reset");
     expect(byTestId(renderer, "details-zoom-reset")).not.toBeNull();
@@ -2875,7 +3027,7 @@ describe("a pinch in the phone drawer", () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     screen.width = 390;
     screen.height = 844;
-    updateEnhancerPreferences({ detailsFontSize: 13 });
+    updateEnhancerPreferences({ detailsZoomPercent: 90 });
     const renderBlock = () => createElement(React.Fragment, null,
       createElement(HoverPreviewHeader, { tokens, icon: "FileText" }), zoomed());
     fake.box.blocks = [block("phone-toolbar-zoom", 1, { render: renderBlock })];
@@ -2886,32 +3038,35 @@ describe("a pinch in the phone drawer", () => {
     const button = (label: string) => renderer.root.findAll((node) => typeof node.type === "string" && node.props.accessibilityLabel === label)[0];
     const startLabels = () => byTestId(renderer, "details-toolbar-zoom")!.findAll((node) => typeof node.type === "string"
       && typeof node.props.accessibilityLabel === "string").map((node) => node.props.accessibilityLabel);
-    const size = () => byTestId(renderer, "details-toolbar-zoom")!.findAll((node) => typeof node.props.children === "number")[0]!.props.children;
+    const size = () => byTestId(renderer, "details-toolbar-zoom")!.findAll((node) => typeof node.props.children === "string" && node.props.children.endsWith("%"))[0]!.props.children;
     expect(startLabels()).toEqual(["Decrease text size", "Reset zoom", "Increase text size"]);
-    expect(size()).toBe(13);
+    expect(size()).toBe("90%");
     act(() => button("Increase text size")!.props.onPress());
     // The toolbar counts the step at once and saves it once the presses pause; the badge stays down.
-    expect(size()).toBe(14);
+    expect(size()).toBe("100%");
     expect(byTestId(renderer, "details-zoom-badge")).toBeNull();
     act(() => { vi.advanceTimersByTime(150); });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
     expect(byTestId(renderer, "zoom-probe")!.props.children).toBe("16");
+    act(() => button("Increase text size")!.props.onPress());
+    act(() => { vi.advanceTimersByTime(150); });
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(110);
     act(() => button("Reset zoom")!.props.onPress());
     act(() => { vi.advanceTimersByTime(150); });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(13);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 9 }));
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 60 }));
     expect(button("Decrease text size")!.props.accessibilityState?.disabled ?? button("Decrease text size")!.props.disabled).toBe(true);
-    act(() => updateEnhancerPreferences({ detailsFontSize: 13 }));
+    act(() => updateEnhancerPreferences({ detailsZoomPercent: 90 }));
 
     // A toolbar too narrow for − / size / + and one more button keeps one text size button.
     const layout = (id: string, width: number) => act(() => byTestId(renderer, id)!.props.onLayout({ nativeEvent: { layout: { width, height: 44 } } }));
-    // Line wrap, then the three controls; the copies need at least one 36 button after them; drawer buttons abut.
-    layout("details-toolbar-start", 36 + 3 * 36);
-    layout("details-toolbar-zoom", 3 * 36);
+    // Line wrap, then the three controls (including a 48-wide percentage); the copies need at least one 36 button after them; drawer buttons abut.
+    layout("details-toolbar-start", 36 + 2 * 36 + 48);
+    layout("details-toolbar-zoom", 2 * 36 + 48);
     // The drawer's insets are 7: its icons, not their buttons, sit on the sheet's content line.
-    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 8 + 36);
+    layout("details-toolbar", 2 * 7 + 36 + 2 * 36 + 48 + 8 + 36);
     expect(startLabels()).toEqual(["Decrease text size", "Reset zoom", "Increase text size"]);
-    layout("details-toolbar", 2 * 7 + 36 + 3 * 36 + 8 + 35);
+    layout("details-toolbar", 2 * 7 + 36 + 2 * 36 + 48 + 8 + 35);
     expect(startLabels()).toEqual(["Text size"]);
     // Folded, the measured group is narrower; the choice does not flip back.
     layout("details-toolbar-zoom", 36);
@@ -2921,7 +3076,7 @@ describe("a pinch in the phone drawer", () => {
     expect(byTestId(renderer, "details-zoom-badge")).not.toBeNull();
     act(() => byTestId(renderer, "details-zoom-increase")!.props.onPress());
     act(() => { vi.advanceTimersByTime(150); });
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(100);
   });
 
   it("keeps tablet zoom across a side-to-floating layout change", () => {
@@ -2942,8 +3097,8 @@ describe("a pinch in the phone drawer", () => {
     act(() => renderer.update(slot()));
     act(() => { vi.advanceTimersByTime(150); });
     expect(byTestId(renderer, "details-floating")).not.toBeNull();
-    expect(byTestId(renderer, "zoom-probe")!.props.children).toBe("17");
+    expect(byTestId(renderer, "zoom-probe")!.props.children).toBe("18");
     expect(byTestId(renderer, "details-body")!.props.onTouchStart).toBeDefined();
-    expect(getEnhancerPreferences().detailsFontSize).toBe(14);
+    expect(getEnhancerPreferences().detailsZoomPercent).toBe(110);
   });
 });

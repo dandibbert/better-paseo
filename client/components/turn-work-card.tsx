@@ -14,7 +14,7 @@
  */
 import { timelineActionFill, timelineActionRadius, useTimelineActionVisibility } from "../ui/timeline-actions";
 import { SHEET_EDGE } from "../ui/tokens/sheet";
-import { TOOLBAR_METRICS, ToolbarButton } from "../ui/toolbar-button";
+import { TOOLBAR_METRICS, TOOLBAR_TOOLTIP_MS, ToolbarButton, TooltipBubble } from "../ui/toolbar-button";
 import { timelineCardSurface } from "../ui/timeline-card";
 import React, { createContext, memo, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
@@ -41,8 +41,10 @@ import { isQuestionTool, readUserQuestions, timelineQuestionData } from "../tool
 import { countDiff, countLines } from "../tools/summarize";
 import { FileEditsPreview, ToolCallout } from "./tool-callouts";
 import { useFilePreview } from "../details/file-preview";
-import { blockProseBase, UI_SCALE } from "../ui/tokens/typography";
+import { UI_SCALE } from "../ui/tokens/typography";
 import type { HoverTipContent } from "../ui/hover-tip";
+import { liftStackingRow, placeTooltipNear, type DomBox, type TooltipPlacement } from "../ui/tooltip-placement";
+import { pinTooltipLayer } from "../web";
 import { unselectable } from "./selection";
 import { BlockPlacementContext, DetailsShellContext, type BlockEntry } from "../details/contracts";
 import { StickyStepContext, StickyStripeContext } from "../details/sticky-step";
@@ -60,14 +62,15 @@ import { lineNumberWidth } from "./syntax-highlight";
 import type { LineCount, TurnFooterStore } from "../state/turn-footers";
 import type { TurnWork, WorkFile, WorkStep } from "../state/turn-work";
 import type { WorkVerb } from "../tools/standard-fold";
-import { useWorkFilter, type CallKind, type WorkFilter } from "../state/work-filter-store";
+import { getWorkFilter, setWorkFilter, useWorkFilter, type CallKind, type WorkFilter } from "../state/work-filter-store";
 import { selectionColorProps } from "./text-selection";
 import { codeSurface } from "./host-font-escape";
 
 const STRINGS: Record<SettingsLanguage, {
   work: string; read: string; edited: string; ran: string; files: (count: number) => string;
   someFiles: string; view: string; more: (count: number) => string; fewer: string; edits: (count: number) => string;
-  steps: (count: number) => string; calls: (count: number) => string; thinking: string;
+  steps: (count: number) => string; calls: (count: number) => string;
+  failed: (count: number) => string; viewFailed: (count: number) => string; thinking: string;
   /** The opened card's filter groups (`callKinds`). */
   kinds: Record<WorkFilter, string>;
   /** The status line's verb for a call still running, and for the newest finished one. */
@@ -80,6 +83,8 @@ const STRINGS: Record<SettingsLanguage, {
     edits: (count) => `Edited ${count} ${count === 1 ? "time" : "times"}`,
     steps: (count) => `${count} ${count === 1 ? "step" : "steps"}`, thinking: "Thinking",
     calls: (count) => `${count} ${count === 1 ? "tool call" : "tool calls"}`,
+    failed: (count) => `${count} failed`,
+    viewFailed: (count) => `View ${count} failed ${count === 1 ? "call" : "calls"}`,
     kinds: { all: "All", file: "File I/O", command: "Command", search: "Search", fetch: "Web", mcp: "MCP",
       agent: "Agent", catalog: "Providers & models", question: "Questions", other: "Other", failed: "Failed" },
     doing: { command: "Running command", read: "Reading", edit: "Editing", write: "Writing" },
@@ -92,6 +97,8 @@ const STRINGS: Record<SettingsLanguage, {
     edits: (count) => `编辑了 ${count} 次`,
     steps: (count) => `${count} 步`, thinking: "正在思考",
     calls: (count) => `${count} 次工具调用`,
+    failed: (count) => `${count} 次失败`,
+    viewFailed: (count) => `查看 ${count} 次失败调用`,
     kinds: { all: "全部", file: "文件读写", command: "命令", search: "搜索", fetch: "网页读取", mcp: "MCP",
       agent: "Agent 操作", catalog: "提供商与模型", question: "提问", other: "其他", failed: "失败" },
     doing: { command: "正在运行命令", read: "正在读取", edit: "正在编辑", write: "正在写入" },
@@ -216,21 +223,28 @@ export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, stor
   const { language } = useEnhancerPreferences();
   const text = STRINGS[resolveLanguage(language)] ?? STRINGS.en;
   const registration = useRef<{ id: string; liveKey: string; handle: BlockRegistration } | null>(null);
+  const [pillHovered, setPillHovered] = useState(false);
   // A settled turn names the card, then says how many steps folded into it and how many tools it called.
-  const label = !work.running && work.complete
-    ? `${text.work} \u00b7 ${text.steps(work.steps.length)} \u00b7 ${text.calls(work.toolCalls)}`
-    : work.running && work.steps.length ? `${text.work} \u00b7 ${text.steps(work.steps.length)}` : text.work;
+  const counts = !work.running && work.complete
+    ? work.steps.length
+      ? ` \u00b7 ${text.steps(work.steps.length)} \u00b7 ${text.calls(work.toolCalls)}`
+      : work.toolCalls ? ` \u00b7 ${text.calls(work.toolCalls)}` : ""
+    : work.running && work.steps.length ? ` \u00b7 ${text.steps(work.steps.length)}` : "";
+  const label = text.work + counts;
   const styles = useCardStyles(tokens);
-  const summary = workVerbs(work.steps).map((verb) => text[verb]).join(" · ");
+  const summaryParts = [...workVerbs(work.steps).map((verb) => text[verb]),
+    ...(work.failedCalls > 0 ? [text.failed(work.failedCalls)] : [])];
+  const summary = summaryParts.join(" · ");
+  const panelTitle = summary ? `${label} · ${summary}` : label;
   // The running card redraws with each live update; the turn's first thought rarely changes.
   const intent = useMemo(() => firstLine(work.intent), [work.intent]);
   const entry = useMemo<BlockEntry>(() => ({
     id: `${agentId}:work:${work.key}:steps`, agentId, at, kind: "tool", seq: 0,
-    mounted: true, navigable: false, hasBody: true, title: `${label} · ${summary}`, titleMono: false,
+    mounted: true, navigable: false, hasBody: true, title: panelTitle, titleMono: false,
     subtitle: [], icon: "Hammer", readsImage: false, dismissOnOutside: true, reserveTimeline: true,
     render: () => <WorkDetails agentId={agentId} at={at} workKey={work.key} calls={work.calls} intent={intent} text={text} tokens={tokens} compact={compact} />,
     copies: () => [],
-  }), [agentId, at, compact, intent, label, summary, text, tokens, work.calls, work.key, work.steps]);
+  }), [agentId, at, compact, intent, panelTitle, text, tokens, work.calls, work.key]);
   const phase = useMarkerPhase(agentId, entry.id);
   // A step list open in the details panel stays attached to the card drawn
   // under the next row: it registers before the previous card releases. The
@@ -257,26 +271,52 @@ export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, stor
   // A tap as on any details row (`click-model.ts`): open, or close the current
   // one where the panel leaves the row in reach; the phone drawer stays. The
   // title has no body to expand in place, so a pointer acts as a tap.
+  const filterKey = workFilterKey(agentId, work);
+  const ensureRegistered = () => {
+    if (registration.current) registration.current.handle.update(entry);
+    else registration.current = { id: entry.id, liveKey: work.liveKey, handle: registerBlock(entry) };
+  };
   const toggleSteps = () => {
     const details = readDetails(agentId);
     const action = rowPressAction({ pointer: false, hasBody: true, readsImage: false,
       isCurrent: details.openId === entry.id, form: details.openId ? details.form : null });
     if (action === "close") { detailsApi.close(agentId); return; }
     if (action !== "details") return;
-    if (registration.current) registration.current.handle.update(entry);
-    else registration.current = { id: entry.id, liveKey: work.liveKey, handle: registerBlock(entry) };
+    ensureRegistered();
     detailsApi.open(agentId, entry.id, { independent: true, navigable: false });
   };
+  const openFailedSteps = () => {
+    const details = readDetails(agentId);
+    const isCurrent = details.openId === entry.id;
+    const currentFilter = getWorkFilter(filterKey);
+    if (isCurrent && currentFilter === "failed") {
+      const action = rowPressAction({ pointer: false, hasBody: true, readsImage: false,
+        isCurrent: true, form: details.form });
+      if (action === "close") detailsApi.close(agentId);
+      return;
+    }
+    setWorkFilter(filterKey, "failed");
+    if (!isCurrent) {
+      ensureRegistered();
+      detailsApi.open(agentId, entry.id, { independent: true, navigable: false });
+    }
+  };
+  const showTitleRow = work.steps.length > 0 || work.failedCalls > 0;
   return (
     <View style={flushBottom ? [styles.card, styles.flushBottom] : styles.card}>
-      {work.steps.length ? (
+      {showTitleRow ? (
         <BlockPlacementContext.Provider value={null}>
           {/* Above the file card, which a native pointer's tooltip opens over. */}
           <View style={[timelineCardSurface(tokens), styles.titleLayer]}>
             <DisclosureHeader card expanded={false} onToggle={toggleSteps}
               detailsMarker={{ agentId, id: entry.id, selected: phase === "on" }}
-              tokens={tokens} compact={compact} icon={<RowIcon name="Hammer" />} verb={label} keepVerb
-              hoverTip={work.calls.length ? () => kindTip(work.calls, text, tokens) : undefined} />
+              tokens={tokens} compact={compact} icon={<RowIcon name="Hammer" />} verb={text.work} verbSuffix={counts} keepVerb
+              metaTrail={work.failedCalls > 0 ? (
+                <FailedCallsPill count={work.failedCalls} tooltipLabel={text.failed(work.failedCalls)}
+                  accessibilityLabel={text.viewFailed(work.failedCalls)} onPress={openFailedSteps}
+                  onHoverChange={setPillHovered} tokens={tokens} compact={compact} />
+              ) : undefined}
+              hoverTip={work.calls.length && !pillHovered ? () => kindTip(work.calls, text, tokens) : undefined} />
           </View>
         </BlockPlacementContext.Provider>
       ) : null}
@@ -284,6 +324,73 @@ export const TurnWorkCard = memo(function TurnWorkCard({ agentId, at, work, stor
       {/* Last, and always one line while the turn runs: the card sits above the list's bottom edge, so a
           line that came and went with each command moved the whole conversation up and back down. */}
       {work.running ? <ActivityLine work={work} text={text} tokens={tokens} /> : null}
+    </View>
+  );
+});
+
+const FAILED_PILL_ICON = 12;
+
+function failedBadgeInk(tokens: ExtendedThemeTokens): string {
+  return mix(tokens.danger, tokens.foreground, tokens.isDark ? 0.22 : 0.15);
+}
+
+const FAILED_PILL_TIP_SLOT = 200;
+
+const FailedCallsPill = memo(function FailedCallsPill({ count, tooltipLabel, accessibilityLabel, onPress, onHoverChange, tokens, compact }: {
+  count: number; tooltipLabel: string; accessibilityLabel: string; onPress(): void;
+  onHoverChange(hovered: boolean): void; tokens: ExtendedThemeTokens; compact: boolean;
+}) {
+  const styles = useCardStyles(tokens);
+  const anchorRef = useRef<View>(null);
+  const tipRef = useRef<View>(null);
+  const { hovered, hoverProps } = useHover(Platform.OS === "web" ? anchorRef : undefined);
+  const { hover: canHover, touch } = useInputCapabilities(compact);
+  const [tipOpen, setTipOpen] = useState(false);
+  const [side, setSide] = useState<TooltipPlacement>("above");
+  useEffect(() => {
+    onHoverChange(hovered);
+  }, [hovered, onHoverChange]);
+  useEffect(() => () => onHoverChange(false), [onHoverChange]);
+  useEffect(() => {
+    if (!canHover || !hovered) {
+      setTipOpen(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSide(placeTooltipNear(anchorRef.current, Platform.OS, KIND_TIP_LINE + 10 + space.xs));
+      setTipOpen(true);
+    }, TOOLBAR_TOOLTIP_MS);
+    return () => clearTimeout(timer);
+  }, [canHover, hovered]);
+  useLayoutEffect(() => {
+    if (!tipOpen || Platform.OS !== "web") return;
+    return pinTooltipLayer?.(tipRef.current, anchorRef.current);
+  }, [tipOpen]);
+  useEffect(() => {
+    if (!tipOpen || side !== "below" || Platform.OS !== "web") return;
+    return liftStackingRow(anchorRef.current as unknown as DomBox | null);
+  }, [tipOpen, side]);
+  const slop = touch ? 10 : 4;
+  const ink = failedBadgeInk(tokens);
+  return (
+    <View ref={anchorRef} collapsable={false} style={[styles.failedPillAnchor, tipOpen && styles.failedPillRaised]}>
+      <Pressable testID="work-failed-pill" accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+        hitSlop={{ top: slop, bottom: slop, left: 6, right: 6 }}
+        onPress={(event) => { event.stopPropagation(); setTipOpen(false); onPress(); }}
+        {...(Platform.OS === "web" ? null : hoverProps)}
+        style={({ pressed }) => [styles.failedPill,
+          (hovered || pressed) && { backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, pressed ? (tokens.isDark ? 0.24 : 0.18) : (tokens.isDark ? 0.2 : 0.14)) }]}>
+        <RowIcon name="X" size={FAILED_PILL_ICON} color={ink} />
+        <Text selectable={false} numberOfLines={1} style={styles.failedPillLabel}>{count}</Text>
+      </Pressable>
+      {tipOpen ? (
+        <View ref={tipRef} collapsable={false} pointerEvents="none" aria-hidden testID="work-failed-tip"
+          style={[styles.failedPillTipSlot, side === "above" ? styles.failedPillTipAbove : styles.failedPillTipBelow]}>
+          <TooltipBubble tokens={tokens}>
+            <Text selectable={false} numberOfLines={1} style={styles.failedPillTipText}>{tooltipLabel}</Text>
+          </TooltipBubble>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -455,10 +562,14 @@ const FilterChip = memo(function FilterChip({ label, kind, selected, onPress, to
     : selected ? mix(tokens.v2.surface2, tokens.foreground, pressed ? 0.08 : 0.05)
     : withAlpha(tokens.foreground, pressed ? 0.08 : 0.05);
   return (
-    <Pressable testID={`work-filter:${kind}`} accessibilityRole="tab" accessibilityState={{ selected }} onPress={() => onPress(kind)} {...hoverProps}
-      style={({ pressed }) => [styles.chip, selected && styles.chipSelected,
-        (hovered || pressed) && { backgroundColor: fill(pressed) }]}>
-      <Text selectable={false} style={[styles.chipLabel, !compact && styles.chipLabelDesktop, selected && { color: tokens.foreground }]}>{label}</Text>
+    <Pressable testID={`work-filter:${kind}`} accessibilityRole="tab" accessibilityState={{ selected }} aria-selected={selected} onPress={() => onPress(kind)} {...hoverProps}
+      style={({ pressed }) => [styles.chip, kind === "failed" && styles.chipFailed,
+        selected && (kind === "failed" ? styles.chipFailedSelected : styles.chipSelected),
+        (hovered || pressed) && { backgroundColor: kind === "failed"
+          ? mix(selected ? mix(tokens.v2.surface2, tokens.danger, tokens.isDark ? 0.14 : 0.11) : tokens.surface0, tokens.danger, pressed ? 0.14 : 0.08)
+          : fill(pressed) }]}>
+      <Text selectable={false} style={[styles.chipLabel, !compact && styles.chipLabelDesktop,
+        selected && { color: tokens.foreground }, kind === "failed" && styles.chipFailedLabel]}>{label}</Text>
     </Pressable>
   );
 });
@@ -581,7 +692,7 @@ function WorkSteps({ agentId, at, calls, callKinds: kindList, kinds, filterKey, 
   const [measured, setMeasured] = useState(0);
   const zoom = useContext(TextZoomContext);
   const wrapOn = useContext(PreviewActionsContext)?.wrap?.on;
-  const layoutKey = `${zoom}:${wrapOn}`;
+  const layoutKey = `${typeof zoom === "number" ? zoom : zoom.scale}:${wrapOn}`;
   const [floor, setFloor] = useState({ filter, layoutKey, height: 0 });
   if (floor.layoutKey !== layoutKey) setFloor({ filter, layoutKey, height: 0 });
   else if (floor.filter !== filter) setFloor({ filter, layoutKey, height: measured });
@@ -589,7 +700,7 @@ function WorkSteps({ agentId, at, calls, callKinds: kindList, kinds, filterKey, 
   const outerPathContext = useContext(PathContext);
   const pathContext = usePathContextValue(agentId, outerPathContext.reveal);
   const placement = useMemo(() => ({ agentId, at, kind: "tool" as const }), [agentId, at]);
-  const stripe = withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04);
+  const stripe = tokens.row.stripe;
   let shownIndex = 0;
   return (
     <PathContext.Provider value={pathContext}>
@@ -801,7 +912,7 @@ function FileRow({ agentId, file, shown, absolutePath, count, editsLabel, onOpen
   const styles = useCardStyles(tokens);
   const { hovered: pathHovered, hoverProps: pathHoverProps } = useHover();
   const { hovered: countHovered, hoverProps: countHoverProps } = useHover();
-  const preview = useFilePreview({ tokens, variant: "document", metrics: { bodySize: blockProseBase(tokens.typography) } }, absolutePath);
+  const preview = useFilePreview({ tokens }, absolutePath);
   const changes = onOpen ? () => onOpen(file) : undefined;
   const whole = preview ? () => { if (!preview(absolutePath, changes, changes)) changes?.(); } : changes;
   const path = (
@@ -963,14 +1074,33 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     // from the steps below as the toolbar above is from it.
     filterScroll: { flexGrow: 0, flexShrink: 0 },
     filterEdge: { position: "relative", zIndex: 1 },
-    // 6 points between the pills and the bar's edges.
-    filterBar: { flexDirection: "row", alignItems: "center", gap: space.xs, padding: space.xs + 2 },
+    // 4 points vertically and 6 horizontally between the pills and the bar's edges.
+    filterBar: { flexDirection: "row", alignItems: "center", gap: space.xs, paddingVertical: space.xs, paddingHorizontal: space.xs + 2 },
+
     filterSideInset: { paddingHorizontal: WORK_SIDE_INSET },
+    failedPillAnchor: { position: "relative", flexShrink: 0 },
+    failedPillRaised: { zIndex: 2 },
     // The border comes out of the padding.
+    failedPill: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 3,
+      minHeight: 20, paddingLeft: 6, paddingRight: 7, paddingVertical: 1, borderRadius: 999,
+      borderWidth: StyleSheet.hairlineWidth,
+      backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, tokens.isDark ? 0.14 : 0.1),
+      borderColor: mixBorder(tokens.border, tokens.danger, tokens.isDark ? 0.34 : 0.26) },
+    failedPillLabel: { color: failedBadgeInk(tokens),
+      fontFamily: tokens.fontUi, fontWeight: "500", fontSize: block.meta.size, lineHeight: block.meta.lineHeight + 2,
+      fontVariant: ["tabular-nums"], ...unselectable },
+    failedPillTipSlot: { position: "absolute", right: 0, width: FAILED_PILL_TIP_SLOT, zIndex: 10, alignItems: "flex-end" },
+    failedPillTipAbove: { bottom: "100%", marginBottom: space.xs },
+    failedPillTipBelow: { top: "100%", marginTop: space.xs },
+    failedPillTipText: { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: UI_SCALE.base, lineHeight: KIND_TIP_LINE, ...unselectable },
     chip: { justifyContent: "center", paddingVertical: space.xs - StyleSheet.hairlineWidth,
       paddingHorizontal: space.sm + 2 - StyleSheet.hairlineWidth, borderRadius: 999,
       borderWidth: StyleSheet.hairlineWidth, borderColor: mixBorder(tokens.border, tokens.foreground, tokens.isDark ? 0.08 : 0.05) },
     chipSelected: { backgroundColor: tokens.v2.surface2, borderColor: tokens.v2.surface2 },
+    chipFailed: { borderColor: mixBorder(tokens.border, tokens.danger, tokens.isDark ? 0.28 : 0.2) },
+    chipFailedSelected: { backgroundColor: mix(tokens.v2.surface2, tokens.danger, tokens.isDark ? 0.14 : 0.11),
+      borderColor: mixBorder(tokens.border, tokens.danger, tokens.isDark ? 0.38 : 0.3) },
+    chipFailedLabel: { color: failedBadgeInk(tokens) },
     chipLabel: { color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: block.button.size,
       lineHeight: block.button.lineHeight, fontVariant: ["tabular-nums"] },
     chipLabelDesktop: { fontWeight: "500", fontSize: block.caption.size - 1, lineHeight: block.caption.lineHeight - 2 },

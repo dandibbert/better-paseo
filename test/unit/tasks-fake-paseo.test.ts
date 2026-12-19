@@ -124,6 +124,140 @@ describe("fake PaseoApi", () => {
     await subscription.release();
   });
 
+  it("sends incremental upsert, rename and remove label updates matching the daemon shape", async () => {
+    const fake = createFakePaseo({
+      withLabelsAndIcons: true,
+      workspaces: [makeWorkspace({ id: "ws-1", labels: ["Bug", "ops"] })],
+      labels: [{ name: "Bug", color: "red" }],
+    });
+    const workspaces = fake.paseo.workspaces as unknown as {
+      list(options: { subscribe: {} }): Promise<{ subscription: { subscribe(observer: { snapshot(value: unknown): void; update(value: unknown): void }): () => void; release(): Promise<void> } }>;
+      listLabels(options: { subscribe: {} }): Promise<{ labels: unknown[]; sync: { mode: string; generation: string; headSeq: number }; subscription: {
+        ready: Promise<unknown>;
+        subscribe(observer: { snapshot(value: unknown): void; update(value: unknown): void; error?(error: unknown): void }): () => void;
+        release(): Promise<void>;
+      } }>;
+    };
+    const wsResult = await workspaces.list({ subscribe: {} });
+    const result = await workspaces.listLabels({ subscribe: {} });
+    const snapshots: unknown[] = [];
+    const orderedEvents: string[] = [];
+    const updates: unknown[] = [];
+    const errors: unknown[] = [];
+    wsResult.subscription.subscribe({
+      snapshot: () => {},
+      update: (value) => {
+        const msg = value as { type: string; payload: { workspace?: { labels?: string[] } } };
+        orderedEvents.push(`${msg.type}:${(msg.payload.workspace?.labels ?? []).join(",")}`);
+      },
+    });
+    result.subscription.subscribe({
+      snapshot: (value) => snapshots.push(value),
+      update: (value) => {
+        updates.push(value);
+        const msg = value as { type: string; payload: { kind: string; label?: { name: string }; name?: string } };
+        orderedEvents.push(`${msg.type}:${msg.payload.kind}:${msg.payload.label?.name ?? msg.payload.name}`);
+      },
+      error: (value) => errors.push(value),
+    });
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toBe(await result.subscription.ready);
+    expect(result.sync.mode).toBe("snapshot");
+
+    // Recoloring an existing key preserves its catalog casing ("Bug").
+    fake.upsertLabel({ name: "bug", color: "blue" });
+    fake.upsertLabel({ name: "  ops  ", color: "teal" });
+    // Renaming onto another existing key is rejected.
+    expect(() => fake.renameLabel("Bug", { name: "OPS", color: "amber" })).toThrow("label_name_taken");
+    // Rename emits workspace_update before workspace.label.update, and uses the stored previousName ("Bug").
+    fake.renameLabel("BUG", { name: "defect", color: "amber" });
+    // Remove emits workspace_update before workspace.label.update, and uses the stored name ("ops").
+    fake.removeLabel("OPS");
+    expect(updates).toEqual([
+      expect.objectContaining({ type: "workspace.label.update", payload: expect.objectContaining({ kind: "upsert", label: { name: "Bug", color: "blue" }, seq: 1 }) }),
+      expect.objectContaining({ type: "workspace.label.update", payload: expect.objectContaining({ kind: "upsert", label: { name: "ops", color: "teal" }, seq: 2 }) }),
+      expect.objectContaining({ type: "workspace.label.update", payload: expect.objectContaining({ kind: "upsert", label: { name: "defect", color: "amber" }, previousName: "Bug", seq: 3 }) }),
+      expect.objectContaining({ type: "workspace.label.update", payload: expect.objectContaining({ kind: "remove", name: "ops", seq: 4 }) }),
+    ]);
+    expect(orderedEvents).toEqual([
+      "workspace.label.update:upsert:Bug",
+      "workspace.label.update:upsert:ops",
+      "workspace_update:defect,ops",
+      "workspace.label.update:upsert:defect",
+      "workspace_update:defect",
+      "workspace.label.update:remove:ops",
+    ]);
+
+    fake.reconnectOldestLabelSubscription();
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[1]).toMatchObject({ labels: [{ name: "defect", color: "amber" }] });
+
+    fake.failLabelResubscribe("label resubscribe failed");
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("label resubscribe failed");
+    await wsResult.subscription.release();
+    expect(fake.openSubscriptions()).toBe(0);
+  });
+
+  it("enforces daemon label rules in setLabels (normalize, reject empty/duplicate, rewrite workspaces before remove)", async () => {
+    const fake = createFakePaseo({
+      withLabelsAndIcons: true,
+      workspaces: [makeWorkspace({ id: "ws-1", labels: ["Bug", "Ops"] })],
+      labels: [{ name: "Bug", color: "red" }, { name: "Ops", color: "teal" }],
+    });
+    const workspaces = fake.paseo.workspaces as unknown as {
+      list(options: { subscribe: {} }): Promise<{ subscription: { subscribe(observer: { snapshot(value: unknown): void; update(value: unknown): void }): () => void; release(): Promise<void> } }>;
+      listLabels(options: { subscribe: {} }): Promise<{ subscription: { subscribe(observer: { snapshot(value: unknown): void; update(value: unknown): void }): () => void; release(): Promise<void> } }>;
+    };
+    const wsResult = await workspaces.list({ subscribe: {} });
+    const labelResult = await workspaces.listLabels({ subscribe: {} });
+    const events: string[] = [];
+    wsResult.subscription.subscribe({
+      snapshot: () => {},
+      update: (value) => {
+        const msg = value as { type: string; payload: { workspace?: { labels?: string[] } } };
+        events.push(`${msg.type}:${(msg.payload.workspace?.labels ?? []).join(",")}`);
+      },
+    });
+    labelResult.subscription.subscribe({
+      snapshot: () => {},
+      update: (value) => {
+        const msg = value as { type: string; payload: { kind: string; label?: { name: string }; name?: string } };
+        events.push(`${msg.type}:${msg.payload.kind}:${msg.payload.label?.name ?? msg.payload.name}`);
+      },
+    });
+
+    expect(() => fake.setLabels([{ name: "   ", color: "red" }])).toThrow("label_name_empty");
+    expect(() => fake.setLabels([{ name: "Bug", color: "red" }, { name: "bug", color: "blue" }])).toThrow("label_name_taken");
+
+    fake.setLabels([{ name: "  Bug  ", color: "red" }, { name: "New   Tag", color: "blue" }]);
+    expect(events).toEqual([
+      "workspace_update:Bug",
+      "workspace.label.update:remove:Ops",
+      "workspace.label.update:upsert:New Tag",
+    ]);
+
+    await wsResult.subscription.release();
+    await labelResult.subscription.release();
+  });
+
+  it("normalizes and validates initial labels on createFakePaseo", async () => {
+    expect(() => createFakePaseo({ withLabelsAndIcons: true, labels: [{ name: "   ", color: "red" }] })).toThrow("label_name_empty");
+    expect(() => createFakePaseo({ withLabelsAndIcons: true, labels: [{ name: "Bug", color: "red" }, { name: "bug", color: "blue" }] })).toThrow("label_name_taken");
+
+    const fake = createFakePaseo({
+      withLabelsAndIcons: true,
+      labels: [{ name: "  Bug  ", color: "red" }, { name: "Ops   Team", color: "teal" }],
+    });
+    const workspaces = fake.paseo.workspaces as unknown as {
+      listLabels(options?: { subscribe?: {} }): Promise<{ labels: Array<{ name: string; color: string }> }>;
+    };
+    expect((await workspaces.listLabels()).labels).toEqual([
+      { name: "Bug", color: "red" },
+      { name: "Ops Team", color: "teal" },
+    ]);
+  });
+
   it("filters, sorts and pages agents", async () => {
     const fake = createFakePaseo({
       agents: [

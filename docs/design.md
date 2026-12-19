@@ -75,12 +75,12 @@ character of text or the stroke of an icon, not a button's box.
 - The host draws its `Modal` header (title at 24, × at 32); the plugin cannot move it, so only
   what lies under the header follows the content line.
 - The plugin's own drawers take the host sheet's look: top corners 16 (`SHEET_CORNER`), no
-  border, a 30 × 4 `zinc600` handle in a 24 strip (`SHEET_HANDLE`) and a 45% black scrim
+  border, a 30 × 4 `zinc600` handle in a 16 strip (`SHEET_HANDLE`) and a 45% black scrim
   (`SHEET_SCRIM`). The board sheet keeps no scrim so the lanes above stay live.
-- The block details drawer's header is 64 tall with two lines: the title at 14 / 500 over the
-  status and place. Its icon and ‹ › × sit on the content line, as do the toolbar's first and last
-  icons. Use the toolbar's real insets when calculating how many copy actions fit or when folding
-  the size controls.
+- The block details drawer's header is 48 tall when stacked across two lines (38 when it carries
+  only one line): the title at 14 / 500 over the status and place. Its icon and ‹ › × sit on the
+  content line, as do the toolbar's first and last icons. Use the toolbar's real insets when
+  calculating how many copy actions fit or when folding the size controls.
 - In Work details, the filters, intent and step rows start on the content line.
 - A footer (`sheetFooterStyle`) has 12 above its buttons, the content line at its sides and a
   1 pt `surface2` rule on top. Its buttons (`sheetButtonStyle`) are borderless 44 pills: the
@@ -481,6 +481,13 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
 | Compact | 8 | 16 | body − 1 |
 | Terminal | 8 | 16 | mono, body − 2 |
 
+- For ordinary Markdown in conversations, sidebars, drawers, previews, translations
+  and settings, blend 70% of the active theme’s `foreground` with
+  30% of `foregroundMuted` in premultiplied sRGB. Apply this to prose and web inline
+  code in all three variants. Native inline code keeps its configured colour.
+  Use the theme’s `border` for horizontal rules, including message boundaries.
+  Read the resolved colours for built-in, automatic and custom themes. Keep the
+  existing colours for user prompts, links, warnings, reasoning, and tool rows.
 - Headings use weight 600. Bullets use `•`, `◦`, `‣` by level. Quotes have a 2 pt left
   border and muted text, never italic.
 - Markdown links use the `link` colour (light `#2F5FB3`, dark `#7AA7F5`) and weight 600.
@@ -504,7 +511,7 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
   the same resting background in both states, without a persistent selected fill. Keep normal
   hover, press and keyboard focus feedback and the control's accessibility state. Copy retains
   its temporary success icon.
-- Tables: a 1 pt frame, radius 6; the header row on `surface2` with muted weight-500 text;
+- Tables: a 1 pt frame, radius 6; the header row on `surface2` with weight-500 `foreground` text;
   all-numeric columns right-aligned; sideways scroll with the indicator shown only while
   scrolling. The copy control sits at the top left, a 30 pt square with the menu radius (10),
   closed or expanded. On the web it expands under the pointer (a long press on touch) to Copy
@@ -560,9 +567,10 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
 
 - Each breakpoint keeps 16 pt of hysteresis. A pointer click expands a row in place; the panel
   opens from Open in panel or Open details. A tap opens the details, or the viewer for an image.
-- Header 44 pointer, 52 touch: a 28 `surface1` icon tile (radius 7, 16 icon), the title 14/20
-  weight 600, a subtitle with `i / n`, then previous, next and close. Toolbar 36, 44 on touch. The
-  current row in the timeline takes an `accentSoft` fill and a 2 pt accent bar.
+- Header 36 pointer, 40 touch (44 on tablet side, 36 on desktop side, 48 two-line / 38 single-line
+  in the phone drawer): a 20 icon slot (16 icon), the title 14/20 weight 600 (500 in the drawer), a
+  subtitle with `i / n`, then previous, next and close. Toolbar 34 pointer (36 desktop side), 36 on
+  touch. The current row in the timeline takes an `accentSoft` fill and a 2 pt accent bar.
 - Text size: on native a pinch sets an absolute size from 9 to 26 (default 14), and the Text size
   badge, with − / + and Reset, stays 2 s after the fingers lift. The web has no pinch. The toolbar
   carries − / size / + after line wrap, as on the desktop; pressing the size resets it. Where the
@@ -1351,8 +1359,9 @@ A card that waits on a request names the request, then gives its answers.
 - With no card chosen, the sidebar shows stat cells (at least 56, 64 on touch, radius 8, the count
   at xl; needs input with a warning border and count) and the group card: round 28 segments (36 on
   touch) over group rows of 36 (44), radius 6, `surface2` when on.
-- A phone's details sheet has a 40 pt stepper whose chevrons sit on the content line (inset 4 pt
-  for 44 pt targets around 20 pt icons) and an action bar on the content line over a hairline.
+- A phone's details sheet has a 32 pt stepper whose chevrons sit on the content line (inset 7 pt
+  for 36 pt targets around 18 pt icons) and an action bar on the content line over a hairline; the
+  question sheet's task pager shares the same 32 pt row.
 
 ### Host sidebar counts
 

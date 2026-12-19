@@ -30,7 +30,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return { Icon: () => null, ScrollView: (props: React.ComponentProps<typeof rn.ScrollView>) => <rn.ScrollView {...props} />, copyText: vi.fn(), useToast: () => ({ show() {}, error() {} }) };
 });
 vi.mock("../../client/components/markdown/markdown-view", () => ({
-  MarkdownView: () => <PathContext.Consumer>{(paths) => <span data-cwd={paths.cwd} data-paths={paths} />}</PathContext.Consumer>,
+  MarkdownView: (props: { imagePaths?: readonly string[] }) => (
+    <PathContext.Consumer>{(paths) => <span data-cwd={paths.cwd} data-paths={paths} data-image-paths={props.imagePaths} />}</PathContext.Consumer>
+  ),
 }));
 import { PathContext } from "../../client/ui/path-text";
 
@@ -48,6 +50,7 @@ import { asExitPlan } from "./helpers/plan-request";
 import { MarkdownView } from "../../client/components/markdown/markdown-view";
 import { SelectionTranslationScope } from "../../client/translation/ui";
 import { InlineTranslation } from "../../client/translation/inline";
+import { publishTranslationSettings, resetTranslationSettingsStoreForTests } from "../../client/translation/settings-store";
 import { TasksTypography, TasksTypographyScale, HOST_FONT } from "../../client/tasks/typography";
 import { variantMetrics } from "../../client/components/markdown/render/styles";
 import { measureHostTree } from "./helpers/yoga-host-layout";
@@ -69,6 +72,8 @@ afterEach(async () => {
   await act(async () => renderer?.unmount());
   renderer = undefined;
   motion.reduced = false;
+  resetTranslationSettingsStoreForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -114,16 +119,22 @@ describe("details columns", () => {
     const view = (id: string, text: string, remote = false) => <TaskDetailCards {...base} tabs touch={touch}
       card={{ ...base.card, id, provider: "codex", host: { id: "test", label: "test", online: true, local: !remote } }}
       firstPrompt={message(first)} humanMessage={message("Follow-up")} lastMessage={message(text)} />;
-    const paths = (section = "detail-message") => host(renderer!.root, section).findByType("span").props["data-paths"];
+    const span = (section = "detail-message") => host(renderer!.root, section).findByType("span");
+    const paths = (section = "detail-message") => span(section).props["data-paths"];
+    const imagePaths = (section = "detail-message") => span(section).props["data-image-paths"];
     await act(async () => { renderer = TestRenderer.create(view("one", first + "\n\n" + second)); });
     expect(paths()).toMatchObject({ agentId: "one", imageBatch: ["/tmp/first shot.png", "/tmp/second.png"] });
+    expect(imagePaths()).toEqual(["/tmp/first shot.png", "/tmp/second.png"]);
+    expect(imagePaths("detail-prompt")).toEqual(["/tmp/first shot.png"]);
     expect(paths("detail-prompt").agentId).toBeUndefined();
     await act(async () => renderer!.update(view("two", second + "\n\n" + first)));
     expect(paths()).toMatchObject({ agentId: "two", imageBatch: ["/tmp/second.png", "/tmp/first shot.png"] });
+    expect(imagePaths()).toEqual(["/tmp/second.png", "/tmp/first shot.png"]);
     await act(async () => renderer!.update(view("two", first, true)));
-    expect(paths().foreign).toBe(true);
-    expect(paths().agentId).toBeUndefined();
+    expect(paths()).toMatchObject({ foreign: true, remoteHostId: "test", agentId: "two", imageBatch: ["/tmp/first shot.png"] });
+    expect(imagePaths()).toEqual(["/tmp/first shot.png"]);
   });
+
 
   it.each([{ tabs: true, columns: false }, { tabs: false, columns: true }, { tabs: false, columns: false }])("shows and updates the plan in details ($tabs, $columns)", async (layout) => {
     const todo = { completed: 1, total: 2, items: [{ text: "First step", completed: true }, { text: "A long second step", status: "in_progress" }] };
@@ -574,6 +585,53 @@ describe("details columns", () => {
     expect(root.findAllByProps({ testID: "detail-chat-open" })).toHaveLength(0);
   });
 
+  it.each([false, true])("keeps the opening sidebar at the message end until the reader scrolls (scrollHeader=%s)", async (scrollHeader) => {
+    vi.useFakeTimers();
+    const settle = () => vi.advanceTimersByTime(600);
+    const scrollToEnd = vi.fn();
+    const view = (id: string, loading = false) => (
+      <TaskDetailCards key={id} {...props(false)} tabs columns={false} startAtMessageEnd scrollHeader={scrollHeader}
+        lastMessage={{ prompt: loading ? { state: "loading" } : { state: "ready", text: "Reply" }, load() {} }} />
+    );
+    await act(async () => {
+      renderer = TestRenderer.create(view("a", true), {
+        createNodeMock: (element) => element.type === "ScrollView" ? { scrollToEnd } : null,
+      });
+    });
+    const body = () => host(renderer!.root, scrollHeader ? "detail-tab-short-scroll" : "detail-tab-messages-scroll");
+    const resize = (height: number) => body().props.onContentSizeChange(300, height);
+    const layout = () => body().props.onLayout({ nativeEvent: { layout: { height: 400 } } });
+    await act(async () => { layout(); resize(150); settle(); });
+    expect(scrollToEnd).not.toHaveBeenCalled();
+    await act(async () => renderer!.update(view("a")));
+    await act(async () => { resize(900); });
+    expect(scrollToEnd).toHaveBeenCalledWith({ animated: false });
+    await act(async () => body().props.onScroll({ nativeEvent: { contentOffset: { y: 500 }, contentSize: { height: 956 } } }));
+    // Folding the first prompt clamps the offset before the reply finishes growing.
+    await act(async () => body().props.onScroll({ nativeEvent: { contentOffset: { y: 450 }, contentSize: { height: 850 } } }));
+    await act(async () => { vi.advanceTimersByTime(200); resize(956); });
+    expect(scrollToEnd).toHaveBeenCalledTimes(2);
+    scrollToEnd.mockClear();
+    await act(async () => body().props.onScroll({ nativeEvent: { contentOffset: { y: 120 } } }));
+    await act(async () => { resize(1100); settle(); });
+    expect(scrollToEnd).not.toHaveBeenCalled();
+    await act(async () => renderer!.update(view("b")));
+    await act(async () => { resize(800); layout(); settle(); resize(900); });
+    expect(scrollToEnd).toHaveBeenCalledTimes(1);
+    await act(async () => renderer!.update(view("c")));
+    await act(async () => { layout(); resize(200); settle(); });
+    expect(scrollToEnd).toHaveBeenCalledTimes(1);
+    await act(async () => renderer!.update(view("d", true)));
+    await act(async () => {
+      layout();
+      resize(800);
+      body().props.onScroll({ nativeEvent: { contentOffset: { y: 100 } } });
+    });
+    await act(async () => renderer!.update(view("d")));
+    await act(async () => { resize(1200); settle(); });
+    expect(scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the shared header and actions outside independently mounted tab scrollers", async () => {
     await act(async () => { renderer = TestRenderer.create(<TaskDetailCards {...props(true)} columns={false} tabs />); });
     const root = renderer!.root;
@@ -816,7 +874,7 @@ describe("detail message typography", () => {
           expect(root.findAllByProps({ testID: `${id}-fade` })).toHaveLength(0);
           continue;
         }
-        expect(texts(host(root, `${id}-more`))).toEqual(["Show all · 14 lines"]);
+        expect(texts(host(root, `${id}-more`))).toEqual(["Show all"]);
         expect(body.props.style.maxHeight).toBe(10 * line);
         await toggle();
         expect(body.props.style).toBeNull();
@@ -967,5 +1025,29 @@ describe("detail message times", () => {
       await act(async () => renderer!.unmount());
     }
     renderer = undefined;
+  });
+
+  it("toggles plan section translation action state cleanly when translation flips off and on", async () => {
+    publishTranslationSettings({ enabled: false }, "plan-off");
+    const detailProps: TaskDetailCardsProps = {
+      ...props(false),
+      columns: false,
+      translationAgentId: "agent-plan-1",
+      todo: {
+        source: "plan",
+        total: 1,
+        completed: 0,
+        items: [{ id: "1", text: "Check plan translation", status: "pending" }],
+      },
+    };
+    await act(async () => { renderer = TestRenderer.create(<TaskDetailCards {...detailProps} />); });
+    const plan = () => host(renderer!.root, "detail-plan");
+    const planHeading = () => plan().find((node) => typeof node.type === "string" && typeof node.props.accessibilityState?.expanded === "boolean");
+    expect(plan().findAll((node) => typeof node.type === "string" && node.props.testID === "detail-plan-translate")).toHaveLength(0);
+    expect(planHeading().props.children.at(-1)).toBeNull();
+
+    await act(async () => { publishTranslationSettings({ enabled: true }, "plan-on"); });
+    expect(plan().findAll((node) => typeof node.type === "string" && node.props.testID === "detail-plan-translate")).toHaveLength(1);
+    expect(planHeading().props.children.at(-1)).not.toBeNull();
   });
 });

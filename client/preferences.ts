@@ -7,7 +7,7 @@ import {
   CODE_FONT_SIZE_MIN,
   clampBlockFontSize,
   clampCodeFontSize,
-  DETAILS_FONT_SIZE_DEFAULT,
+  DETAILS_ZOOM_DEFAULT,
   HOVER_DELAY_DEFAULT,
   HOVER_DELAY_MAX,
   HOVER_DELAY_MIN,
@@ -86,6 +86,7 @@ export type RowLabelStylePreference = "icon" | "label" | "both";
 export type FooterMetricPreference = "off" | "tps" | "ttft" | "apiTurns" | "toolCalls" | "cost" | "outputTokens";
 
 export interface EnhancerPreferences {
+  performanceLog: boolean;
   autoUpdateCheck: boolean;
   accent: AccentPreset;
   uiFont: UiFontPreference;
@@ -116,11 +117,8 @@ export interface EnhancerPreferences {
   hoverDelaySeconds: number;
   /** Whether a preview panel opens with its lines wrapped; its toolbar button flips it for that panel. */
   previewWrap: boolean;
-  /**
-   * Independent native details text size, set in settings, by a body pinch,
-   * or by the size badge. Does not change the timeline's typography.
-   */
-  detailsFontSize: number;
+  /** Percentage of the timeline body and code sizes, applied only inside details. */
+  detailsZoomPercent: number;
   /**
    * Tap a row to open its details in a drawer or panel (https://github.com/RoundRedDot/better-paseo/blob/f2ab453297c4ccb88a08e2129af0cb3528c4e628/docs/prototypes/block-details-sheet.md).
    * On by default; off brings back the long-press preview and tap-to-expand.
@@ -230,6 +228,7 @@ function readKey(store: PreferenceStorage | undefined, key: string, previous: st
 }
 
 export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
+  performanceLog: false,
   autoUpdateCheck: true,
   accent: "host",
   uiFont: "host",
@@ -244,7 +243,7 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   hoverPreview: true,
   hoverDelaySeconds: HOVER_DELAY_DEFAULT,
   previewWrap: true,
-  detailsFontSize: DETAILS_FONT_SIZE_DEFAULT,
+  detailsZoomPercent: DETAILS_ZOOM_DEFAULT,
   blockDetails: true,
   previewLineNumbers: true,
   chatEnabled: true,

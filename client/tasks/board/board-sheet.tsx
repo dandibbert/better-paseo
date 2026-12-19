@@ -1,4 +1,5 @@
-import { SHEET_CORNER, SHEET_HANDLE, SHEET_SURFACE_INSET, TABLET_SHEET, panelShadow } from "../../ui/tokens/sheet";
+import { SidebarFileBleed } from "../../details/file-preview";
+import { FLOATING_SCRIM, SHEET_CORNER, SHEET_HANDLE, SHEET_SURFACE_INSET, TABLET_SHEET, panelShadow } from "../../ui/tokens/sheet";
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Animated, PanResponder, Platform, Pressable, View, type GestureResponderEvent } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -14,7 +15,7 @@ const HANDLE = SHEET_HANDLE.strip;
 /**
  * The details of a board too narrow to float them beside its lanes
  * (`https://github.com/RoundRedDot/better-paseo/blob/f2ab453297c4ccb88a08e2129af0cb3528c4e628/docs/prototypes/task-board-pad.md`): a sheet over the lanes' lower part,
- * not modal and without a scrim, so the lanes above it still scroll and take
+ * non-modal even when dimmed, so the lanes above it still scroll and take
  * a click. Half height leaves the lanes' top in view; full leaves a strip.
  * Only the handle drags it (the content scrolls); a tap on the handle
  * switches the two heights, a drag down from half closes it.
@@ -58,6 +59,8 @@ export const BoardSheet = forwardRef<BoardSheetHandle, {
   onClose(): void;
   theme: PluginTheme;
   labels: { grow: string; shrink: string };
+  /** Distance from the board root's top to the lanes area, keeping the sheet clip below the toolbar while the scrim covers the whole pane. */
+  clipTop?: number;
   children: React.ReactNode;
 }>(function BoardSheet(props, ref) {
   const reduced = useReducedMotion();
@@ -365,6 +368,7 @@ export const BoardSheet = forwardRef<BoardSheetHandle, {
   const touch = native();
   const tokens = touch ? taskTokens(props.theme) : null;
   const panelColor = tokens?.card.background ?? boardPalette(props.theme).panel;
+  const side = Platform.OS === "web" ? 12 : SHEET_SURFACE_INSET;
   const pad = 4;
   const frame = useMemo<SheetFrame>(() => ({ hidden, foot, panel: panelColor, pad }), [hidden, foot, panelColor]);
   const shadowHeight = Math.max(1, full - hidden);
@@ -424,17 +428,48 @@ export const BoardSheet = forwardRef<BoardSheetHandle, {
             />
           </Pressable>
         </View>
-        <View testID="board-sheet-content" style={{ flex: 1, minHeight: 0, paddingHorizontal: Platform.OS === "web" ? 12 : SHEET_SURFACE_INSET, paddingBottom: pad }}>
+        <View testID="board-sheet-content" style={{ flex: 1, minHeight: 0, paddingHorizontal: side, paddingBottom: pad }}>
           <SheetMotionContext.Provider value={moving}>
-            <SheetFrameContext.Provider value={frame}>{content.current}</SheetFrameContext.Provider>
+            <SheetFrameContext.Provider value={frame}>
+              <SidebarFileBleed insets={{ left: side, right: side, inPlace: true }}>{content.current}</SidebarFileBleed>
+            </SheetFrameContext.Provider>
           </SheetMotionContext.Provider>
         </View>
       </Animated.View>
     </Animated.View>
   );
-  if (!tokens) return panel;
+  const scrim = (
+    <Animated.View
+      testID="board-sheet-scrim"
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        zIndex: 18,
+        backgroundColor: FLOATING_SCRIM,
+        opacity: Animated.add(shift, slide).interpolate({
+          inputRange: [0, Math.max(1, full * 0.5), Math.max(2, full)],
+          outputRange: [1, 1, 0],
+          extrapolate: "clamp",
+        }),
+      }}
+    />
+  );
+  if (!tokens) {
+    return (
+      <>
+        {scrim}
+        {panel}
+      </>
+    );
+  }
+  const clipTop = props.clipTop ?? 0;
   return (
     <>
+      {scrim}
       {/* Match the exposed height with the same native values that slide the body under the clip. */}
       <Animated.View
         testID="board-sheet-shadow"
@@ -454,10 +489,11 @@ export const BoardSheet = forwardRef<BoardSheetHandle, {
       />
       <View
         testID="board-sheet-clip"
+        nativeID="tasks-board-sheet-clip"
         pointerEvents="box-none"
         style={{
           position: "absolute",
-          top: 0,
+          top: clipTop,
           left: TABLET_SHEET.sideGap,
           right: TABLET_SHEET.sideGap,
           bottom: props.bottomInset,
