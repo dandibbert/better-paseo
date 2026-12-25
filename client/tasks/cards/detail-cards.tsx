@@ -6,11 +6,11 @@ import { createDetailChrome, useDetailChrome, type DetailChrome, type DetailChro
 import { Animated, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions, type GestureResponderEvent, type LayoutChangeEvent, type TextStyle, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as pluginClient from "@getpaseo/plugin/client";
-import { useRpc } from "../../debug/use-rpc";
 import { useCodexProvider } from "../../state/provider-family";
 import { Icon, ScrollView as SheetScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { revealPathRpc } from "../../../shared/file-rpc";
 import { sessionSpendRpc } from "../../../shared/session-spend-rpc";
+import { useRpc } from "../../debug/use-rpc";
+import { useRevealPath } from "../../use-reveal-path";
 import { copyOpenerFallback, fileOpenError } from "../../i18n/file-open-error";
 import { PathContext } from "../../ui/path-text";
 import { pathRootsFor } from "../../paths/format-path";
@@ -324,8 +324,8 @@ export function TaskDetailCards(props: TaskDetailCardsProps) {
   const words = cardStrings(props.language).details;
   // A file link opens in its default app (a folder in Finder) on the daemon's
   // machine, as the chat's do, instead of copying its path.
-  const revealPath = useRpc(revealPathRpc);
   const toast = useToast();
+  const { reveal: revealPath } = useRevealPath(toast, props.card.host);
   // Kept the same across renders: a new one would draw the prose again.
   const reveal = useRef({ revealPath, toast, words, language: props.language, cwd });
   reveal.current = { revealPath, toast, words, language: props.language, cwd };
@@ -961,7 +961,7 @@ function DetailHeader(props: Inner & { hideStatus?: boolean }) {
       glyph={(color, size) => <UnreadIcon size={size} color={color} />}
       look="unread"
       label={cardText.markUnread}
-      busy={unread.pending(card.id)}
+      busy={unread.pending(readKey(card))}
       height={m.button}
       font={m.font}
       tokens={tokens}
@@ -1619,8 +1619,8 @@ function Properties(props: Inner) {
   const input = useInputCapabilities();
   // The folder opens on this plugin's server's machine: not another host's.
   const canOpenFolder = Platform.OS === "web" && !props.touch && !input.touch && !remoteCard(card);
-  const revealPath = useRpc(revealPathRpc);
   const toast = useToast();
+  const { reveal: revealPath } = useRevealPath(toast, card.host);
   const openFolder = async () => {
     try {
       const result = await revealPath({ cwd: location.cwd, path: location.cwd });
@@ -2169,7 +2169,8 @@ function TimelineTextBody(props: Inner & {
   const bridgeExpanded = bridgeHit ? !(bridgeSearchFold.query === query && bridgeSearchFold.closed) : bridgeOpen;
   if (!first) return null;
   const tabletSidebar = props.touch === true && props.tabs === true && Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
-  const font = Math.round(prose.typography.content.size * (tabletSidebar ? 1 : 0.9) * adjustment);
+  const androidPhoneSheet = Platform.OS === "android" && props.sheetEdge;
+  const font = Math.round(prose.typography.content.size * (tabletSidebar || androidPhoneSheet ? 1 : 0.9) * adjustment);
   const line = variantMetrics(preferences.markdownVariant, font, props.touch === true).bodyLineHeight;
   const small = F.sm;
   const prompt = first.prompt;
@@ -2663,7 +2664,7 @@ export function DetailActionBar(props: {
               glyph={(color, size) => <UnreadIcon size={size} color={color} />}
               look="unread"
               label={cardText.markUnread}
-              busy={unread.pending(card.id)}
+              busy={unread.pending(readKey(card))}
               grow={!ownOpen && !parentOpens}
               onPress={() => unread.press(card)}
               testID="detail-bar-unread"
@@ -2682,10 +2683,6 @@ export function DetailActionBar(props: {
               disabled={!!taskOperationIssue(card, "archive")}
             />
           ) : null}
-          {parentOpens ? (
-            pairedOpen && !ownOpen ? null : <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} grow={pairedOpen ? false : undefined} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
-          ) : null}
-          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
           {unarchive ? (() => {
             const block = remoteUnarchiveBlocked(card);
             const tip = block === "archived" ? cardText.details.unarchiveSwitchHost : block === "missing_workspace" ? cardText.details.unarchiveSwitchHostGeneric : undefined;
@@ -2696,12 +2693,17 @@ export function DetailActionBar(props: {
                 label={cardText.details.unarchive}
                 tip={tip}
                 busy={unarchive.pending(card.id, card.host)}
+                grow={!ownOpen && !parentOpens}
                 onPress={() => pressOnHost(card.id, card, unarchive.press)}
                 testID="detail-bar-unarchive"
                 disabled={block !== null || !!taskOperationIssue(card, "unarchive")}
               />
             );
           })() : null}
+          {parentOpens ? (
+            pairedOpen && !ownOpen ? null : <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} grow={pairedOpen ? false : undefined} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
+          ) : null}
+          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
         </>
       )}
       {pairedOpen && props.onClose ? <SheetOpenClose tabHint={tabHint} tokens={tokens} sidebar={props.sidebar} smallTablet={props.smallTablet} openLabel={ownOpen ? openText : cardText.openParent} parent={!ownOpen} onOpen={ownOpen ? open : () => openParentOf(card, onOpen)} closeLabel={props.strings.close} onClose={props.onClose} /> : props.onClose ? <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} icon="X" label={props.strings.close} grow={false} onPress={props.onClose} testID="detail-bar-close" /> : null}
@@ -2733,10 +2735,11 @@ function readable(card: TaskCard, stop: string | null, read: DetailRead | null |
   return !stop && card.readable === true ? read ?? null : null;
 }
 
-/** A done task of our own, not a provider subagent: Mark unread is offered for it. */
+/** A done task of our own (including a local provider subagent): Mark unread is offered for it. */
 function unreadable(card: TaskCard): boolean {
-  return card.lane === "done" && !card.archived && !card.subagent;
+  return card.lane === "done" && !card.archived;
 }
+
 
 type TabHint = { card: TaskCard; text: string };
 

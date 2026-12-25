@@ -112,6 +112,7 @@ export function runtimeEnds(entries: readonly Entry[]): Map<string, number> {
 }
 
 export interface CompletedTurnFooter {
+  provider?: Entry["provider"];
   continuesRuntime?: true;
   telemetry?: TurnTelemetry;
   turnId?: string;
@@ -227,7 +228,7 @@ export function completedTurnFooters(
       ...(messageId ? { messageId } : {}),
       ...(telemetry ? { telemetry } : {}),
       ...(turnMetricModel ? { model: turnMetricModel } : {}),
-      at, text: reply.item.text, completedAt,
+      provider: reply.provider, at, text: reply.item.text, completedAt,
       startedAt: Number.isFinite(duration) && duration >= 0 ? startedAt : null,
       durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
       endsTurn: hostFooterUnderReply(entries, replyIndex, dropped),

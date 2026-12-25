@@ -1,4 +1,5 @@
 import type { ExtendedThemeTokens } from "../../theme-tokens";
+import type { DirectiveMode } from "../lex";
 import type { MarkdownStyles, MarkdownVariant, VariantMetrics } from "./styles";
 import type { NativeFileLinkActions } from "../native-file-links";
 import type { LinkServices } from "../../use-link-card";
@@ -22,10 +23,12 @@ export interface RenderContext {
    * list notifies all of them (see `prose.tsx`). Settled prose goes native.
    */
   plainProse?: boolean;
-  codexDirectives?: boolean;
+  /** Which structured directives this Markdown source may carry. */
+  directives?: DirectiveMode;
   /**
    * An assistant reply, from any provider: the Feishu bridge's markup in it
-   * (an opening turn phase tag, a `feishu-decision` block) is drawn.
+   * (an opening turn phase tag, a `feishu-decision` block) is drawn, and so
+   * is the cross-provider `::browser-complete` marker.
    */
   assistantReply?: boolean;
   literalCodex?: boolean;

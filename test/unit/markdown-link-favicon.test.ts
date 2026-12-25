@@ -19,6 +19,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { PathContext } = await import("../../client/ui/path-text");
+const { inlineWidth } = await import("../../client/components/markdown/render/inline");
 const { MarkdownProse } = await import("../../client/components/markdown/render/prose");
 const { buildStyles, variantMetrics } = await import("../../client/components/markdown/render/styles");
 const { buildThemeTokens } = await import("../../client/components/theme-tokens");
@@ -56,10 +57,21 @@ const favicons = (node: { findAll(test: (node: Found) => boolean): unknown[] }) 
   node.findAll((child) => typeof child.type === "string" && child.props.testID === "inline-favicon");
 
 describe("prose web links", () => {
-  it("marks HTML files and loopback previews without changing their text", async () => {
+  it("decorates only the destination of a linked image", async () => {
+    os.__rnMockOS = "web";
+    const renderer = await render("[![Play](https://cdn.example.com/poster.png)](https://example.com/video.mp4)");
+    expect.soft(favicons(renderer.root)).toHaveLength(1);
+    expect(links(renderer).map(node => node.props.dataSet.bclinkarrow)).toEqual([""]);
+    expect(JSON.stringify(renderer.toJSON())).toContain("Play");
+    const image = renderer.root.findAll(node => typeof node.type === "string" && node.props.testID === "inline-favicon-image");
+    expect(image.map(node => node.props.source.uri)).toEqual(["https://example.com/favicon.ico"]);
+    await act(async () => renderer.unmount());
+  });
+
+  it("marks every markdown link for the arrow without changing their text", async () => {
     os.__rnMockOS = "web";
     const renderer = await render("[查看前后对比](file:///tmp/page.html) · [Better Design 设计稿](http://127.0.0.1:8080/d/demo/) [preview](https://localhost:3000/) [notes](./notes.md) [site](https://example.com/page.html)");
-    expect(links(renderer).map(node => node.props.dataSet.bchtmllink)).toEqual(["", "", "", undefined, undefined]);
+    expect(links(renderer).map(node => node.props.dataSet.bclinkarrow)).toEqual(["", "", "", "", ""]);
     expect(favicons(links(renderer)[1]!)).toHaveLength(0);
     expect(JSON.stringify(renderer.toJSON())).not.toContain("↗");
     await act(async () => renderer.unmount());
@@ -111,7 +123,7 @@ describe("prose web links", () => {
       expect(flat(web!.props.style).fontWeight).toBe("600");
       // The gap to the label is in the favicon's own width (Android drops an inline view's margins).
       const frame = flat((favicons(web!)[0] as Found).props.style);
-      expect(frame.width).toBe(14 + 5);
+      expect(frame.width).toBe(19);
       expect(frame.marginRight).toBeUndefined();
       expect(tokens.link).toBe("#2F5FB3");
       await act(async () => renderer.unmount());
@@ -169,7 +181,7 @@ describe("prose web links", () => {
     const renderer = await render("[docs](https://example.com/docs)");
     const link = links(renderer)[0]!;
     // The link names its pane, so the card asks this pane's daemon.
-    expect(link.props.dataSet).toEqual({ bclink: "", bcdash: "2f5fb3", bclinkhref: "https://example.com/docs", bclinkpane: "pane-test" });
+    expect(link.props.dataSet).toEqual({ bclink: "", bcdash: "2f5fb3", bclinkarrow: "", bclinkhref: "https://example.com/docs", bclinkpane: "pane-test" });
     const label = link.findAll((node) => typeof node.type === "string" && (node.props.dataSet as { bclinklabel?: string } | undefined)?.bclinklabel === "");
     expect(label).toHaveLength(1);
     expect(favicons(label[0]!)).toHaveLength(0);
@@ -231,7 +243,7 @@ describe("prose web links", () => {
   });
 
   it("keeps preview arrows and both theme rules when an older host rewrites its stylesheet", () => {
-    const legacyId = "better-paseo-link-hover";
+    const legacyId = "better-paseo-link-hover-v10";
     const legacy = { id: legacyId, textContent: "" };
     const styles = new Map<string, { id: string; textContent: string }>([[legacyId, legacy]]);
     vi.stubGlobal("document", {
@@ -245,7 +257,10 @@ describe("prose web links", () => {
       legacy.textContent = "[data-bclink] { cursor: pointer; }";
       ensureLinkHoverStyle("#2F5FB3");
       const css = [...styles.values()].map(style => style.textContent).join(" ");
-      expect(css).toContain("[data-bclink][data-bchtmllink]::after");
+      expect(css).toContain("[data-bclink][data-bclinkarrow]::after");
+      expect(css).toContain("viewBox='0 0.4 8 8'");
+      expect(css).toContain("d='M1 7 7 1M1 1H7V7' stroke='black' stroke-width='0.85'");
+      expect(css).toContain("calc(100% - 0.035em) calc(50% - 0.18em) / 0.46em 0.46em");
       expect(css).toContain("[data-bcpathhover] { background-image: linear-gradient(to right, currentColor 0px, currentColor 3px, transparent 3px, transparent 5px); background-size: 5px 0.5px;");
       for (const color of ["#2F5FB3", "#7AA7F5"]) expect(css.split(linkHoverRule(color))).toHaveLength(2);
       expect(styles.size).toBe(2);
@@ -278,7 +293,7 @@ describe("favicon cache", () => {
         await act(async () => image.props.onLoad());
         expect(plates()).toHaveLength(isDark ? 1 : 0);
         if (isDark) expect(flat(plates()[0]!.props.style)).toMatchObject({
-          backgroundColor: "#B4B8BD", borderRadius: 8, position: "absolute", left: -1, top: -1, width: 16, height: 16,
+          backgroundColor: "#B4B8BD", borderRadius: 8, position: "absolute", left: platform === "android" ? 1 : -1, top: -1, width: 16, height: 16,
         });
         expect(flat(image.props.style)).toMatchObject({ width: 14, height: 14, borderRadius: 7, opacity: 1 });
         expect(flat(hostNodes(renderer, "inline-favicon")[0]!.props.style)).toMatchObject({ width: 19, height: 14 });
@@ -286,6 +301,24 @@ describe("favicon cache", () => {
       }
     });
   }
+
+  it("balances Android favicons after a space and directly after prose without moving on load", async () => {
+    os.__rnMockOS = "android";
+    const source = "参考 [文档](https://a.example.org)和[价格](https://b.example.org)";
+    const renderer = await render(source, undefined, { ...context, tokens: { ...tokens, isDark: true } });
+    const styles = (id: string) => hostNodes(renderer, id).map(node => flat(node.props.style));
+    const widths = styles("inline-favicon").map(frame => frame.width);
+    expect(widths).toEqual([19, 23]);
+    expect(styles("inline-favicon-placeholder").map(style => style.left)).toEqual([2, 6]);
+    await act(async () => hostNodes(renderer, "inline-favicon-image").forEach(node => node.props.onLoad()));
+    const images = styles("inline-favicon-image");
+    expect(images.map(style => style.left)).toEqual([2, 6]);
+    expect(styles("favicon-plate").map(style => style.left)).toEqual([1, 5]);
+    expect(styles("inline-favicon").map((frame, i) =>
+      Number(frame.width) - Number(images[i]!.left) - Number(images[i]!.width))).toEqual([3, 3]);
+    expect(inlineWidth(inline(source), 16, 0.5)).toBe(inlineWidth(inline("参考 文档和价格"), 16, 0.5) + 19 + 23);
+    await act(async () => renderer.unmount());
+  });
 
   it("asks a failed host no more: later links show the link placeholder without an image", async () => {
     os.__rnMockOS = "web";
@@ -425,7 +458,7 @@ describe("favicon updates reach only what shows that site", () => {
   it("gives a mailto link no card", async () => {
     os.__rnMockOS = "web";
     const renderer = await render("[mail](mailto:a@example.com)");
-    expect(links(renderer)[0]!.props.dataSet).toEqual({ bclink: "", bcdash: "2f5fb3" });
+    expect(links(renderer)[0]!.props.dataSet).toEqual({ bclink: "", bcdash: "2f5fb3", bclinkarrow: "" });
     await act(async () => renderer.unmount());
   });
 

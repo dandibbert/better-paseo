@@ -39,7 +39,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
-vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : async () => null, usePaseo: () => null, openExternalUrl }));
+// The SDK keeps its RPC callback stable while context and contract are unchanged.
+const emptyRpc = vi.hoisted(() => async () => null);
+vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : emptyRpc, usePaseo: () => null, openExternalUrl }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
@@ -109,6 +111,11 @@ describe("native prose source", () => {
     expect(placed.links[0]).toEqual({ kind: "url", target: "https://linear.app/x/issue/RRD-1" });
     expect(nativeBlockSource(Lexer.lex("- [gh](https://github.com/a)"), (site) => `${site}/favicon.ico`).markdown)
       .toBe("- \u2060![](https://github.com/favicon.ico)\u00a0[**gh**](bc-prose://0)");
+  });
+  it("uses a linked image as a label, keeping only the outer action", () => {
+    const source = nativeProseSource(inline("[**![Play](poster.png)**](https://example.com/video.mp4)"));
+    expect(source.links).toEqual([{ kind: "url", target: "https://example.com/video.mp4" }]);
+    expect(source.markdown).toBe("[**Play**](bc-prose://0)");
   });
   it("bolds a link's label once, even when the label is already bold", () => {
     expect(nativeProseSource(inline("[**docs** and more](https://example.com)")).markdown)

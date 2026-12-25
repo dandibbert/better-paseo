@@ -10,24 +10,37 @@ import type { RenderContext } from "./context";
 import { codeSurface } from "../../host-font-escape";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
 import { inlineText } from "./inline-text";
-import { localPath } from "./local-path";
+import { localDestination, localPath } from "./local-path";
 import { LocalLink, labelled } from "./local-link";
 import { InteractiveLinkSpan } from "./interactive-link";
 import { isWorkspaceFileHref } from "./file-link-target";
 import { ProseSpan } from "../../../ui/prose-text";
 import { useCopy } from "../../../ui/use-copy";
 import { citationLabel, codexPath, type CodexToken } from "../codex";
+import { MentionSpan } from "./mention-span";
+import { openIdPattern } from "../../../../shared/mention-avatar";
 import { mentionLabel, type MentionToken } from "../mention";
+import { useEnhancerPreferences } from "../../../preferences";
+import { resolveLanguage } from "../../../i18n/settings-strings";
 import { normalizeInlineRuns } from "./normalize-inline";
 import { InlineFollowup } from "./codex-cards";
 import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
-import { InlineFavicon, INLINE_FAVICON_GAP } from "../../inline-favicon";
+import { InlineFavicon, inlineFaviconWidth } from "../../inline-favicon";
 
 import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card-model";
 import { dashKey, ensureLinkHoverStyle, linkHoverProps } from "./link-hover";
 
 export { inlineText } from "./inline-text";
+
+/** The inline form harnesses append to prose, drawn like the completion card's label and title. */
+function InlineBrowserComplete({ token, context }: { token: CodexToken; context: RenderContext }) {
+  const { language } = useEnhancerPreferences();
+  const zh = resolveLanguage(language) === "zh";
+  const title = token.attrs.title ?? "";
+  const label = zh ? "浏览器操作已结束" : "Browser operation ended";
+  return <ProseSpan selectable style={{ color: context.tokens.foregroundMuted }}>{title ? `${label} · ${title}` : label}</ProseSpan>;
+}
 
 /**
  * Inline runs as `ProseSpan`s (nested `Text` off iOS). Every node is
@@ -40,6 +53,7 @@ export function renderInline(
   keyPrefix: string,
   /** Inside a heading or `strong`: a code span keeps the bold weight. */
   inBold = false,
+  inLink = false,
 ): React.ReactNode[] {
   const runs = normalizeInlineRuns(tokens);
   if (!runs) return [];
@@ -54,6 +68,10 @@ export function renderInline(
       case "codex": {
         const citation = token as unknown as CodexToken;
         if (context.literalCodex) { out.push(citation.raw); return; }
+        if (citation.kind === "browser") {
+          out.push(<InlineBrowserComplete key={key} token={citation} context={context} />);
+          return;
+        }
         if (citation.kind === "followup") {
           const item = citation.items?.[0];
           if (item) out.push(<InlineFollowup key={key} item={item} context={context} />);
@@ -75,17 +93,18 @@ export function renderInline(
       case "mention": {
         const label = mentionLabel(token as unknown as MentionToken);
         const spacing = inlineMentionSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
-        out.push(
-          <ProseSpan key={key} selectable style={spacing ? [mentionStyle, spacing] : mentionStyle}>
-            {context.renderText ? context.renderText(label) : label}
-          </ProseSpan>,
-        );
+        const { userId, name } = token as unknown as MentionToken;
+        const style = spacing ? [mentionStyle, spacing] : mentionStyle;
+        const text = context.renderText ? context.renderText(label) : label;
+        out.push(openIdPattern.test(userId)
+          ? <MentionSpan key={key} tokens={context.tokens} openId={userId} style={style} nameColor={styles.paragraph.color} name={context.renderText ? context.renderText(name) : name}>{text}</MentionSpan>
+          : <ProseSpan key={key} selectable style={style}>{text}</ProseSpan>);
         return;
       }
       case "text":
         // A list item's text token wraps its own inline run.
         if (token.tokens && token.tokens.length > 0) {
-          out.push(...renderInline(token.tokens, context, key, inBold));
+          out.push(...renderInline(token.tokens, context, key, inBold, inLink));
         } else {
           out.push(context.renderText ? context.renderText(softBreaks(decodeEntities(token.text))) : softBreaks(decodeEntities(token.text)));
         }
@@ -125,45 +144,45 @@ export function renderInline(
       case "strong":
         out.push(
           <ProseSpan key={key} selectable style={styles.strong}>
-            {renderInline(token.tokens, context, key, true)}
+            {renderInline(token.tokens, context, key, true, inLink)}
           </ProseSpan>,
         );
         return;
       case "em":
         out.push(
           <ProseSpan key={key} selectable style={styles.emphasis}>
-            {renderInline(token.tokens, context, key, inBold)}
+            {renderInline(token.tokens, context, key, inBold, inLink)}
           </ProseSpan>,
         );
         return;
       case "del":
         out.push(
           <ProseSpan key={key} selectable style={styles.strike}>
-            {renderInline(token.tokens, context, key, inBold)}
+            {renderInline(token.tokens, context, key, inBold, inLink)}
           </ProseSpan>,
         );
         return;
       case "link": {
         // A code path in a link's label must not replace its destination on hover.
-        const children = renderInline(token.tokens, { ...context, links: undefined }, key, inBold);
-        const local = localPath(token.href);
+        const children = renderInline(token.tokens, { ...context, links: undefined }, key, inBold, true);
+        const local = localDestination(token.href);
         const spacing = inlineLinkSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
         out.push(
           local !== null || (context.onOpenFileLink && isWorkspaceFileHref(token.href)) ? (
-            <LocalLink key={key} markdownLink path={local ?? token.href} href={token.href} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
+            <LocalLink key={key} markdownLink path={local?.path ?? token.href} anchor={local?.anchor} href={token.href} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
               {children}
             </LocalLink>
           ) : (
-            <WebLink key={key} href={token.href} context={context} spacing={spacing}>{children}</WebLink>
+            <WebLink key={key} href={token.href} before={runs[index - 1]} context={context} spacing={spacing}>{children}</WebLink>
           ),
         );
         return;
       }
       case "image": {
         // Images are not drawn in a chat row; the alt text links to the image.
-        // An image still streaming has no address yet: its alt text alone.
+        // A linked image is the outer link’s label, never a second press target.
         const label = token.text !== "" ? token.text : token.href;
-        if (token.href === INCOMPLETE_IMAGE_PLACEHOLDER) {
+        if (inLink || token.href === INCOMPLETE_IMAGE_PLACEHOLDER) {
           out.push(label);
           return;
         }
@@ -173,13 +192,13 @@ export function renderInline(
         const local = localPath(token.href);
         if (local !== null || (context.onOpenFileLink && isWorkspaceFileHref(token.href))) {
           out.push(
-            <LocalLink key={key} path={local ?? token.href} href={token.href} label={label} context={context}>
+            <LocalLink key={key} markdownLink path={local ?? token.href} href={token.href} label={label} context={context}>
               {label}
             </LocalLink>,
           );
           return;
         }
-        out.push(<WebLink key={key} href={token.href} context={context}>{[label]}</WebLink>);
+        out.push(<WebLink key={key} href={token.href} before={runs[index - 1]} context={context}>{[label]}</WebLink>);
         return;
       }
       default:
@@ -214,6 +233,12 @@ export function linkFaviconSize(bodySize: number): number {
   return Math.max(12, Math.round(bodySize * 0.875));
 }
 
+function faviconInset(before: Token | undefined): number {
+  if (Platform.OS !== "android") return 0;
+  // A word space already separates the attachment from the preceding text.
+  return before && before.type !== "br" && !/\s$/.test(before.raw) ? 6 : 2;
+}
+
 function faviconSite(web: ReturnType<typeof parseWebLink>) {
   return Platform.OS === "ios" || !web || !publicHost(new URL(web.origin).hostname) ? null : web.origin;
 }
@@ -233,8 +258,8 @@ const PRESSED: TextStyle = { opacity: 0.6 };
  * so it keeps the label alone there; its native prose places the favicon
  * itself (`native-prose-source.ts`).
  */
-function WebLink({ href, context, children, spacing }: {
-  href: string; context: RenderContext; children: React.ReactNode[]; spacing?: TextStyle;
+function WebLink({ href, context, children, spacing, before }: {
+  href: string; before?: Token; context: RenderContext; children: React.ReactNode[]; spacing?: TextStyle;
 }) {
   const [pressed, setPressed] = useState(false);
   const { copy } = useCopy();
@@ -245,9 +270,8 @@ function WebLink({ href, context, children, spacing }: {
   // A favicon is asked of a public site only: a link to this machine or the
   // local network (a dev server, a router) is never requested by drawing it.
   const site = faviconSite(web);
-  const localPreview = web && ["127.0.0.1", "localhost", "[::1]"].includes(web.host);
   const favicon = site
-    ? <InlineFavicon key="favicon" site={site} size={linkFaviconSize(context.metrics.bodySize)} tokens={context.tokens} lookup={lookup} />
+    ? <InlineFavicon key="favicon" site={site} inset={faviconInset(before)} size={linkFaviconSize(context.metrics.bodySize)} tokens={context.tokens} lookup={lookup} />
     : null;
   return (
     <InteractiveLinkSpan
@@ -263,7 +287,7 @@ function WebLink({ href, context, children, spacing }: {
         ? { dataSet: {
           ...linkHoverProps.dataSet,
           bcdash: dashKey(context.tokens.link),
-          ...(localPreview && { bchtmllink: "" }),
+          bclinkarrow: "",
           ...(web && context.links && {
             [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
             [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
@@ -312,7 +336,8 @@ export function inlineWidth(tokens: readonly Token[] | undefined, size: number, 
   let longest = 0;
   let current = 0;
   const walk = (runs: readonly Token[]) => {
-    for (const token of normalizeInlineRuns(runs) ?? []) {
+    const normalized = normalizeInlineRuns(runs) ?? [];
+    for (const [index, token] of normalized.entries()) {
       switch (token.type) {
         case "br":
           if (current > longest) longest = current;
@@ -323,7 +348,9 @@ export function inlineWidth(tokens: readonly Token[] | undefined, size: number, 
           else current += textWidth(softBreaks(decodeEntities(token.text)), size, ratio);
           break;
         case "link":
-          if (faviconSite(parseWebLink(token.href))) current += linkFaviconSize(bodySize) + INLINE_FAVICON_GAP;
+          if (faviconSite(parseWebLink(token.href))) {
+            current += inlineFaviconWidth(linkFaviconSize(bodySize), faviconInset(normalized[index - 1]));
+          }
           if (token.tokens) walk(token.tokens);
           break;
         case "codespan":

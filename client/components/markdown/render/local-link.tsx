@@ -1,8 +1,8 @@
 import React, { useContext, type ReactNode } from "react";
 import { Platform, type TextStyle } from "react-native";
-import { useRpc } from "../../../debug/use-rpc";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { isHtmlPath, revealPathRpc } from "../../../../shared/file-rpc";
+import { isHtmlPath } from "../../../../shared/file-rpc";
+import { useRevealPath } from "../../../use-reveal-path";
 import { copyOpenerFallback, fileOpenError } from "../../../i18n/file-open-error";
 import { ProseSpan } from "../../../ui/prose-text";
 import { InteractiveLinkSpan } from "./interactive-link";
@@ -28,6 +28,7 @@ export function LocalLink({
   path,
   href,
   sourceType,
+  anchor,
   label = path,
   context,
   children,
@@ -38,6 +39,7 @@ export function LocalLink({
   /** Original Markdown href, without premature percent-decoding. */
   href?: string;
   sourceType?: "inline-code";
+  anchor?: string;
   label?: string;
   context: RenderContext;
   children: ReactNode;
@@ -55,8 +57,8 @@ export function LocalLink({
   const touchFirst = capabilities.touch && !capabilities.hover;
   const openNative = foreign ? undefined : context.onOpenFileLink;
   const web = Platform.OS === "web";
-  const openPath = useRpc(revealPathRpc);
   const toast = useToast();
+  const { reveal: openPath } = useRevealPath(toast);
   const html = isHtmlPath(absolutePath);
   const htmlLink = !foreign && web && capabilities.hover && html;
   // On older Paseo hosts without HtmlFrame, desktop HTML links keep opening in the default browser.
@@ -80,13 +82,14 @@ export function LocalLink({
         .catch((error: unknown) => toast.error(String(error)));
     };
     // Text, HTML, SVG, and PDF files open in Paseo; large/unreadable desktop HTML falls back to the default browser.
-    if (!preferBrowser && preview?.(absolutePath, copyLabel, htmlLink ? openInBrowser : undefined)) return;
+    if (!preferBrowser && preview?.(absolutePath, copyLabel, htmlLink ? openInBrowser : undefined, { anchor })) return;
     if (htmlLink) {
       openInBrowser();
       return;
     }
     // Another machine's path: the path is what a press copies, as where nothing opens it.
     if (foreign) return void copy(absolutePath, { feedback: "toast", label: "Copy path" });
+    if (anchor && pathContext.openSection) return pathContext.openSection(absolutePath, anchor);
     if (touchFirst) return copyLabel();
     if (!reveal) void copy(absolutePath, { feedback: "toast", label: "Copy path" });
     else reveal(absolutePath, copyLabel);
@@ -104,7 +107,7 @@ export function LocalLink({
       onPress={onPress}
       {...(web ? { dataSet: {
         ...linkHoverProps.dataSet,
-        ...(markdownLink && html && { bchtmllink: "" }),
+        ...(markdownLink && { bclinkarrow: "" }),
         bcdash: dashKey(context.tokens.link),
         ...(context.links && !foreign && fileLinkCardData(absolutePath, pathContext.home, context.links.pane)),
       } } : null)}

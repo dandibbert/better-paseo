@@ -6,12 +6,13 @@ import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "../paseo-types";
 import { TASKS_SETTINGS } from "../../shared/tasks-settings";
 import { subagentReadKey } from "../../shared/subagent-read";
-import { createSubagentReads, createStopMarks, readMarksPath, stopMarksPath, unreadMarksPath } from "./stop-marks";
+import { createStopMarks, createSubagentMarks, readMarksPath, stopMarksPath, unreadMarksPath, type SubagentMarksStore } from "./stop-marks";
 import { withWorkspaceApi, workspaceApi, closeWorkspaceSession, connectHostDaemon, createSubagentWatch, hasHostDaemon, type HostDaemon, type SubagentWatch } from "./provider-subagents";
 import { iconThemeColor } from "./icon-color";
 import { createSessionTokenReader, createSessionTokenWatch, type SessionTokenReader } from "./session-tokens";
 import { createParentOriginWatch, type ParentOriginWatch } from "./parent-origins";
-import { tasksCapabilitiesRpc, tasksChunkRpc, tasksLabelsRpc, tasksParentOriginsRpc, tasksProjectIconsRpc, tasksReadRpc, tasksReadSubagentRpc, tasksReadsRpc, tasksRenameRpc, tasksStopRpc, tasksStoppedRpc, tasksSessionTokensRpc, tasksSessionTokensWatch, tasksSubagentTimelineRpc, tasksSubagentsRpc, tasksUnarchiveRpc, tasksUnreadClearRpc, tasksUnreadRpc, tasksUnreadsRpc } from "../../shared/tasks-rpc";
+import { tasksArchiveSubagentRpc, tasksCapabilitiesRpc, tasksChunkRpc, tasksLabelsRpc, tasksParentOriginsRpc, tasksProjectIconsRpc, tasksReadRpc, tasksReadSubagentRpc, tasksReadsRpc, tasksRenameRpc, tasksStopRpc, tasksStoppedRpc, tasksSessionTokensRpc, tasksSessionTokensWatch, tasksSubagentArchivesRpc, tasksSubagentMarksRpc, tasksSubagentTimelineRpc, tasksSubagentsRpc, tasksSyncRpc, tasksUnarchiveRpc, tasksUnarchiveSubagentRpc, tasksUnreadClearRpc, tasksUnreadRpc, tasksUnreadSubagentRpc, tasksUnreadsRpc } from "../../shared/tasks-rpc";
+
 import { TASKS_CHUNK } from "../tasks-chunk";
 import { registerTitleGeneration } from "./title-generation";
 import { tasksAvailabilityRpc } from "../../shared/task-availability";
@@ -30,6 +31,7 @@ const STOP_TIMEOUT_MS = 10_000;
 const UNARCHIVE_TIMEOUT_MS = 60_000;
 /** The daemon loads an agent from storage before clearing it; one it cannot find gets no answer at all. */
 const READ_TIMEOUT_MS = 10_000;
+const POLL_FIELD_TIMEOUT_MS = 1_500;
 const LABELS_TIMEOUT_MS = 10_000;
 const RENAME_TIMEOUT_MS = 10_000;
 
@@ -394,8 +396,29 @@ export function registerTasksServer(
   tokens: SessionTokenReader = createSessionTokenReader(),
   parentOrigins: ParentOriginWatch = createParentOriginWatch(),
   unreads = createStopMarks(unreadMarksPath()),
-  subagentReads = createSubagentReads(),
+  subagentMarksOrLegacyReads?: SubagentMarksStore | ReturnType<typeof createStopMarks>,
 ): () => void {
+  const isMarksStore = (value: unknown): value is SubagentMarksStore => (
+    typeof value === "object" && value !== null && typeof (value as SubagentMarksStore).snapshot === "function"
+  );
+  const subagentMarks: SubagentMarksStore = isMarksStore(subagentMarksOrLegacyReads)
+    ? subagentMarksOrLegacyReads
+    : subagentMarksOrLegacyReads
+      ? {
+          revision: () => 0,
+          async snapshot() {
+            const list = await subagentMarksOrLegacyReads.list();
+            return { reads: list.map(({ agentId, stoppedAt }) => ({ agentId, readAt: stoppedAt })), unreads: [], archives: [] };
+          },
+          markRead: (key) => subagentMarksOrLegacyReads.mark(key),
+          markReadMany: (keys) => subagentMarksOrLegacyReads.mark([...keys]),
+          markUnread: async () => {},
+          archive: async () => {},
+          unarchive: async () => {},
+        }
+
+      : createSubagentMarks();
+
   const errorDismissals = createErrorDismissals();
   server.handle(tasksErrorDismissalsRpc, async () => ({ entries: await errorDismissals.list() }));
   server.handle(tasksDismissErrorRpc, ({ agentId, error }) => errorDismissals.dismiss(agentId, error));
@@ -505,9 +528,40 @@ export function registerTasksServer(
     }));
     await Promise.all([stops.clear(agent.id), reads.clear(agent.id), unreads.clear(agent.id)]);
   });
-  server.handle(tasksParentOriginsRpc, async ({ since }, context) => {
-    if (disposed || !(await isTasksEnabled()) || !stillEnabledNow()) return { version: "disabled", origins: since === "disabled" ? null : [] };
-    return parentOrigins.read(context?.paseo && await workspaceApi(context.paseo), since);
+  const listAgentReads = async () => (await reads.list()).map(({ stoppedAt, ...mark }) => ({ ...mark, readAt: stoppedAt }));
+  const listAgentUnreads = async () => (await unreads.list()).map(({ agentId, stoppedAt }) => ({ agentId, unreadAt: stoppedAt }));
+  const readOrigins = async (paseo: PaseoApi | undefined, since?: string) => {
+    const disabled = () => ({ version: "disabled", origins: since === "disabled" ? null : [] });
+    if (disposed || !(await isTasksEnabled()) || !stillEnabledNow()) return disabled();
+    const api = paseo && await workspaceApi(paseo);
+    if (!stillEnabledNow()) return disabled();
+    return parentOrigins.read(api, since);
+  };
+  server.handle(tasksParentOriginsRpc, ({ since }, context) => readOrigins(context?.paseo, since));
+  // A slow or failed field keeps its previous value without blocking the other fields.
+  async function pollField<T>(field: string, read: Promise<T>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Task poll timed out")), POLL_FIELD_TIMEOUT_MS);
+      });
+      return await Promise.race([read, timeout]);
+    } catch (error) {
+      console.error("[better-paseo] tasks.sync", field, error);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  server.handle(tasksSyncRpc, async ({ originsSince }, context) => {
+    // Use the persisted snapshot now. Starting the workspace subscription may involve a cold connection.
+    if (context?.paseo) whenTasksEnabled(context.paseo, (api) => parentOrigins.ensure(api));
+    const [reads, unreads, origins] = await Promise.all([
+      pollField("reads", listAgentReads()),
+      pollField("unreads", listAgentUnreads()),
+      pollField("origins", readOrigins(undefined, originsSince)),
+    ]);
+    return { reads, unreads, origins };
   });
   server.handle(tasksStoppedRpc, async () => ({ stops: await stops.list() }));
   server.handle(tasksSessionTokensRpc, async ({ agentId }, context) => {
@@ -540,20 +594,125 @@ export function registerTasksServer(
   server.handle(tasksSubagentTimelineRpc, (input) => readSubagentTimeline(host, input));
   server.handle(tasksChunkRpc, ({ id }) => ({ code: TASKS_CHUNK?.id === id ? TASKS_CHUNK.code : null }));
   server.handle(tasksCapabilitiesRpc, async () => ({ stop: (await resolveCli()) !== null, read: host.available() }));
-  server.handle(tasksReadSubagentRpc, async (input) => {
-    await subagentReads.mark(subagentReadKey(input.parentAgentId, input));
-    return { ok: true, error: null };
+  // Serialize mutually exclusive transitions (read / unread / archive / unarchive) per provider subagent occurrence key.
+  // The lock map stores a settled cleanup promise so rejecting `run` never leaves an unhandled rejection behind.
+  const subagentLocks = new Map<string, Promise<void>>();
+  const withSubagentLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = subagentLocks.get(key) ?? Promise.resolve();
+    const run = previous.then(fn);
+    const cleanup = () => {
+      if (subagentLocks.get(key) === tail) subagentLocks.delete(key);
+    };
+    const tail = run.then(cleanup, cleanup);
+    subagentLocks.set(key, tail);
+    return run;
+  };
+  const subagentMarkError = (error: unknown): { ok: false; error: string } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
   });
+  /**
+   * Check registry when populated: reject running subagents, superseded occurrences,
+   * or occurrences missing once the registry has completed its initial seed.
+   */
+  const subagentOccurrenceIssue = (
+    input: { parentAgentId: string; id: string; updatedAt: string },
+    allowMissing = false,
+  ): string | null => {
+    const known = subagents.registry?.read().subagents?.find(
+      (item) => item.parentAgentId === input.parentAgentId && item.id === input.id,
+    );
+    if (!known) {
+      if (!allowMissing && subagents.parentSeeded?.(input.parentAgentId)) return "Subagent occurrence not found.";
+      return null;
+    }
+    if (known.status === "running") return "Subagent is still running.";
+    if (known.updatedAt !== input.updatedAt) return "Subagent occurrence is stale.";
+    return null;
+  };
+
+  server.handle(tasksReadSubagentRpc, async (input) => {
+    const key = subagentReadKey(input.parentAgentId, input);
+    return withSubagentLock(key, async () => {
+      const issue = subagentOccurrenceIssue(input);
+      if (issue) return { ok: false, error: issue };
+      try {
+        await subagentMarks.markRead(key);
+        return { ok: true, error: null };
+      } catch (error) {
+        return subagentMarkError(error);
+      }
+    });
+  });
+  server.handle(tasksUnreadSubagentRpc, async (input) => {
+    const key = subagentReadKey(input.parentAgentId, input);
+    return withSubagentLock(key, async () => {
+      const issue = subagentOccurrenceIssue(input);
+      if (issue) return { ok: false, error: issue };
+      try {
+        await subagentMarks.markUnread(key);
+        return { ok: true, error: null };
+      } catch (error) {
+        return subagentMarkError(error);
+      }
+    });
+  });
+  server.handle(tasksArchiveSubagentRpc, async (input) => {
+    const key = subagentReadKey(input.parentAgentId, input);
+    return withSubagentLock(key, async () => {
+      const issue = subagentOccurrenceIssue(input);
+      if (issue) return { ok: false, error: issue };
+      try {
+        await subagentMarks.archive(key);
+        return { ok: true, error: null };
+      } catch (error) {
+        return subagentMarkError(error);
+      }
+    });
+  });
+  server.handle(tasksUnarchiveSubagentRpc, async (input) => {
+    const key = subagentReadKey(input.parentAgentId, input);
+    return withSubagentLock(key, async () => {
+      const issue = subagentOccurrenceIssue(input, true);
+      if (issue) return { ok: false, error: issue };
+      try {
+        await subagentMarks.unarchive(key);
+        return { ok: true, error: null };
+      } catch (error) {
+        return subagentMarkError(error);
+      }
+    });
+  });
+  server.handle(tasksSubagentMarksRpc, async () => subagentMarks.snapshot());
+  server.handle(tasksSubagentArchivesRpc, async () => ({
+    archives: (await subagentMarks.snapshot()).archives,
+  }));
   server.handle(tasksReadRpc, async ({ agentIds, failures }) => {
+    const startedRevision = subagentMarks.revision();
     const result = await markRead(host, agentIds);
     if (result.ok) {
       const failureKeys = failures?.map(failure => subagentReadKey(agentIds[0]!, failure));
-      if (failureKeys?.length) await subagentReads.mark(failureKeys);
+      if (failureKeys?.length) {
+        // Acquire per-occurrence locks in deterministic order, then commit all failures in one atomic write.
+        // Preserve any newer manual subagent unread committed after this parent read began.
+        const sortedKeys = [...new Set(failureKeys)].sort();
+        const runLocked = (index: number): Promise<void> => (
+          index >= sortedKeys.length
+            ? subagentMarks.markReadMany(sortedKeys, { preserveUnreadAfterRevision: startedRevision })
+            : withSubagentLock(sortedKeys[index]!, () => runLocked(index + 1))
+        );
+        try {
+          await runLocked(0);
+        } catch (error) {
+          return subagentMarkError(error);
+        }
+      }
       await reads.markMany(agentIds, failureKeys);
       await unreads.clearMany(agentIds);
     }
     return result;
   });
+
   server.handle(tasksUnreadRpc, async ({ agentIds }) => {
     if (!agentIds.every((agentId) => AGENT_ID_PATTERN.test(agentId))) return { ok: false, error: "Invalid agent ID." };
     for (const agentId of agentIds) {
@@ -569,9 +728,21 @@ export function registerTasksServer(
     for (const agentId of agentIds) await unreads.clear(agentId);
     return { ok: true, error: null };
   });
-  server.handle(tasksUnreadsRpc, async () => ({
-    unreads: (await unreads.list()).map(({ agentId, stoppedAt }) => ({ agentId, unreadAt: stoppedAt })),
-  }));
+  server.handle(tasksUnreadsRpc, async (input) => {
+    // Modern clients pass `agentOnly: true` and read provider marks from `tasks.subagent-marks`,
+    // so a slow or hung provider store never stalls regular agent mark reads.
+    if (input?.agentOnly) return { unreads: await listAgentUnreads() };
+    const [agentUnreads, subSnapshot] = await Promise.all([
+      unreads.list(),
+      subagentMarks.snapshot().catch(() => null),
+    ]);
+    return {
+      unreads: [
+        ...agentUnreads.map(({ agentId, stoppedAt }) => ({ agentId, unreadAt: stoppedAt })),
+        ...(subSnapshot?.unreads ?? []),
+      ],
+    };
+  });
   server.handle(tasksLabelsRpc, async () => ({ labels: await readLabels(host) }));
   server.handle(tasksRenameRpc, async ({ agentId, title }, { paseo: embedded }) => {
     const paseo = await workspaceApi(embedded);
@@ -580,9 +751,20 @@ export function registerTasksServer(
     return renameAgent(host, agentId, title);
   });
   server.handle(tasksProjectIconsRpc, async ({ projectIds }) => ({ icons: await readProjectIcons(host, projectIds) }));
-  server.handle(tasksReadsRpc, async () => ({
-    reads: [...await reads.list(), ...await subagentReads.list()].map(({ stoppedAt, ...mark }) => ({ ...mark, readAt: stoppedAt })),
-  }));
+  server.handle(tasksReadsRpc, async (input) => {
+    if (input?.agentOnly) return { reads: await listAgentReads() };
+    const [agentReads, subSnapshot] = await Promise.all([
+      reads.list(),
+      subagentMarks.snapshot().catch(() => null),
+    ]);
+    return {
+      reads: [
+        ...agentReads.map(({ stoppedAt, ...mark }) => ({ ...mark, readAt: stoppedAt })),
+        ...(subSnapshot?.reads ?? []),
+      ],
+    };
+  });
+
   server.handle(tasksStopRpc, async ({ agentIds }, { paseo: embedded }) => {
     const paseo = await workspaceApi(embedded);
     const cli = await resolveCli();

@@ -2,7 +2,7 @@ import { INCOMPLETE_IMAGE_PLACEHOLDER } from "remend";
 import type { Token, Tokens } from "../../../vendor/marked";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
 import { inlineText } from "./inline-text";
-import { localImagePath, localPath } from "./local-path";
+import { localDestination, localImagePath, localPath } from "./local-path";
 import { isWorkspaceFileHref } from "./file-link-target";
 import { lexBlock } from "../lex";
 import { parseWebLink } from "../../../tools/web-link";
@@ -10,7 +10,7 @@ import { publicHost } from "../../../../shared/public-host";
 import { hasMentionInline, mentionLabel, type MentionToken } from "../mention";
 import { normalizeInlineRuns } from "./normalize-inline";
 
-export type ProseLink = { kind: "path" | "file" | "url"; target: string; href?: string; copyLabel?: string };
+export type ProseLink = { kind: "path" | "file" | "url"; target: string; href?: string; copyLabel?: string; anchor?: string };
 export const PROSE_CODE_PATH_PREFIX = "bc-prose://path/";
 export interface NativeProseSource {
   markdown: string;
@@ -95,16 +95,16 @@ function proseWriter(favicon?: FaviconPolicy) {
     const source = favicon?.(host);
     return source ? `\u2060![](${source})\u00a0` : "";
   };
-  const link = (label: string, kind: ProseLink["kind"], target: string, href?: string, copyLabel?: string) => {
-    const index = links.push({ kind, target, ...(href !== undefined ? { href } : {}), ...(copyLabel !== undefined ? { copyLabel } : {}) }) - 1;
+  const link = (label: string, kind: ProseLink["kind"], target: string, href?: string, copyLabel?: string, anchor?: string) => {
+    const index = links.push({ kind, target, ...(href !== undefined ? { href } : {}), ...(copyLabel !== undefined ? { copyLabel } : {}), ...(anchor !== undefined ? { anchor } : {}) }) - 1;
     const prefix = kind === "path" ? PROSE_CODE_PATH_PREFIX : "bc-prose://";
     return `[${label}](${prefix}${index})`;
   };
   // Links are bold (the native link style has no weight): a label is wrapped
   // once, and `bold` drops the markers of a `strong` inside it.
-  const walk = (runs: readonly Token[] = [], bold = false): string => (normalizeInlineRuns(runs) ?? []).map((token): string => {
+  const walk = (runs: readonly Token[] = [], bold = false, inLink = false): string => (normalizeInlineRuns(runs) ?? []).map((token): string => {
     switch (token.type) {
-      case "text": return token.tokens ? walk(token.tokens, bold) : escapeProse(softBreaks(decodeEntities(token.text)));
+      case "text": return token.tokens ? walk(token.tokens, bold, inLink) : escapeProse(softBreaks(decodeEntities(token.text)));
       case "escape": return escapeProse(token.text);
       case "br": return "\n";
       case "html": return escapeProse(token.raw);
@@ -113,19 +113,20 @@ function proseWriter(favicon?: FaviconPolicy) {
         const label = code(token.text);
         return isPathLike(token.text) ? link(bold ? label : `**${label}**`, "path", token.text) : label;
       }
-      case "strong": return bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
-      case "em": return `_${walk(token.tokens, bold)}_`;
-      case "del": return `~~${walk(token.tokens, bold)}~~`;
+      case "strong": return bold ? walk(token.tokens, true, inLink) : `**${walk(token.tokens, true, inLink)}**`;
+      case "em": return `_${walk(token.tokens, bold, inLink)}_`;
+      case "del": return `~~${walk(token.tokens, bold, inLink)}~~`;
       case "link": {
-        const path = localPath(token.href);
-        const isFile = path !== null || isWorkspaceFileHref(token.href);
-        const label = bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
-        if (isFile) return link(label, "file", path ?? token.href, token.href, inlineText(token.tokens));
+        const destination = localDestination(token.href);
+        const content = walk(token.tokens, true, true);
+        const label = bold ? content : `**${content}**`;
+        if (destination) return link(label, "file", destination.path, token.href, inlineText(token.tokens), destination.anchor);
+        if (isWorkspaceFileHref(token.href)) return link(label, "file", token.href, token.href, inlineText(token.tokens));
         return lead(token.href) + link(label, "url", token.href);
       }
       case "image": {
         const label = escapeProse(token.text || token.href);
-        if (token.href === INCOMPLETE_IMAGE_PLACEHOLDER) return label;
+        if (inLink || token.href === INCOMPLETE_IMAGE_PLACEHOLDER) return label;
         const path = localPath(token.href);
         const isFile = path !== null || isWorkspaceFileHref(token.href);
         return link(bold ? label : `**${label}**`, isFile ? "file" : "url", path ?? token.href, isFile ? token.href : undefined, isFile ? token.text || token.href : undefined);

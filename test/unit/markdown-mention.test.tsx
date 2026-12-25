@@ -6,14 +6,27 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   copyText: vi.fn(async () => {}),
   useToast: () => ({ show() {}, error() {} }),
 }));
+const remote = vi.hoisted(() => ({
+  supported: true,
+  avatar: vi.fn(async (host: string, _input: { openId: string }) => "data:image/png;base64," + host),
+  profile: vi.fn(async (host: string, _input: { openId: string }) => ({ name: host, department: "Team", jobTitle: "" })),
+}));
+const profile = vi.hoisted(() => vi.fn(async (): Promise<{ name: string; department: string; jobTitle: string } | null> => null));
+const openLink = vi.hoisted(() => vi.fn());
+vi.mock("../../client/components/open-link", () => ({ openLink }));
+const avatar = vi.hoisted(() => vi.fn(async (): Promise<string | null> => null));
 vi.mock("@getpaseo/plugin/client", () => ({
+  useHostRpc: (rpc: { name: string }) => remote.supported
+    ? (rpc.name === "mention.avatar" ? remote.avatar : remote.profile) : undefined,
   useSettings: () => ({ data: undefined }),
-  useRpc: () => async () => null,
+  useRpc: (rpc: { name: string }) => rpc.name === "mention.avatar" ? avatar : rpc.name === "mention.profile" ? profile : async () => null,
   usePaseo: () => null,
 }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { buildThemeTokens } = await import("../../client/components/theme-tokens");
+const { buildStyles, variantMetrics } = await import("../../client/components/markdown/render/styles");
+const { PathContext } = await import("../../client/ui/path-context");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
 const { lexBlock } = await import("../../client/components/markdown/lex");
 const { createBlockCache, splitBlocks } = await import("../../client/components/markdown/blocks");
@@ -26,6 +39,7 @@ const { renderMarkdownDom } = await import("../../client/components/markdown/ren
 const os = globalThis as { __rnMockOS?: string };
 afterEach(() => {
   os.__rnMockOS = undefined;
+  remote.supported = true;
 });
 
 const colors = {
@@ -128,6 +142,121 @@ describe("Feishu <at> mentions", () => {
       expect(incremental).toEqual(full);
     }
     expect(splitBlocks(sample).join("")).toBe(sample);
+  });
+
+  it("routes avatar and open card to the selected host and clears both on a host switch", async () => {
+    os.__rnMockOS = "ios";
+    const tokens = buildThemeTokens(colors);
+    const view = (host: string) => (
+      <PathContext.Provider value={{ roots: [], mode: "relative", foreign: true, remoteHostId: host }}>
+        <MarkdownView text={'<at id="ou_test">Alice</at>'} tokens={tokens} variant="document" />
+      </PathContext.Provider>
+    );
+    avatar.mockClear();
+    profile.mockClear();
+    remote.avatar.mockClear();
+    remote.profile.mockClear();
+    let tree!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { tree = TestRenderer.create(view("host-a")); });
+    for (const host of ["host-a", "host-b"]) {
+      if (host === "host-b") await act(async () => tree.update(view(host)));
+      expect(remote.avatar).toHaveBeenLastCalledWith(host, { openId: "ou_test" });
+      expect(tree.root.findAll(n => typeof n.type === "string" && n.props.source?.uri).map(n => n.props.source.uri))
+        .toEqual(["data:image/png;base64," + host]);
+      expect(flattenText(tree.toJSON())).toBe("Alice");
+      await act(async () => tree.root.find(n => typeof n.type === "string" && n.props.selectable && n.props.onPress).props.onPress());
+      expect(remote.profile).toHaveBeenLastCalledWith(host, { openId: "ou_test" });
+      expect(flattenText(tree.toJSON())).toContain(host + "Team");
+    }
+    expect(avatar).not.toHaveBeenCalled();
+    expect(profile).not.toHaveBeenCalled();
+    await act(async () => tree.unmount());
+  });
+
+  it("leaves foreign mentions as text without a host RPC and never asks the local bridge", async () => {
+    remote.supported = false;
+    avatar.mockClear();
+    let tree!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <PathContext.Provider value={{ roots: [], mode: "relative", foreign: true, remoteHostId: "host-a" }}>
+          <MarkdownView text={'<at id="ou_test">Alice</at>'} tokens={buildThemeTokens(colors)} variant="document" />
+        </PathContext.Provider>,
+      );
+    });
+    expect(avatar).not.toHaveBeenCalled();
+    expect(flattenText(tree.toJSON())).toBe("@Alice");
+    await act(async () => tree.unmount());
+  });
+
+  it("fetches on tap, opens the sender chat, and keeps a minimal card without contacts", async () => {
+    for (const platform of ["ios", "android"] as const) {
+      os.__rnMockOS = platform;
+      avatar.mockResolvedValueOnce("data:image/png;base64,AQ==");
+      profile.mockClear().mockResolvedValueOnce({ name: "Alice", department: "Studio", jobTitle: "Artist" });
+      const tokens = buildThemeTokens(colors, undefined, { platform });
+      let renderer!: ReturnType<typeof TestRenderer.create>;
+      await act(async () => {
+        renderer = TestRenderer.create(<MarkdownView text={'<at id="ou_test">A</at>'} tokens={tokens} variant="document" />);
+      });
+      const press = () => renderer.root.findAll(n => typeof n.type === "string" && n.props.selectable && n.props.onPress)[0]!.props.onPress();
+      expect(profile).not.toHaveBeenCalled();
+      await act(async () => press());
+      expect(profile).toHaveBeenCalledExactlyOnceWith({ openId: "ou_test" });
+      const modal = renderer.root.find(n => String(n.type) === "Modal");
+      for (let parent = modal.parent; parent; parent = parent.parent) {
+        expect(parent.type).not.toBe("Text");
+      }
+      expect(renderer.root.findAll(n => typeof n.type === "string" && n.props.testID === "toolbar-details-frame")).toHaveLength(1);
+      expect(renderer.root.findAll(n => typeof n.type === "string" && n.props.source?.uri).map(n => n.props.style.width)).toEqual([16, 40]);
+      expect(flattenText(renderer.toJSON())).toContain("AliceStudio · Artist");
+      await act(async () => renderer.root.findAll(n => String(n.type) === "Pressable" && n.props.accessibilityLabel)[0]!.props.onPress());
+      expect(openLink).toHaveBeenCalledWith("https://applink.feishu.cn/client/chat/open?openId=ou_test");
+      expect(flattenText(renderer.toJSON())).toBe("A");
+      await act(async () => press());
+      expect(flattenText(renderer.toJSON())).not.toContain("Studio");
+      await act(async () => renderer.root.findAll(n => String(n.type) === "Modal")[0]!.props.onRequestClose());
+      expect(flattenText(renderer.toJSON())).toBe("A");
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("loads only sender avatars and preserves the label on image failure", async () => {
+    for (const platform of ["web", "ios", "android"] as const) {
+      os.__rnMockOS = platform;
+      avatar.mockClear().mockResolvedValueOnce("data:image/png;base64,AQ==");
+      const tokens = buildThemeTokens(colors, undefined, { platform });
+      const source = '<at user_id="ou_test_999">Alice</at> <at id="all">All</at>';
+      let renderer!: ReturnType<typeof TestRenderer.create>;
+      await act(async () => {
+        renderer = TestRenderer.create(<MarkdownView text={source} tokens={tokens} variant="document" />);
+      });
+      expect(avatar).toHaveBeenCalledExactlyOnceWith({ openId: "ou_test_999" });
+      const images = () => renderer.root.findAll((node) => node.props.source?.uri && typeof node.type === "string");
+      expect(images()).toHaveLength(1);
+      const mentionStyle = () => {
+        const span = renderer.root.findAll((node) => typeof node.type === "string" &&
+          node.props.selectable && node.children.some((child) => child === "Alice" || child === "@Alice"))[0]!;
+        return Object.assign({}, ...[span.props.style].flat(Infinity));
+      };
+      const metrics = variantMetrics("document", tokens.typography.content.size);
+      expect(mentionStyle().color).toBe(buildStyles(tokens, "document", metrics).paragraph.color);
+      if (platform === "web") {
+        expect(mentionStyle()).toMatchObject({ backgroundColor: "transparent", borderRadius: 0 });
+        expect(images()[0]!.props.style.top).toBeLessThan(0);
+      }
+      expect(flattenText(renderer.toJSON())).toBe("Alice @All");
+      expect(blockSelectionText(lexBlock(source))).toBe("@Alice @All");
+      await act(async () => images()[0]!.props.onError());
+      expect(images()).toHaveLength(0);
+      expect(mentionStyle().color).toBe(tokens.link);
+      if (platform === "web") {
+        expect(mentionStyle().backgroundColor).not.toBe("transparent");
+        expect(mentionStyle().borderRadius).toBeGreaterThan(0);
+      }
+      expect(flattenText(renderer.toJSON())).toContain("@Alice @All");
+      await act(async () => renderer.unmount());
+    }
   });
 
   it("renders a styled mention pill on web without exposing user_id", async () => {

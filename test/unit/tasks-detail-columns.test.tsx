@@ -21,9 +21,10 @@ vi.mock("react-native", async () => {
     </rn.ScrollView>,
   };
 });
+const family = vi.hoisted(() => vi.fn(async () => ({ codex: false })));
 vi.mock("@getpaseo/plugin/client", () => {
   const paseo = {};
-  return { useRpc: () => vi.fn(), usePaseo: () => paseo };
+  return { useRpc: (rpc?: { name?: string }) => rpc?.name === "provider.family" ? family : vi.fn(), usePaseo: () => paseo };
 });
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("react-native");
@@ -108,6 +109,22 @@ describe("details columns", () => {
       for (const section of ["detail-prompt", "detail-human", "detail-message"]) {
         expect(host(renderer!.root, section).findByType("span").props["data-cwd"]).toBe(cwd);
       }
+    }
+  });
+
+  it("keeps the selected host on mentions in the latest human message and assistant reply", async () => {
+    const base = props(false);
+    const message = (text: string) => ({ prompt: { state: "ready" as const, text }, load() {} });
+    const mention = '<at id="ou_test">Alice</at>';
+    await act(async () => {
+      renderer = TestRenderer.create(<TaskDetailCards {...base} tabs
+        card={{ ...base.card, host: { id: "host-a", label: "A", online: true, local: false } }}
+        firstPrompt={message("First")} humanMessage={message(mention + " request")} lastMessage={message(mention + " reply")} />);
+    });
+    for (const id of ["detail-human", "detail-message"]) {
+      const section = host(renderer!.root, id);
+      expect(section.findByType(MarkdownView).props.text).toContain(mention);
+      expect(section.findByType("span").props["data-paths"]).toMatchObject({ foreign: true, remoteHostId: "host-a" });
     }
   });
 
@@ -921,6 +938,23 @@ describe("detail message typography", () => {
     }
   });
 
+  it.each([[390, 844, 16], [844, 390, 20]])("uses the conversation size in the Android phone sheet at %ix%i with content %i", async (width, height, content) => {
+    vi.stubGlobal("__rnMockOS", "android");
+    vi.spyOn(Dimensions, "get").mockReturnValue({ width, height, scale: 2, fontScale: 1 });
+    const theme = { ...THEME, typography: { fontSize: { ui: 14, content } } };
+    const message = (text: string) => ({ prompt: { state: "ready" as const, text }, load() {} });
+    await act(async () => {
+      renderer = TestRenderer.create(<TaskDetailCards {...props(false)} theme={theme} columns={false} touch compact tabs scrollHeader sheetEdge
+        firstPrompt={message("# Title\n\nFirst paragraph")} humanMessage={message("Follow-up")} lastMessage={message("Reply")} />);
+    });
+    for (const id of ["detail-prompt", "detail-human", "detail-message"]) {
+      expect(host(renderer!.root, id).findByType(MarkdownView).props.size).toBe(content);
+    }
+    expect(host(renderer!.root, "detail-prompt-text").props.style).toMatchObject({
+      maxHeight: 10 * variantMetrics("document", content, true).bodyLineHeight,
+    });
+  });
+
   it.each([
     ["android", 1200, 800, true, true, 1],
     ["ios", 800, 1200, true, true, 1],
@@ -939,15 +973,15 @@ describe("detail message typography", () => {
     }
   });
 
-  it.each(["codex", "claude"])("enables directives for %s latest replies only", async (provider) => {
+  it.each(["codex", "claude", "antigravity"])("enables directives for %s latest replies only", async (provider) => {
     const detailProps = props(false);
     const message = { prompt: { state: "ready" as const, text: '::browser-complete{title="Done"}' }, load() {} };
     const human = { prompt: { state: "ready" as const, text: "Follow-up" }, load() {} };
     await act(async () => { renderer = TestRenderer.create(<TaskDetailCards {...detailProps} card={{ ...detailProps.card, provider }} columns={false}
       firstPrompt={message} humanMessage={human} lastMessage={message} />); });
-    expect(host(renderer!.root, "detail-message").findByType(MarkdownView).props.codexDirectives).toBe(provider === "codex");
-    expect(host(renderer!.root, "detail-prompt").findByType(MarkdownView).props.codexDirectives).toBe(false);
-    expect(host(renderer!.root, "detail-human").findByType(MarkdownView).props.codexDirectives).toBe(false);
+    expect(host(renderer!.root, "detail-message").findByType(MarkdownView).props).toMatchObject({ codexDirectives: provider === "codex", assistantReply: true });
+    expect(host(renderer!.root, "detail-prompt").findByType(MarkdownView).props).toMatchObject({ codexDirectives: false, assistantReply: false });
+    expect(host(renderer!.root, "detail-human").findByType(MarkdownView).props).toMatchObject({ codexDirectives: false, assistantReply: false });
   });
 });
 

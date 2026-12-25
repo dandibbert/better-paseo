@@ -16,6 +16,9 @@ const state = vi.hoisted(() => ({
   remote: vi.fn(),
   readPdf: vi.fn(async (input: { cwd: string; path: string; workspaceDirectory?: string; skipContentInWorkspace?: boolean }) =>
     ({ path: input.path, base64: input.skipContentInWorkspace && input.workspaceDirectory ? null : "JVBERi0xLjQK", bytes: 9, error: null, inWorkspace: Boolean(input.workspaceDirectory) })),
+  local: false,
+  show: vi.fn(),
+  highlight: vi.fn(async () => ({ language: "rust", lines: [[{ text: "fn main() {}", color: "#123abc" }]] })),
   browser: vi.fn(async () => ({ error: null })),
   open: vi.fn(),
   error: vi.fn(),
@@ -38,7 +41,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     Icon: "Icon", TextInput: rn.TextInput, ScrollView: rn.ScrollView,
     get HtmlFrame() { return state.htmlFrame ? HtmlFrame : undefined; },
     get DocumentFrame() { return state.documentFrame ? DocumentFrame : undefined; },
-    copyText: state.copy, useToast: () => ({ show() {}, error: state.error, success() {} }),
+    copyText: state.copy, useToast: () => ({ show: state.show, error: state.error, success() {} }),
   };
 });
 vi.mock("../../client/ui/use-input-capabilities", async (actual) => ({
@@ -53,8 +56,10 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useWorkspace: (id: string, select: (workspace: { directory: string }) => unknown) => id ? select({ directory: "/repo" }) : undefined,
   useWorkspaceLayout: (id: string) => state.layout ? { open: (target: unknown, options?: unknown) => state.open(id, target, options) } : null,
   get useFileUrl() { return state.documentFrame ? () => ({ status: "ready", url: "blob:test" }) : undefined; },
+  useIsLocalDaemon: () => state.local,
   useHostRpc: (rpc: { name: string }) => state.hostRpc && rpc.name === "file.text" ? state.remote : undefined,
   useRpc: (rpc?: { name?: string }) => {
+    if (rpc?.name === "highlight.tokens") return state.highlight;
     if (rpc?.name === "file.reveal") return state.browser;
     if (rpc?.name === "file.home") return readHome;
     if (rpc?.name === "file.text") return state.read;
@@ -185,9 +190,12 @@ describe("file links in the timeline", () => {
       ({ path: input.path, text: input.skipContentInWorkspace && input.workspaceDirectory ? null : "# Plan\n\nBody text", bytes: 18, error: null, inWorkspace: Boolean(input.workspaceDirectory) }));
     state.readPdf.mockReset().mockImplementation(async (input) =>
       ({ path: input.path, base64: input.skipContentInWorkspace && input.workspaceDirectory ? null : "JVBERi0xLjQK", bytes: 9, error: null, inWorkspace: Boolean(input.workspaceDirectory) }));
+    state.local = false;
     state.hostRpc = true;
     state.remote.mockReset();
     state.copy.mockClear();
+    state.show.mockClear();
+    state.highlight.mockClear();
     state.browser.mockClear();
     state.open.mockClear();
     state.error.mockClear();
@@ -216,6 +224,33 @@ describe("file links in the timeline", () => {
     React.createElement(PathContext.Provider, { value: { roots: [], cwd: "/repo", mode: "relative", foreign: true, remoteHostId: host } },
       React.createElement(MarkdownView, { text: "[Page](file:///repo/page.html) `internal/bridge/config.go` [Archive](/repo/app.zip)", tokens, variant: "document" })));
 
+  it("opens another host's task link in the task sidebar drawer through the bridge", async () => {
+    platform.__rnMockOS = "web";
+    state.hover = true;
+    updateEnhancerPreferences({ blockDetails: true });
+    state.read.mockResolvedValueOnce({ path: "/remote/report.md", text: "# Remote report\n\nBridge body", bytes: 28, error: null });
+    let taskPanel!: ReturnType<typeof TestRenderer.create>;
+    let remoteRow!: ReturnType<typeof TestRenderer.create>;
+    act(() => { taskPanel = TestRenderer.create(React.createElement(SidebarFilePanel, { taskId: "secondary\u0000remote-agent" }, React.createElement("SidebarChildren"))); });
+    try {
+      act(() => {
+        remoteRow = TestRenderer.create(
+          React.createElement(PathContext.Provider, { value: { roots: [], cwd: "/remote", mode: "relative", hostId: "secondary", agentId: "remote-agent" } },
+            React.createElement(BlockPlacementContext.Provider, { value: { agentId: "remote-agent", at: 1, kind: "activity" } },
+              React.createElement(MarkdownView, { text: "[报告](report.md)", tokens, variant: "document" }))));
+      });
+      const link = remoteRow.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.accessibilityLabel === "/remote/report.md")[0]!;
+      await act(async () => { link.props.onPress(); });
+      expect(state.read).toHaveBeenCalledWith({ cwd: "/remote", path: "/remote/report.md" });
+      const panel = taskPanel.root.findAllByProps({ testID: "sidebar-file-panel" })[0]!;
+      expect(texts(panel)).toContain("Remote report");
+      expect(texts(panel)).toContain("Bridge body");
+    } finally {
+      act(() => remoteRow?.unmount());
+      act(() => taskPanel.unmount());
+    }
+  });
+
   it.each(["web", "ios", "android"])("previews HTML and code files on its task host on %s", async (os) => {
     platform.__rnMockOS = os;
     state.hover = os === "web";
@@ -239,6 +274,7 @@ describe("file links in the timeline", () => {
     expect(state.remote).toHaveBeenCalledWith("secondary", { cwd: "/repo", path: goPath });
     expect(texts(renderer!.root.findByProps({ testID: "sidebar-file-panel" }))).toContain("package bridge");
     expect(state.read).not.toHaveBeenCalled();
+    expect(state.highlight).not.toHaveBeenCalled();
 
     if (os === "web") {
       act(() => renderer!.root.findAll((node) => node.props.accessibilityLabel === "Back" && typeof node.props.onPress === "function")[0]!.props.onPress());
@@ -312,6 +348,18 @@ describe("file links in the timeline", () => {
     await pressLink("/repo/internal/bridge/config.go");
     expect(state.remote).toHaveBeenCalledWith("secondary", { cwd: "/repo", path: "/repo/internal/bridge/config.go" });
     expect(texts(renderer!.root.findByProps({ testID: "sidebar-file-panel" }))).toContain("package bridge");
+  });
+
+  it.each(["plan", "absent"])("opens the sidebar at a Markdown heading or reports a missing one (%s)", async (anchor) => {
+    platform.__rnMockOS = "web";
+    state.hover = true;
+    act(() => { renderer = TestRenderer.create(React.createElement(SidebarFilePanel, { taskId: "first" },
+      React.createElement(MarkdownView, { text: `[Notes](/repo/notes.md#${anchor})`, tokens, variant: "document" }))); });
+    await pressLink("/repo/notes.md");
+    const panel = renderer!.root.findByProps({ testID: "sidebar-file-panel" });
+    expect(texts(panel)).toContain("Body text");
+    if (anchor === "plan") expect(panel.findByProps({ testID: "markdown-location" })).toBeTruthy();
+    else expect(texts(panel)).toContain("#absent");
   });
 
   it("opens sidebar files in place and discards the preview on a task switch", async () => {
@@ -670,7 +718,8 @@ describe("file links in the timeline", () => {
     const buttons = toolbar.findAll((node) => String(node.type) === "Pressable").map((node) => node.props.accessibilityLabel);
     expect(buttons).toEqual(expect.arrayContaining(["Open containing folder", "Open file", "Copy file content"]));
     const folder = panel.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "Open containing folder")[0]!;
-    act(() => folder.props.onPress());
+    await act(async () => folder.props.onPress());
+    expect(state.show).toHaveBeenCalledExactlyOnceWith("Open request sent to the current host");
     expect(state.browser).toHaveBeenCalledWith({ cwd: "/tmp", path: "/tmp/pr-action.md", reveal: true });
     const open = panel.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "Open file")[0]!;
     act(() => open.props.onPress());
@@ -718,6 +767,29 @@ describe("file links in the timeline", () => {
     },
   );
 
+  it("keeps a confirmed local browser launch quiet", async () => {
+    state.hover = true;
+    state.local = true;
+    updateEnhancerPreferences({ blockDetails: false });
+    render("[Preview](/tmp/local.html)");
+    await pressLink("/tmp/local.html");
+    expect(state.browser).toHaveBeenCalledOnce();
+    expect(state.show).not.toHaveBeenCalled();
+  });
+
+  it("keeps oversized source lines plain without a token request", async () => {
+    const text = "x".repeat(1001);
+    state.read.mockResolvedValueOnce({ path: "/repo/long.ts", text, bytes: text.length, error: null });
+    renderChat("/repo/long.ts", false);
+    await pressLink("/repo/long.ts");
+    const entry = getBlock("file-agent", "file-agent:file:/repo/long.ts")!;
+    let panel!: ReturnType<typeof TestRenderer.create>;
+    act(() => { panel = TestRenderer.create(React.createElement(React.Fragment, null, entry.render())); });
+    expect(texts(panel.root)).toContain(text);
+    expect(state.highlight).not.toHaveBeenCalled();
+    act(() => panel.unmount());
+  });
+
   it("falls back to opening HTML in the host browser when blockDetails is off or HtmlFrame is unavailable on desktop", async () => {
     state.hover = true;
     updateEnhancerPreferences({ blockDetails: false });
@@ -742,6 +814,7 @@ describe("file links in the timeline", () => {
     state.read.mockResolvedValueOnce({ path: "/tmp/huge.html", text: null, bytes: 21 * 1024 * 1024, error: "Too large to preview", errorKind: "too_large" });
     render("[Huge](/tmp/huge.html)");
     await pressLink("/tmp/huge.html");
+    expect(state.show).toHaveBeenCalledTimes(3);
     expect(state.browser).toHaveBeenCalledWith({ cwd: "", path: "/tmp/huge.html", browser: true });
   });
 
@@ -880,6 +953,14 @@ describe("file links in the timeline", () => {
     );
     expect(readDetails("file-agent").openId).toBeNull();
     expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it("opens a Markdown section beside the chat by its real heading line", async () => {
+    state.read.mockResolvedValueOnce({ path: "/repo/guide.md", text: "```md\n# WS 通知\n```\n\n### WS 通知\n", bytes: 48, error: null, inWorkspace: true });
+    renderChat("guide.md#ws-通知");
+    await pressLink("/repo/guide.md");
+    expect(state.open).toHaveBeenCalledWith("chat-workspace",
+      { panelId: "paseo/file", params: { path: "/repo/guide.md", lineStart: 5 } }, { placement: { type: "beside" } });
   });
 
   it.each(["", ":0", "#L20-L12"])("opens a workspace file without valid lines in the beside pane without line params (%s)", async (suffix) => {
@@ -1135,6 +1216,9 @@ describe("file links in the timeline", () => {
     let panel!: ReturnType<typeof TestRenderer.create>;
     state.hover = true;
     act(() => { panel = TestRenderer.create(React.createElement(React.Fragment, null, entry.render())); });
+    await act(async () => {});
+    expect(state.highlight).toHaveBeenCalledWith(expect.objectContaining({ filename: mainFile, code: "fn main() {}" }));
+    expect(panel.root.findAll((node) => node.props.style?.color === "#123abc").length).toBeGreaterThan(0);
     expect(texts(panel.root)).toContain("fn main() {}");
     const open = panel.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "Open file")[0]!;
     act(() => open.props.onPress());
