@@ -52,7 +52,8 @@ import {
 } from "./sidebar-model";
 import { BoardSheet, type BoardSheetHandle } from "./board-sheet";
 import { useSidebarLane } from "./sidebar-lane";
-import { activeFilterCount, rememberCollapsed, rememberedCollapsed } from "./params";
+import { activeFilterCount } from "./params";
+import { useLaneCollapse } from "./lane-collapse";
 import { FilterSheetBody } from "./filter-sheet";
 import { sortsLoadedOnly } from "./sort";
 import { findCard, type BoardController, type BoardLayoutHandlers } from "./use-board";
@@ -172,18 +173,9 @@ export function DesktopBoard(props: {
   useLaneScrollbar(theme);
   useResizeLine(theme.colors.foreground);
 
-  const [collapsedState, setCollapsedState] = useState<LaneId[]>(() => rememberedCollapsed(hostId));
+  const { collapsedState, setCollapsed, deadlines } = useLaneCollapse(board);
   // A folded archived lane stays remembered while the lane is off, but takes no room.
   const collapsed = useMemo(() => collapsedState.filter((id) => laneOrder.includes(id)), [collapsedState, laneOrder]);
-  const setCollapsed = useCallback(
-    (update: (lanes: LaneId[]) => LaneId[]) =>
-      setCollapsedState((current) => {
-        const next = update(current);
-        rememberCollapsed(hostId, next);
-        return next;
-      }),
-    [hostId],
-  );
   const shapes = useMemo<LaneShape[]>(
     () => laneOrder.map((id) => ({ id, count: lanes[id].cards.length, collapsed: collapsed.includes(id) })),
     [lanes, collapsed, laneOrder],
@@ -280,14 +272,15 @@ export function DesktopBoard(props: {
   if (inSheet) {
     lastSheetFit.current = touch && boardHeight <= SHEET.shortArea && selection.id !== null ? SHEET.shortDetailFit : SHEET.half;
   }
-  const sheetFit = lastSheetFit.current;
+  const halfHeight = sheetHeight(sheetArea, "half", lastSheetFit.current);
+  const fullHeight = sheetHeight(sheetArea + boardTop, "full");
   const tabletFloating = touch && floating && !inSheet;
   useEffect(() => {
     if (!tabletFloating) setFloatingDragWidth(null);
   }, [tabletFloating]);
   // The lanes make room once the sheet has slid in and keep it until it has slid out: their render waits for the sheet to stand still.
   const [sheetShown, setSheetShown] = useState(false);
-  const sheetRoom = mode === "sheet" && sheetShown ? sheetHeight(sheetArea, detent, sheetFit) + sheetBottom : 0;
+  const sheetRoom = mode === "sheet" && sheetShown ? Math.min(boardHeight, (detent === "full" ? fullHeight : halfHeight) + sheetBottom) : 0;
   // The lanes read it from here: a new room once the sheet is in, out or at another height drew every lane again (50-95 ms on an Android foldable).
   const [laneRoom] = useState(createLaneRoom);
   useLayoutEffect(() => laneRoom.set(sheetRoom), [laneRoom, sheetRoom]);
@@ -605,6 +598,15 @@ export function DesktopBoard(props: {
       const menuKey = (event.key === "." && !event.shiftKey) || (event.key === "F10" && event.shiftKey) || event.key === "ContextMenu";
       const shortcut = !event.shiftKey && CARD_MENU_KEYS.has(event.key.toLowerCase()) ? event.key.toLowerCase() : undefined;
       if (!event.isComposing && !now.menu && (menuKey || shortcut)) {
+        if (shortcut === "o" && now.open) {
+          const open = root?.querySelector<HTMLElement>('[data-testid="detail-chat-open-tab"]');
+          if (open) {
+            if (event.repeat || chatPanelOpen() || root?.querySelector('[data-testid="sidebar-file-panel"]')) return;
+            event.preventDefault();
+            open.click();
+            return;
+          }
+        }
         const card = keyFocus ? now.board.lanes[keyFocus.lane].cards[keyFocus.index] : now.selection.id ? selectedCard(now.board, now.selection) ?? null : null;
         if (!card) return;
         const exactDomId = `task-card-${searchMessageKey(card)}`;
@@ -917,6 +919,7 @@ export function DesktopBoard(props: {
                       arrivals={arrivals}
                       lane={id === "archived" && archivedSwitch.phase === "leave" ? archivedSwitch.last : shownLanes[id]}
                       width={id === "archived" && archivedSwitch.phase === "leave" ? archivedSwitch.width : layout.laneWidth}
+                      collapseAt={deadlines[id]}
                       collapsed={collapsedState.includes(id)}
                       sizing={`${sizing}|${collapsedState.includes(id)}`}
                       enter={id === "archived" && archivedSwitch.phase === "enter"}
@@ -971,17 +974,16 @@ export function DesktopBoard(props: {
       {mode === "sheet" ? (
         <BoardSheet
           ref={sheetRef}
-          area={sheetArea}
+          fullHeight={fullHeight}
           bottomInset={sheetBottom}
-          fit={sheetFit}
+          halfHeight={halfHeight}
           open={inSheet}
           detent={detent}
           onDetent={setDetent}
           onShown={setSheetShown}
           onClose={closeSheet}
           theme={theme}
-          labels={{ grow: strings.sidebar.sheetGrow, shrink: strings.sidebar.sheetShrink }}
-          clipTop={boardTop}
+          labels={{ grow: strings.sidebar.sheetGrow, shrink: strings.sidebar.sheetShrink, close: strings.sidebar.close }}
         >
           {sidebar}
         </BoardSheet>
@@ -1645,6 +1647,7 @@ interface DesktopLaneProps {
   lane: LaneModel;
   width: number;
   collapsed: boolean;
+  collapseAt?: number;
   /** Changes when the user collapses, expands or resizes lanes: the lane eases to its new width. */
   sizing: string;
   /** The archived lane just switched on: its complete panel slides in. */
@@ -1730,6 +1733,16 @@ function RoomPill(props: React.ComponentProps<typeof NewCardsPill> & { room: Lan
   const { room: store, below, ...pill } = props;
   const room = useLaneRoom(store);
   return <NewCardsPill {...pill} inset={pill.inset + (below ? room : 0)} />;
+}
+
+function CollapseCountdown({ deadline, label, theme }: { deadline: number; label(seconds: number): string; theme: PluginTheme }) {
+  const [seconds, setSeconds] = useState(() => Math.ceil((deadline - Date.now()) / 1000));
+  useEffect(() => {
+    if (seconds <= 0) return;
+    const timer = setTimeout(() => setSeconds(Math.ceil((deadline - Date.now()) / 1000)), deadline - Date.now() - (seconds - 1) * 1000);
+    return () => clearTimeout(timer);
+  }, [deadline, seconds]);
+  return seconds > 0 ? <Text style={{ color: theme.colors.accent, fontSize: F.sm, textAlign: "center", marginTop: 8 }}>{label(seconds)}</Text> : null;
 }
 
 /** A lane draws again only when its own cards, its size or what its cards show changed, not when another lane did. */
@@ -2032,7 +2045,9 @@ function DesktopLaneView(props: DesktopLaneProps) {
                 hint={strings.laneEmptyHint[lane.id]}
                 narrow
                 style={{ marginTop: 36 }}
-              />
+              >
+                {props.collapseAt ? <CollapseCountdown key={props.collapseAt} deadline={props.collapseAt} label={strings.emptyLanes.countdown} theme={theme} /> : null}
+              </BoardEmptyState>
             </Pressable>
           }
           ListFooterComponentStyle={{ flexGrow: 1 }}

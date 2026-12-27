@@ -1067,7 +1067,7 @@ function BatchLaneActionButton(props: BatchLaneActionProps & {
         height,
         ...(iconOnly ? { width: height } : { paddingHorizontal: compact ? 12 : 8 }),
         borderRadius: compact ? 7 : 6,
-        ...liftedButtonOutline(tokens, hue.border, false, surfaceLift(hovered && !pending, press.pressed && !pending)),
+        ...liftedButtonOutline(tokens, hue.border, false, surfaceLift(hovered && !pending, press.pressed && !pending), compact),
         backgroundColor: "transparent",
         flexDirection: "row",
         alignItems: "center",

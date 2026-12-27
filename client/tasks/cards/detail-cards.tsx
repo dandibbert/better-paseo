@@ -505,25 +505,12 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
     });
   }, [chrome, tabs, scrollHeader]);
   if (props.tabs) {
-    const chatLabel = props.language === "zh" ? "查看完整对话" : "View full conversation";
-    const chatLink = chatHost ? (
-      <HoverControl base={tokens.card.background} foreground={tokens.foreground} accessibilityRole="button"
-        testID="detail-chat-open" {...tipProps(chatLabel)} hitSlop={{ top: 6, bottom: 6 }} onPress={() => props.chat?.setPreview(true)}
-        style={{ alignSelf: "center", minHeight: 32, marginTop: 6, marginBottom: 12, paddingHorizontal: 12, justifyContent: "center", borderRadius: 6 }}>
-        <Text style={{ color: tokens.accentText, fontSize: F.base, fontWeight: "500" }}>
-          {`${chatLabel} →`}
-        </Text>
-      </HoverControl>
-    ) : null;
     const chat = props.chat?.preview && chatHost ? (
       <DetailChat theme={props.theme} card={card} hostId={chatHost} tokens={tokens} zh={props.language === "zh"} phone={!!props.compact}
+        onClose={props.compact ? props.onClose : tabletSheet ? props.onSheetClose : undefined}
         onBack={() => props.chat?.setPreview(false)} onOpen={props.onOpen} />
     ) : null;
     const sidebarChat = !props.compact && chat;
-    const openFromPreview: TaskDetailCardsProps["onOpen"] = props.onOpen && ((...args) => {
-      props.chat?.setPreview(false);
-      props.onOpen?.(...args);
-    });
     const messages: DetailSection[] = order.filter((section) => section === "prompt" || section === "human" || section === "message");
     // Info mounts on its first visit, then stays. Mounted with the card, the
     // hidden page took about a third of a touch card's render on an Android
@@ -618,7 +605,6 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
               >
                 {(id === "info" ? info : messages).map((section, index) => sectionView(section, index > 0))}
                 {id === "messages" ? pendingQuestions : null}
-                {id === "messages" ? chatLink : null}
               </DetailTabPage>
             ))}
           </SheetScrollView>
@@ -641,7 +627,6 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
                   <ScrollStickyContext.Provider value={messagesSticky.value}>
                     {messages.map((section, index) => sectionView(section, index > 0))}
                     {pendingQuestions}
-                    {chatLink}
                   </ScrollStickyContext.Provider>
                 </ScrollView>
               </View>
@@ -650,7 +635,7 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
         )}
         </SummaryBody>
         {sidebarChat}
-        {props.actions !== false && (!questionInHeader || sidebarChat) ? (
+        {props.actions !== false && !sidebarChat && !questionInHeader ? (
           <SheetFoot card={tabletSheet ? undefined : { background: tokens.card.background, border: tokens.card.border, radius: DETAIL_CARD.radius }}>
             <View testID="detail-action-bar-frame" style={{ paddingBottom: tabletSheet && Platform.OS === "android" ? 6 : 10 }}>
               <EdgeActionBar
@@ -661,10 +646,6 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
                 horizontalInset={tabletSheet ? SHEET_SURFACE_PADDING : m === SHEET_CARD ? undefined : m.padH}
                 smallTablet={tabletSheet && Platform.OS === "android"}
                 onClose={props.onSheetClose}
-                onOpen={sidebarChat ? openFromPreview : props.onOpen}
-                // The embedded conversation already renders its own permission prompts.
-                permissionButtons={sidebarChat ? undefined : props.permissionButtons}
-                contentUnder={sidebarChat ? false : undefined}
               />
             </View>
           </SheetFoot>
@@ -847,7 +828,8 @@ function DetailStatusRow(props: Inner & { fixed?: boolean }) {
   const controls = touch ? TASK_TOOLBAR_METRICS.touch : TASK_TOOLBAR_METRICS.desktop;
   const menuRef = useRef<View>(null);
   const cardText = cardStrings(props.language);
-  // The corner control (close, or the sheet's size switch) sits on the card
+  const close = !touch && props.onSheetClose ? undefined : props.onSheetClose ?? props.onClose;
+  // The corner control sits on the card
   // corner's diagonal: its centre as far from the card's right edge as from
   // its top. The row's padding put it 6 points further in than down on touch
   // (28 against 22) and 4 on the desktop; the menu beside it moves with it.
@@ -865,7 +847,7 @@ function DetailStatusRow(props: Inner & { fixed?: boolean }) {
       <View testID="detail-header-controls" style={{ flexDirection: "row", alignItems: "center", gap: TASK_TOOLBAR_METRICS.touch.gap, marginRight: toCorner }}>
         {props.onMenu ? <View ref={menuRef} collapsable={false}><RoundIcon icon="MoreVertical" label={props.language === "zh" ? "卡片菜单" : "Card menu"} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} testID="detail-menu" onPress={() => menuRef.current?.measureInWindow((x, y, width, height) => props.onMenu?.({ x: x + width, y: y + height }))} /></View> : null}
         {props.sheetToggle ? <RoundIcon icon={props.sheetToggle.full ? "Minimize2" : "Maximize2"} label={props.sheetToggle.label} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} testID="detail-sheet-toggle" onPress={props.sheetToggle.onPress} /> : null}
-        {props.onClose && !props.onSheetClose ? <RoundIcon icon="X" label={props.strings.close} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} onPress={props.onClose} testID="detail-close" /> : null}
+        {close ? <RoundIcon icon="X" label={props.strings.close} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} onPress={close} testID="detail-close" /> : null}
       </View>
     </View>
   );
@@ -2543,6 +2525,7 @@ function OutlineButton(props: {
  * main button, and the tab shrunk to a square at the right. Otherwise: open the tab.
  */
 export function DetailActionBar(props: {
+  chat?: TaskDetailCardsProps["chat"];
   card: TaskCard;
   theme: PluginTheme;
   language: TasksLanguage;
@@ -2584,7 +2567,7 @@ export function DetailActionBar(props: {
   // a provider subagent's "Open parent" alone (its own tab is the parent's).
   const parentOpens = !!onOpen && parentOpensInPaseo(card);
   const ownOpen = !!onOpen && !card.subagent;
-  if (!ownOpen && !parentOpens && !stop && !read && !unread && !asking && !unarchive && !archive && !props.onClose) return null;
+  if (!props.chat?.host && !ownOpen && !parentOpens && !stop && !read && !unread && !asking && !unarchive && !archive && !props.onClose) return null;
   const open = () => openOnHost(card.id, card, onOpen);
   const cardText = cardStrings(props.language);
   const openText = cardText.openTab;
@@ -2592,7 +2575,14 @@ export function DetailActionBar(props: {
     ? { card, text: cardText.details.tabOpen } : undefined;
   // Deny first, allow last: the main button sits under the thumb.
   const ordered = [...respond].sort((a, b) => (a.action.behavior === "allow" ? 1 : 0) - (b.action.behavior === "allow" ? 1 : 0));
-  const pairedOpen = !!props.onClose && (ownOpen || parentOpens) && !answer;
+  const chatLabel = props.language === "zh" ? "查看完整对话" : "View full conversation";
+  const chat = props.chat?.host ? (
+    <BarButton tokens={tokens} sidebar={props.sidebar} smallTablet={props.smallTablet}
+      look="neutral" icon="MessageSquare" label={chatLabel} tip={chatLabel} keepLabel grow={!props.controlsOnly}
+      onPress={() => props.chat?.setPreview(true)} testID="detail-chat-open" />
+  ) : null;
+  // With preview, measure all three actions in the row so Close folds before the chat label.
+  const pairedOpen = !chat && !!props.onClose && (ownOpen || parentOpens) && !answer;
   if (props.controlsOnly) {
     // An unknown request's "Answer" already opens the tab.
     const showOpen = !buttons.some((button) => button.kind === "open");
@@ -2600,7 +2590,8 @@ export function DetailActionBar(props: {
       <ActionRow testID="detail-question-controls" style={{ marginTop: 12, justifyContent: "flex-end" }}>
         {stop && props.stop ? <BarButton tokens={tokens} sidebar={props.sidebar} icon={props.stop.phase === "confirming" ? CONFIRM_STOP_ICON : "Power"} look="danger" label={stop} busy={props.stop.phase === "stopping"} grow={false} onPress={props.stop.onPress} testID="detail-bar-stop" /> : null}
         {showOpen && parentOpens ? <BarButton tokens={tokens} sidebar={props.sidebar} icon="CornerLeftUp" label={cardText.openParent} grow={false} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" /> : null}
-        {showOpen && ownOpen ? <OpenBarButton tokens={tokens} sidebar={props.sidebar} arrow tabHint={tabHint} label={openText} grow={false} onPress={open} testID="detail-bar-open" /> : null}
+        {chat}
+        {showOpen && ownOpen ? <OpenBarButton tokens={tokens} sidebar={props.sidebar} keepLabel={!!chat} arrow tabHint={tabHint} label={openText} grow={false} onPress={open} testID="detail-bar-open" /> : null}
         {props.onClose ? <BarButton tokens={tokens} sidebar={props.sidebar} icon="X" label={props.strings.close} grow={false} onPress={props.onClose} testID="detail-bar-close" /> : null}
       </ActionRow>
     );
@@ -2626,6 +2617,7 @@ export function DetailActionBar(props: {
           {stop && props.stop ? (
             <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} icon={props.stop.phase === "confirming" ? CONFIRM_STOP_ICON : "Power"} look="danger" label={stop} busy={props.stop.phase === "stopping"} grow={false} onPress={props.stop.onPress} testID="detail-bar-stop" />
           ) : null}
+          {chat}
           {ownOpen && !answer && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} square onPress={open} testID="detail-bar-open" /> : null}
           {!ownOpen && parentOpens && !answer && !pairedOpen ? (
             <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} square onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
@@ -2703,7 +2695,8 @@ export function DetailActionBar(props: {
           {parentOpens ? (
             pairedOpen && !ownOpen ? null : <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} grow={pairedOpen ? false : undefined} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
           ) : null}
-          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
+          {chat}
+          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={!!chat} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
         </>
       )}
       {pairedOpen && props.onClose ? <SheetOpenClose tabHint={tabHint} tokens={tokens} sidebar={props.sidebar} smallTablet={props.smallTablet} openLabel={ownOpen ? openText : cardText.openParent} parent={!ownOpen} onOpen={ownOpen ? open : () => openParentOf(card, onOpen)} closeLabel={props.strings.close} onClose={props.onClose} /> : props.onClose ? <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} icon="X" label={props.strings.close} grow={false} onPress={props.onClose} testID="detail-bar-close" /> : null}

@@ -796,7 +796,7 @@ function DetailsSheetContent(props: Omit<DetailsSheetBodyProps, "card" | "edge" 
   // Hosts before the footer slot keep the original inline action bar.
   const footerSlot = Platform.OS === "android" && (Modal as typeof Modal & { supportsFooter?: boolean }).supportsFooter === true;
   const footer = props.card && !requestInSection(props.card, props.board.buttonsFor(props.card))
-    ? <DetailsSheetFooter card={props.card} board={props.board} theme={props.theme} onOpen={props.onOpen} edge={edge} />
+    ? <DetailsSheetFooter chat={props.chat} card={props.card} board={props.board} theme={props.theme} onOpen={props.onOpen} edge={edge} />
     : null;
   const separateFooter = footerSlot && footer !== null;
   return (
@@ -856,6 +856,7 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
         <TaskDetailCards
           key={searchMessageKey(card)}
           chat={chat}
+          onClose={props.onCloseSheet}
           // Translation runs through this plugin's server (free service or the configured endpoint)
           // and does not read the card's daemon, so another host's card translates too.
           translationAgentId={card.subagent ? card.parent?.id ?? card.id : card.id}
@@ -900,13 +901,13 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
         </TranslationSettingsParentCloseContext.Provider>
         </SidebarFilePanel>
       </View>
-      {props.inlineFooter && !requestInSection(card, board.buttonsFor(card)) ? <DetailsSheetFooter card={card} board={board} theme={theme} onOpen={props.onOpen} edge={props.edge} /> : null}
+      {props.inlineFooter && !requestInSection(card, board.buttonsFor(card)) ? <DetailsSheetFooter chat={chat} card={card} board={board} theme={theme} onOpen={props.onOpen} edge={props.edge} /> : null}
       {Platform.OS === "web" ? <BoardTips root={bodyRef} theme={theme} color={colors.foreground} /> : null}
     </View>
   );
 }
 
-function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" | "theme" | "onOpen" | "edge">) {
+function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" | "theme" | "onOpen" | "edge" | "chat">) {
   const { card, board, theme } = props;
   // Another host's card: Stop and the marks go through this plugin's server, which does not know it.
   const local = !remoteCard(card);
@@ -915,6 +916,7 @@ function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" 
   const onPermission = (button: Parameters<NonNullable<typeof board.callbacks.onPermission>>[1]) => board.callbacks.onPermission?.(card, button);
   return <EdgeActionBar
         chrome={props.edge}
+        chat={props.chat}
         scrollHeader
         horizontalInset={SHEET_EDGE}
         flushBottom={Platform.OS === "ios"}

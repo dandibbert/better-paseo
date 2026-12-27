@@ -4,6 +4,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { TaskText as Text, HOST_FONT as F, useTasksFontScale, taskControlHeight } from "../typography";
 import { tipProps } from "../cards/card-hints";
+import { AutoCollapseMark } from "./auto-collapse-mark";
 import { taskTokens } from "../cards/tokens";
 import { liftStyle, surfaceLift } from "../cards/surface-lift";
 import { CornerBadge, HoverPressable, RollingTotal, SlashMark } from "./board-parts";
@@ -11,7 +12,7 @@ import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { HAIRLINE, MOTION } from "./board-style";
 import { laneWidthMenuSections, sortMenuSections } from "./board-menus";
 import { CascadeMenu, type MenuSection } from "../../ui/menu/cascade-menu";
-import { menuChrome, menuWidth } from "../../ui/menu/menu-model";
+import { MENU, menuChrome, menuWidth } from "../../ui/menu/menu-model";
 import { activeFilterCount, resolveBoardParams } from "./params";
 import type { BoardController } from "./use-board";
 import { FullConversationSwitch, SearchCancelToggle, SearchInput, SearchStatusMark, useSearchStatusText } from "./search-loading";
@@ -102,6 +103,7 @@ export function TabletToolbar(props: {
     ] },
     { key: "visibility", items: [
       { key: "subtasks", label: strings.showSubtasks, icon: resolved.filters.hideSubtasks ? "List" : "Network", checked: !resolved.filters.hideSubtasks, keepOpen: true, onSelect: () => board.setParams((p) => ({ ...p, hideSubtasks: !(p.hideSubtasks ?? board.defaults.hideSubtasks) })) },
+      { key: "auto-collapse", label: strings.emptyLanes.auto, leading: <AutoCollapseMark enabled={board.autoCollapseEmptyLanes} color={theme.colors.foregroundMuted} size={MENU.icon} />, checked: board.autoCollapseEmptyLanes, keepOpen: true, onSelect: () => board.setAutoCollapseEmptyLanes(!board.autoCollapseEmptyLanes) },
       { key: "empty-lanes", label: props.emptyLanes.collapsed ? strings.emptyLanes.expand : strings.emptyLanes.collapse, icon: props.emptyLanes.collapsed ? "UnfoldHorizontal" : "FoldHorizontal", checked: props.emptyLanes.collapsed, disabled: props.emptyLanes.disabled, keepOpen: true, onSelect: props.emptyLanes.onToggle },
       { key: "archived", label: strings.archivedLane.row, icon: "Archive", checked: board.showArchived, keepOpen: true, onSelect: () => board.setShowArchived(!board.showArchived) },
     ] },

@@ -42,7 +42,7 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
     if (plugin) fs.rmSync(plugin, { recursive: true, force: true });
   });
 
-  it.each([1600, 390])("previews a real conversation without a composer at width %i", async (width) => {
+  it.each([1600, 390])("supports the embedded composer at width %i", async (width) => {
     const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width, height: 900 });
     const client = await connect(daemon.host);
     const capture = async (name: string) => {
@@ -63,7 +63,10 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       const open = page.getByTestId("detail-chat-open");
       await open.waitFor({ timeout: 12_000 });
       expect(await chat.count()).toBe(0);
-      await open.scrollIntoViewIfNeeded();
+      const bar = page.getByTestId("detail-action-bar");
+      expect(await bar.getByTestId("detail-chat-open").count()).toBe(1);
+      const background = () => open.evaluate((node) => getComputedStyle(node).backgroundColor);
+      const rest = await background();
       await capture("summary");
       await open.hover();
       const openTip = page.getByTestId("board-tip").filter({ hasText: "View full conversation" });
@@ -71,8 +74,7 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       await page.mouse.move(0, 0);
       await openTip.waitFor({ state: "hidden", timeout: 3000 });
       if (desktop) {
-        const background = () => open.evaluate((node) => getComputedStyle(node).backgroundColor);
-        const rest = await background();
+        await expect.poll(background).toBe(rest);
         const frame = await open.boundingBox();
         await open.hover();
         await expect.poll(background).not.toBe(rest);
@@ -81,15 +83,12 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
         await page.mouse.move(0, 0);
         await expect.poll(background).toBe(rest);
       }
-      const bar = page.getByTestId("detail-action-bar");
       const originalBar = desktop ? await bar.boundingBox() : null;
       await open.click();
       await chat.getByText(desktop ? /Export ready/ : /Indexing/).first().waitFor({ timeout: 15_000 });
       if (desktop) {
         expect(originalBar).not.toBeNull();
-        expect(await bar.boundingBox()).toEqual(originalBar);
-        expect(await bar.getByTestId("detail-bar-read").isVisible()).toBe(true);
-        expect(await page.getByTestId("detail-chat-tab").count()).toBe(0);
+        expect(await bar.count()).toBe(0);
         const pageBox = (await page.getByTestId("detail-chat-page").boundingBox())!;
         const replyBox = (await chat.getByText(/Export ready/).nth(1).boundingBox())!;
         const promptBox = await chat.evaluate((root) => {
@@ -117,6 +116,8 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
         expect(promptBox).not.toBeNull();
         expect(pageBox.x + pageBox.width - (promptBox!.x + promptBox!.width)).toBeCloseTo(16, 0);
       }
+      await chat.getByTestId("message-input-root").waitFor({ timeout: 8000 });
+      expect(await page.getByTestId("detail-chat-tab").count()).toBe(0);
       await capture("preview");
       const visibility = (hidden: boolean) => page.evaluate((hide) => {
         if (hide) Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -127,72 +128,77 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       await chat.waitFor({ state: "detached", timeout: 5000 });
       await visibility(false);
       await chat.getByText(desktop ? /Export ready/ : /Indexing/).first().waitFor({ timeout: 15_000 });
-      const info = page.getByTestId("detail-chat-info");
-      const hint = "Preview · Keeps unread status";
-      expect(await page.getByTestId("detail-chat-page").getByText(hint).count()).toBe(0);
-      const facts = chat.getByTestId("detail-chat-facts").or(chat.getByTestId("agent-pane-subtitle"));
-      await facts.waitFor({ timeout: 5000 });
-      expect(await facts.innerText()).toMatch(/lanes/i);
+      await page.getByTestId("detail-chat-open-tab").hover();
+      await page.getByTestId("board-tip").getByText("Open conversation").waitFor({ timeout: 3000 });
+      await capture("hover");
+      await page.mouse.move(0, 0);
+      await page.getByTestId("board-tip").waitFor({ state: "hidden", timeout: 3000 });
+      const editor = chat.locator('textarea:visible, [contenteditable="true"]:visible');
       if (desktop) {
-        await info.hover();
-        await page.getByTestId("board-tip").getByText(hint).waitFor({ timeout: 3000 });
-        await capture("hover");
-        await page.mouse.move(0, 0);
-        await page.getByTestId("board-tip").waitFor({ state: "hidden", timeout: 3000 });
+        await editor.click();
+        await page.keyboard.type("translation-test-echo sidebar send!");
+        await page.keyboard.press("Backspace");
+        await page.keyboard.press("Enter");
+        await chat.getByText(/sidebar send/).nth(1).waitFor({ timeout: 15000 });
+        await expect.poll(unread, { timeout: 10000 }).toBe(false);
+        await page.getByTestId("detail-chat-page").getByText("Review export", { exact: true }).first().click();
       } else {
-        await info.click();
-        expect(await page.getByTestId("detail-chat-tip").innerText()).toBe(hint);
-        await info.click();
-        expect(await page.getByTestId("detail-chat-tip").count()).toBe(0);
+        await editor.click();
+        await page.keyboard.type("Mobile follow-up!");
+        await page.keyboard.press("Backspace");
+        await page.setViewportSize({ width, height: 540 });
+        await expect.poll(async () => {
+          const box = await editor.boundingBox();
+          return box && box.y >= 0 && box.y + box.height <= 540;
+        }).toBe(true);
+        await capture("draft");
+        await page.setViewportSize({ width, height: 900 });
+        await page.keyboard.press("Meta+Enter");
+        await chat.getByRole("list").getByText("Mobile follow-up", { exact: true }).waitFor({ timeout: 8000 });
+        await capture("queued");
+        // The modal handles Backspace only when focus is inside it and outside the editor.
+        await page.getByTestId("detail-chat-back").focus();
       }
-      expect(await chat.locator('textarea:visible, [contenteditable="true"]:visible').count()).toBe(0);
-      if (desktop) expect(await unread()).toBe(true);
-      const pressLink = async (action: "back" | "tab") => {
-        const button = page.getByTestId(`detail-chat-${action}`);
-        const fill = page.getByTestId(`detail-chat-${action}-fill`);
+      const pressBack = async () => {
+        const button = page.getByTestId("detail-chat-back");
+        const fill = page.getByTestId("detail-chat-back-fill");
         const background = () => fill.evaluate((node) => getComputedStyle(node).backgroundColor);
         const frame = await button.boundingBox();
         const rest = await background();
         await button.hover();
         await expect.poll(background).not.toBe(rest);
         const hover = await background();
-        await capture(action + "-hover");
+        await capture("back-hover");
         await page.mouse.down();
         await expect.poll(background).not.toBe(hover);
         expect(await background()).not.toBe(rest);
         expect(await button.boundingBox()).toEqual(frame);
         expect((await fill.boundingBox())!.height).toBe(32);
-        await capture(action + "-pressed");
+        await capture("back-pressed");
         await page.mouse.up();
       };
-      if (!desktop) {
-        await page.getByTestId("detail-chat-tab").hover();
-        const tabTip = page.getByTestId("board-tip").filter({ hasText: "Open in tab" });
-        await tabTip.waitFor({ timeout: 3000 });
-        await page.mouse.move(width / 2, 450);
-        await tabTip.waitFor({ state: "hidden", timeout: 3000 });
-      }
       const back = page.getByTestId("detail-chat-back");
-      const backTip = page.getByTestId("board-tip").filter({ hasText: "Back to messages (Backspace / Esc)" });
+      const backTip = page.getByTestId("board-tip").filter({ hasText: "Back to messages (Backspace)" });
       await back.hover();
       await backTip.waitFor({ timeout: 3000 });
       await capture("back-tip");
       await page.mouse.move(width / 2, 450);
       await backTip.waitFor({ state: "hidden", timeout: 3000 });
-      for (const key of ["Backspace", "Escape"]) {
+      // A running agent owns Escape once the composer has focus.
+      for (const key of desktop ? ["Backspace", "Escape"] : ["Backspace"]) {
         await page.keyboard.press(key);
         await chat.waitFor({ state: "detached", timeout: 5000 });
         await open.waitFor({ timeout: 5000 });
         expect(await page.getByTestId("detail-title").innerText()).toContain(desktop ? "Review export" : "Build index");
-        if (desktop) expect(await unread()).toBe(true);
-        if (key === "Backspace" || !desktop) {
+        if (desktop) expect(await unread()).toBe(false);
+        if (key === "Backspace") {
           await open.click();
           await chat.waitFor({ timeout: 8000 });
           if (!desktop) await page.getByRole("dialog").filter({ has: chat }).waitFor({ timeout: 5000 });
         }
       }
       if (!desktop) {
-        await pressLink("back");
+        await pressBack();
         await open.waitFor({ timeout: 8000 });
         expect(await chat.count()).toBe(0);
       }
@@ -200,21 +206,19 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
         await page.getByTestId(`task-card-${running}`).getByTestId("task-card-title").click();
         await page.getByTestId("detail-title").filter({ hasText: "Build index" }).waitFor();
         const stop = bar.getByTestId("detail-bar-stop");
-        // useActionFit starts at the square icon width until it measures the label.
-        await expect.poll(() => stop.evaluate((node) => {
-          const style = getComputedStyle(node);
-          return parseFloat(style.minWidth) > parseFloat(style.height);
-        })).toBe(true);
+        // Narrow toolbars may show just the Stop icon.
+        await stop.waitFor();
         const stopFrame = await stop.boundingBox();
         expect(stopFrame).not.toBeNull();
         await open.click();
         await chat.getByText(/Indexing/).first().waitFor({ timeout: 15_000 });
-        await expect.poll(() => stop.boundingBox()).toEqual(stopFrame);
-        expect(await bar.getByTestId("detail-bar-open").isVisible()).toBe(true);
+        expect(await bar.count()).toBe(0);
+        await chat.getByTestId("message-input-root").waitFor({ timeout: 8000 });
         await capture("running");
-        await stop.click();
-        await stop.getByText(/Confirm/i).waitFor({ timeout: 3000 });
         await back.click();
+        await expect.poll(() => stop.boundingBox()).toEqual(stopFrame);
+        await stop.click();
+        await expect.poll(() => stop.getAttribute("aria-label")).toMatch(/Confirm/i);
         const pending = await client.api.agents.create({
           config: { provider: "bp-lanes/lanes" }, cwd, title: "Check files", prompt: "hold:300 ask",
         });
@@ -238,49 +242,55 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
         await page.getByTestId("detail-title").filter({ hasText: "Long history" }).waitFor();
         await page.getByTestId("detail-prompt-more").waitFor({ timeout: 8000 });
         await page.getByTestId("detail-message-more").filter({ hasText: "Show less" }).waitFor({ timeout: 8000 });
-        // Markdown can grow after two identical scroll reads. Measure both edges
-        // in one frame and move the pointer without Playwright scrolling the link.
-        const bottom = () => open.evaluate((node) => {
-          const scroll = node.closest('[data-testid="detail-tab-messages-scroll"]')!;
-          const rect = node.getBoundingClientRect();
-          return {
-            content: scroll.scrollHeight,
-            viewport: scroll.clientHeight,
-            remaining: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop,
-            // Measure the link margin independently of the one-pixel scroll tolerance.
-            gap: scroll.firstElementChild!.getBoundingClientRect().bottom - rect.bottom,
-            height: rect.height,
-            x: rect.x + rect.width / 2,
-            y: rect.y + rect.height / 2,
-          };
-        });
+        // Markdown can grow after two identical scroll reads.
+        const messages = page.getByTestId("detail-tab-messages-scroll");
+        const bottom = () => messages.evaluate((scroll) => ({
+          content: scroll.scrollHeight,
+          viewport: scroll.clientHeight,
+          remaining: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop,
+        }));
         let lastHeight = 0;
         const atMessageEnd = async () => {
-          const { content, viewport, remaining, gap } = await bottom();
+          const { content, viewport, remaining } = await bottom();
           const stable = content === lastHeight;
           lastHeight = content;
-          return stable && content > viewport && Math.abs(remaining) <= 1 && Math.abs(gap - 12) < 0.5;
+          return stable && content > viewport && Math.abs(remaining) <= 1;
         };
         await expect.poll(atMessageEnd, { timeout: 8000, message: "Long history opens at the bottom" }).toBe(true);
-        const center = await bottom();
-        await page.mouse.move(center.x, center.y);
+        const button = bar.getByTestId("detail-bar-open");
+        const frame = (await open.boundingBox())!;
+        const adjacent = (await button.boundingBox())!;
+        expect(frame.y).toBe(adjacent.y);
+        expect(frame.height).toBe(adjacent.height);
+        expect(frame.x + frame.width).toBeLessThanOrEqual(adjacent.x);
+        await messages.evaluate((scroll) => { scroll.scrollTop = 0; });
+        await expect.poll(async () => (await bottom()).remaining).toBeGreaterThan(0);
+        expect(await open.boundingBox()).toEqual(frame);
+        await page.mouse.move(frame.x + frame.width / 2, frame.y + frame.height / 2);
         await expect.poll(() => open.evaluate((node) => node.matches(":hover"))).toBe(true);
-        await capture("bottom");
-        const frame = await bottom();
-        expect(frame.height).toBe(32);
-        expect(frame.gap).toBeCloseTo(12, 0);
-        const button = page.getByTestId("detail-bar-open");
+        await capture("pinned");
+        await messages.evaluate((scroll) => { scroll.scrollTop = scroll.scrollHeight; });
+        await expect.poll(atMessageEnd).toBe(true);
         expect(await button.getAttribute("data-bctip")).toBeNull();
         await open.click();
         await chat.getByText(/Entry 79/).first().waitFor({ timeout: 15_000 });
         const scrollable = () => chat.evaluate((root) => Array.from(root.querySelectorAll("div")).some((node) =>
           node.scrollHeight > node.clientHeight + 200 && ["auto", "scroll"].includes(getComputedStyle(node).overflowY)));
         await expect.poll(scrollable).toBe(true);
-        expect((await client.daemon.fetchAgent(history.id))?.agent.requiresAttention).toBe(true);
-        await button.click();
+        if (process.env.BP_DETAIL_CHAT_OPEN_IN_TAB) {
+          const action = chat.getByRole("button", { name: "Open conversation", exact: true });
+          await editor.click();
+          await page.keyboard.type("Keep my draft");
+          await action.hover({ timeout: 5000 });
+          await page.getByText("Open conversation", { exact: true }).first().waitFor({ timeout: 3000 });
+          await capture("composer-tip");
+          await action.click();
+        } else {
+          await page.getByTestId("detail-chat-open-tab").click();
+        }
         await page.getByTestId("detail-chat-page").waitFor({ state: "hidden", timeout: 10_000 });
         await expect.poll(async () => (await client.daemon.fetchAgent(history.id))?.agent.requiresAttention, { timeout: 10_000 }).toBe(false);
-        expect(await unread()).toBe(true);
+        expect(await unread()).toBe(false);
         const tab = page.getByTestId(`workspace-tab-agent_${history.id}`);
         const returnToDetails = async () => {
           await page.getByTestId("plugin-sidebar-better-paseo-tasks").click();
@@ -288,6 +298,11 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
           await page.getByTestId("detail-title").filter({ hasText: "Long history" }).waitFor({ timeout: 8000 });
         };
         await tab.waitFor({ timeout: 10000 });
+        if (process.env.BP_DETAIL_CHAT_OPEN_IN_TAB) {
+          await expect.poll(() => page.getByTestId("message-input-root").filter({ visible: true }).first()
+            .evaluate((root) => root.querySelector("textarea")?.value ?? root.querySelector('[contenteditable="true"]')?.textContent))
+            .toBe("Keep my draft");
+        }
         const tabGutters = await page.getByTestId("agent-chat-scroll").filter({ visible: true }).first()
           .evaluate((node) => {
             const style = getComputedStyle(node.firstElementChild!);
@@ -324,6 +339,36 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       await page.close();
     }
   }, 240_000);
+
+  it("sends a reply from the phone conversation and opens the same agent", async () => {
+    const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 390, height: 844 });
+    const client = await connect(daemon.host);
+    try {
+      const agent = await client.api.agents.create({
+        config: { provider: "bp-lanes/lanes" }, cwd, title: "Phone reply", prompt: "translation-test-echo Ready",
+      });
+      await page.getByText(/^Skip setup$/).click({ timeout: 10_000 }).catch(() => {});
+      await allowPlugin(page, 60_000);
+      await page.goto(`${web.url}/h/${serverId}/plugin/better-paseo/surface/tasks`);
+      await allowPlugin(page, 10_000);
+      await page.getByTestId("phone-stat-review").click({ timeout: 15000 });
+      await page.getByTestId(`task-card-${agent.id}`).click({ timeout: 15000 });
+      await page.getByTestId("detail-chat-open").click({ timeout: 10000 });
+      const chat = page.getByTestId("detail-chat");
+      await chat.locator('textarea:visible, [contenteditable="true"]:visible').click({ timeout: 15000 });
+      await page.keyboard.type("translation-test-echo phone reply");
+      await page.keyboard.press("Enter");
+      await chat.getByText(/phone reply/).nth(1).waitFor({ timeout: 15000 });
+      if (process.env.BP_WEB_HOST_DEBUG) await page.screenshot({ path: path.join(process.env.BP_WEB_HOST_DEBUG, "chat-390-sent.png") });
+      await page.getByTestId("detail-chat-open-tab").click();
+      await chat.waitFor({ state: "detached", timeout: 8000 });
+      await page.getByText(/phone reply/).nth(1).waitFor({ timeout: 15000 });
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+      await page.close();
+    }
+  }, 120_000);
 
   it("keeps Todo titles clear of the sidebar preview scrollbar", async () => {
     const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 1490, height: 900 });
@@ -562,7 +607,8 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
           await steps.waitFor();
         }
       }
-      await page.keyboard.press("Escape");
+      // The running agent's composer owns Escape after interaction with its timeline.
+      await page.keyboard.press("Backspace");
       await chat.waitFor({ state: "hidden", timeout: 3000 });
       expect(errors).toEqual([]);
     } finally {
@@ -610,4 +656,82 @@ describe.skipIf(!paseoBin() || !webHostAvailable())("conversation preview on the
       await page.close();
     }
   });
+
+  it("supports quoting from right-click and text-selection menus in the sidebar conversation", async () => {
+    const { page, serverId, errors } = await connectPage(browser, web.url, daemon.host, { width: 1600, height: 900 });
+    const client = await connect(daemon.host);
+    try {
+      await page.getByText(/^Skip setup$/).click({ timeout: 10_000 }).catch(() => {});
+      await allowPlugin(page, 60_000);
+      await page.goto(`${web.url}/h/${serverId}/plugin/better-paseo/surface/tasks`);
+      await allowPlugin(page, 10_000);
+      await page.getByTestId(`task-card-${id}`).click({ timeout: 20_000 });
+      await page.getByTestId("detail-chat-open").click({ timeout: 10_000 });
+      const chat = page.getByTestId("detail-chat");
+      const reply = chat.getByText(/Export ready/).nth(1);
+      await reply.waitFor({ timeout: 15_000 });
+      const composer = chat.locator("[data-composer-input]");
+      await composer.waitFor({ timeout: 10_000 });
+
+      // 1. Block right-click menu offers Quote and inserts into the sidebar composer.
+      await reply.click({ button: "right" });
+      const menu = page.getByTestId("reply-block-menu");
+      await menu.waitFor({ timeout: 5000 });
+      await menu.getByText("Quote", { exact: true }).click();
+      await expect.poll(() => composer.inputValue()).toContain("Export ready");
+      await composer.fill("");
+
+      // 2. Drag-selecting text shows the floating selection bar with Add to chat,
+      //    which inserts into the sidebar composer.
+      const selectWord = () => reply.evaluate((node) => {
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        const textNode = walker.nextNode();
+        if (!textNode || !textNode.textContent) return null;
+        const start = textNode.textContent.indexOf("Export");
+        if (start < 0) return null;
+        const range = document.createRange();
+        range.setStart(textNode, start);
+        range.setEnd(textNode, start + "Export".length);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        const rect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      });
+      const selectionPoint = await selectWord();
+      expect(selectionPoint).not.toBeNull();
+      const bar = page.locator("[data-bcselectionbar]");
+      await bar.waitFor({ state: "attached", timeout: 5000 });
+      await expect.poll(() => bar.evaluate((host) => {
+        const buttons = Array.from(host.shadowRoot?.querySelectorAll("button") ?? []);
+        const add = buttons.find((item) => item.dataset.label === "Add to chat");
+        return add ? !add.hidden : false;
+      })).toBe(true);
+      await bar.evaluate((host) => {
+        const buttons = Array.from(host.shadowRoot?.querySelectorAll("button") ?? []);
+        const add = buttons.find((item) => item.dataset.label === "Add to chat");
+        add?.click();
+      });
+      await expect.poll(() => composer.inputValue()).toContain("Export");
+      await composer.fill("");
+
+      // 3. Right-clicking the selection offers Quote selected and inserts into the sidebar composer.
+      await page.mouse.move(0, 0);
+      const point2 = await selectWord();
+      expect(point2).not.toBeNull();
+      const box = (await reply.boundingBox())!;
+      await reply.click({
+        button: "right",
+        position: { x: Math.max(2, point2!.x - box.x), y: Math.max(2, point2!.y - box.y) },
+      });
+      await menu.getByText("Quote selected", { exact: true }).waitFor({ timeout: 5000 });
+      await menu.getByText("Quote selected", { exact: true }).click();
+      await expect.poll(() => composer.inputValue()).toContain("Export");
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+      await page.close();
+    }
+  }, 120_000);
 });
