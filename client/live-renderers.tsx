@@ -41,9 +41,7 @@ import { standardFoldActive } from "./tools/standard-fold";
 import { useHoldRunningCard } from "./state/running-card-holders";
 import { setPromptUsage, usePromptUsage } from "./state/prompt-usage";
 import { useAgentMessageSender } from "./state/agent-message-senders";
-import { legacyPillRequest } from "./timeline-level-control";
 import { useFooterModel } from "./state/footer-model";
-import { useDetectHostTurnFooter, useHostDrawsTurnFooter } from "./state/host-turn-footer";
 import { type AssistantRowData } from "./assistant-transform";
 import { isSystemErrorReply } from "./assistant-text";
 import { HOST_REWIND_MENU } from "./ui/host-rewind";
@@ -194,7 +192,7 @@ function BlockPlacement({ agentId, timestamp, kind, children }: {
   const value = useMemo(() => ({ agentId, at, kind }), [agentId, at, kind]);
   // Work held back until the chat has drawn waits for the first row (`startup-settled.ts`).
   useEffect(noteTimelineRowShown, []);
-  return <BlockPlacementContext.Provider value={value}>{legacyPillRequest(agentId)}{children}</BlockPlacementContext.Provider>;
+  return <BlockPlacementContext.Provider value={value}>{children}</BlockPlacementContext.Provider>;
 }
 
 function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPayload>) {
@@ -863,8 +861,6 @@ function LiveAssistantMessageRenderer({
     return registerAssistantReply(paseo, agentId, replyAt, messageText);
   }, [registersReply, paseo, agentId, replyAt, messageText]);
 
-  // Above a 0.17.5+ host's turn footer the reply's own footer comes last.
-  const hostFooter = useHostDrawsTurnFooter();
   const compensated = preferences.compactReplySpacing && !streaming && rowBelow;
   const footer = (
     <TurnFooter
@@ -920,15 +916,12 @@ function LiveAssistantMessageRenderer({
         <ReplyTurnWork agentId={agentId} at={timestamp.getTime()} text={messageText} handover={isTail && !turnRunning}
           tokens={tokens} compact={layout.compact} />
       ) : null}
-      {/* A streaming row only observes completion usage; the visible footer
-          still belongs exclusively to the final reply of a completed turn. */}
-      {!envelope && !hasNativeFooter && !hostFooter ? footer : null}
       <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
       <TimelineTail agentId={agentId} tokens={tokens} compact={layout.compact} isTail={isTail} at={timestamp.getTime()} kind="reply"
         drawWork={turnRunning} />
       {/* Above the host's own footer the row comes last, so taking back the
           host's room pulls that footer up to it and over nothing else. */}
-      {!envelope && !hasNativeFooter && hostFooter ? footer : null}
+      {!envelope && !hasNativeFooter ? footer : null}
     </View>
   );
 }
@@ -983,10 +976,7 @@ const ReplyTurnWork = memo(function ReplyTurnWork({ agentId, at, text, handover,
   const pending = !settled.work && running.work && running.work.running && at >= running.work.since ? running.work : null;
   const work = settled.work ?? pending;
   useHoldRunningCard(agentId, pending !== null && work === pending);
-  const hostDrawsFooter = useHostDrawsTurnFooter();
-  const hasNativeFooter = useHasNativeTurnFooter();
-  const flushBottom = hostDrawsFooter || hasNativeFooter;
-  return work ? <TurnWorkCard agentId={agentId} at={at} work={work} store={settled.store} tokens={tokens} compact={compact} flushBottom={flushBottom} /> : null;
+  return work ? <TurnWorkCard agentId={agentId} at={at} work={work} store={settled.store} tokens={tokens} compact={compact} flushBottom /> : null;
 });
 
 /**
@@ -1131,8 +1121,6 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
 }) {
   const currentProvider = useAgent(agentId, (agent) => agent.provider);
   const agentName = turnProvider ?? currentProvider;
-  const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
-  const hostDraws = useDetectHostTurnFooter(workspaceId);
   const cwd = useAgent(agentId, (agent) => agent.cwd);
   const paseo = usePaseo();
   const modelId = turnModel ?? telemetry?.model ?? null;
@@ -1146,7 +1134,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
     thinkingLabel={model.thinkingLabel}
     durationMs={durationMs} startedAt={startedAt} usage={usage} telemetry={telemetry} tokens={tokens} compact={compact}
-    hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} />;
+    hostFooter={hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE} />;
 }
 
 /**

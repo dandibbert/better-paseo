@@ -1,7 +1,7 @@
 {
   "name": "better-paseo",
-  "version": "1.10.1",
-  "build": 202612232245,
+  "version": "1.11.0",
+  "build": 202612271659,
   "private": true,
   "description": "Paseo plugin: every agent on one board across your phone, pad, and desktop, with a clearer, faster chat timeline",
   "license": "MIT",
@@ -26,8 +26,8 @@
     "remend": "1.4.0"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.16.0",
-    "@getpaseo/plugin": "0.16.0",
+    "@getpaseo/client": "0.20.0",
+    "@getpaseo/plugin": "0.20.0",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^22.15.3",
     "@types/react": "~19.2.0",

@@ -448,6 +448,7 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
     await act(async () => {
       renderer = TestRenderer.create(
         React.createElement(TasksBoardScreen, {
+          openScreen: vi.fn(),
           theme,
           host: { id: "host-1", label: "Local" },
           layout: { compact: false, platform: "web" },
@@ -482,6 +483,7 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
     await act(async () => {
       renderer!.update(
         React.createElement(TasksBoardScreen, {
+          openScreen: vi.fn(),
           theme,
           host: { id: "host-1", label: "Local" },
           layout: { compact: false, platform: "web" },
@@ -501,6 +503,7 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
     await act(async () => {
       renderer = TestRenderer.create(
         React.createElement(TasksBoardScreen, {
+          openScreen: vi.fn(),
           theme,
           host: { id: "host-1", label: "Local" },
           layout: { compact: true, platform: "ios" },
@@ -552,6 +555,7 @@ describe("Tasks board Mark All Read & Archive All UI", () => {
     await act(async () => {
       renderer = TestRenderer.create(
         React.createElement(TasksBoardScreen, {
+          openScreen: vi.fn(),
           theme,
           host: { id: "host-1", label: "Mac Mini" },
           layout: { compact: false, platform: "web" },

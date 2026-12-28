@@ -7,7 +7,6 @@ import { pluginDataDir } from "./plugin-data";
 import { sessionSpendRpc } from "../shared/session-spend-rpc";
 import { sessionSpend } from "./session-spend";
 import { withWorkspaceApi, workspaceApi } from "./tasks/provider-subagents";
-import { onHookEvent } from "./hooks";
 import { canAutoReadTimeline } from "../shared/auto-read-timeline";
 import { isClaudeErrorReply } from "../shared/error-reply";
 import { createAntigravityDbReader, summarizeAgyTurn, type AntigravityDbReader } from "./antigravity-db";
@@ -154,7 +153,7 @@ export function registerTurnUsageServer(
   const ending = new Map<string, Promise<void>>();
   const key = (agentId: string, turnId: string) => `${agentId}\n${turnId}`;
 
-  onHookEvent(server, "agent.turn.before", ({ agent, turnId }, context) => {
+  server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
     if (!turnId) return;
     const entry: TurnStartSnapshot = { at: now() };
     const paseo = context?.paseo;
@@ -174,7 +173,7 @@ export function registerTurnUsageServer(
     if (starts.size > STARTS_KEPT) starts.delete(starts.keys().next().value!);
   });
 
-  onHookEvent(server, "agent.turn.after", (event, context) => {
+  server.addHook("agent.turn.after", async (event, context) => {
     const { agent, turnId, outcome } = event;
     // Paseo 0.14 and 0.15 send the turn's items; 0.16 sends none.
     const timeline = (event as { timeline?: readonly TurnItem[] }).timeline;
