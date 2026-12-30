@@ -5,7 +5,8 @@ import { ProviderLogo } from "./provider-logo";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import { useEnhancerPreferences } from "../preferences";
 import { toolbarLabel } from "../i18n/toolbar-strings";
-import { resolveLanguage } from "../i18n/settings-strings";
+import { BCP47_LOCALE } from "../../shared/i18n";
+import { resolveLanguage, resolveUiLocale } from "../i18n/settings-strings";
 import type { SettingsLanguagePreference } from "../i18n/settings-strings";
 import { CopyButton } from "../ui/copy-button";
 import { formatFullStamp, formatDuration } from "../ui/time";
@@ -49,7 +50,7 @@ export function useFooterDetailsWidth(): number {
  */
 export function FooterDetails({ agentName, modelId, modelName, thinkingLabel, startedAt, completedAt, durationMs, usage, telemetry, tokens }: FooterDetailsProps) {
   const { language } = useEnhancerPreferences();
-  const locale = resolveLanguage(language) === "zh" ? "zh-CN" : "en-US";
+  const locale = BCP47_LOCALE[resolveUiLocale(language)];
   const rows: Array<{ label: string; icon: string; provider?: string | null; value: string; copyText?: string; copyLabel?: string }> = [];
   if (modelName) rows.push({ label: "Model name", icon: "Copy", provider: agentName, value: modelName, copyText: modelId ?? undefined, copyLabel: "Copy model name" });
   if (thinkingLabel) rows.push({ label: "Thinking level", icon: "Brain", value: thinkingLabel, copyLabel: "Copy thinking level" });

@@ -636,10 +636,10 @@ interface TurnTokenLookup {
   failed?: boolean;
 }
 
-interface ColdClaudeTurn {
+interface ColdTurn {
   endedAt: number;
   attempted: boolean;
-  zeroResponses: number;
+  unconfirmedResponses: number;
   retryAfter?: number;
 }
 
@@ -1478,13 +1478,29 @@ interface TaskStore {
   refreshUnreads(): void;
   refreshSubagentArchives(): void;
   refreshMarks(): Promise<boolean>;
+  beginRemoteMarks(): (snapshot: RpcOutput<typeof tasksSyncRpc>) => boolean;
   openedAgent(id: string): void;
   requestProjectIcon(projectId: string): void;
 }
 
-const stores = new WeakMap<PaseoApi, TaskStore>();
+let stores = new WeakMap<PaseoApi, TaskStore>();
+
+// The same client can outlive its permissions. Retire the entire store:
+// in-flight work still addresses the old one, never a new role's snapshot.
+export function resetTaskStores(): void {
+  releaseTasksHolds();
+  stores = new WeakMap();
+}
 /** Daemons of other hosts (`getPaseoClient`), read for the all-hosts board without this plugin's server. */
 const remoteApis = new WeakSet<PaseoApi>();
+const revokedApis = new WeakSet<PaseoApi>();
+
+// Re-grants always get a fresh API. An old board's cleanup must not keep
+// the revoked one warm, including a hold taken before revocation.
+export function revokeRemoteTasksApi(api: PaseoApi): void {
+  revokedApis.add(api);
+  stores.get(api)?.dropHolds();
+}
 /** An API that routes agent handles by host (`routeAgentsApi`), to the board's own API whose store it shares. */
 const routeBase = new WeakMap<PaseoApi, PaseoApi>();
 
@@ -1594,8 +1610,8 @@ function createStore(api: PaseoApi): TaskStore {
   let iconBatch: Map<string, Array<(icon: ProjectIconData | null) => void>> | null = null;
   const lastTurns = new Map<string, TurnSpan>();
   const turnTokenLookups = new Map<string, TurnTokenLookup>();
-  /** A cold zero-token ledger entry can get one error backfill when its session loads. */
-  const coldClaudeTurns = new Map<string, ColdClaudeTurn>();
+  /** A cold ledger entry can get one error backfill when its session loads. */
+  const coldTurns = new Map<string, ColdTurn>();
   /** The plugin server's error for each agent's latest recorded turn, when it had one. */
   const turnErrors = new Map<string, TurnError>();
   /** The cost each agent's latest costed turn ended on, as the plugin server recorded it. */
@@ -1606,7 +1622,8 @@ function createStore(api: PaseoApi): TaskStore {
   /** The running turns' starts, by agent, so the update that ends one can time it. */
   const workingSince = new Map<string, number | null>();
   /** Agents whose closing is being checked for a delete (`checkGone`). */
-  const goneChecks = new Map<string, { timer?: ReturnType<typeof setTimeout> }>();
+  type GoneCheck = { timer?: ReturnType<typeof setTimeout>; again?: boolean };
+  const goneChecks = new Map<string, GoneCheck>();
   /** The newest `updatedAt` applied for each agent, kept after its record goes, so a late update is known stale. */
   const latestUpdates = new Map<string, number>();
   // A list remove can precede the initializing snapshot of an already idle session.
@@ -2417,6 +2434,22 @@ function createStore(api: PaseoApi): TaskStore {
     return shown !== undefined && Boolean(belongsToActiveList(WAITING_KEY, shown));
   }
 
+  // By-id reads can restore local membership without restoring the daemon's.
+  // Only a live upsert for this exact entry proves its subscription holds it.
+  const liveSources = new WeakMap<AgentEntry, string>();
+  function heldByLiveList(id: string): boolean {
+    const entry = entries.get(id);
+    const key = entry && liveSources.get(entry);
+    return key !== undefined && subscriptions.has(key) && Boolean(sourceMembers.get(key)?.has(id));
+  }
+
+  function hasDonePageMember(id: string): boolean {
+    for (const [key, members] of sourceMembers) {
+      if (key.startsWith("done-page-") && members.has(id)) return true;
+    }
+    return false;
+  }
+
   function reconcileMember(key: string, agent: PaseoAgent) {
     const members = sourceMembers.get(key);
     if (!members) return;
@@ -2550,6 +2583,10 @@ function createStore(api: PaseoApi): TaskStore {
         });
         return;
       }
+      if (agent.status !== "closed" && !isArchived(agent)) {
+        clearGoneCheck(agent.id);
+        clearPageError(`gone:${agent.id}`);
+      }
       if (sourceKey === DONE_SUBSCRIPTION) {
         if (isDone(agent) && (!isArchived(agent) || keepsArchived(agent))) {
           sourceMembers.get(DONE_SUBSCRIPTION)?.add(agent.id);
@@ -2564,6 +2601,8 @@ function createStore(api: PaseoApi): TaskStore {
         }
       }
       updateRecord(agent, payload.project ?? null);
+      const entry = entries.get(agent.id);
+      if (entry?.agent === agent) liveSources.set(entry, sourceKey);
       // Held by no other list, it goes; a done list that serves (landed or
       // still to answer) carries the same update and takes the task (it goes
       // there, not off the board and back). One that fails or is lost lets
@@ -2582,7 +2621,9 @@ function createStore(api: PaseoApi): TaskStore {
         if (shown && doneConsumers > 0 && !servingList(DONE_SUBSCRIPTION) && shown.status !== "running" && shown.status !== "initializing"
           && !sourceMembers.get(STATUS_KEY)?.has(payload.agentId) && !sourceMembers.get(ATTENTION_KEY)?.has(payload.agentId)) {
           confirmAgent(payload.agentId);
+          return;
         }
+        checkRemovedCard(payload.agentId, sourceKey, false);
         return;
       }
       // The daemon sends a remove to every list that told of the agent and no
@@ -2630,8 +2671,17 @@ function createStore(api: PaseoApi): TaskStore {
           requireConfirm(id);
         }
       }
-      if (entries.has(payload.agentId)) checkGone(payload.agentId);
+      checkRemovedCard(payload.agentId, sourceKey, Boolean(wasMember));
     }
+  }
+
+  function checkRemovedCard(id: string, sourceKey: string, wasMember: boolean) {
+    if (!entries.has(id) || heldByLiveList(id)) return;
+    // A paged-in card still gets its own done-list remove. Without that
+    // subscription, another list's remove may be the only archive signal.
+    if (!wasMember && sourceKey !== DONE_SUBSCRIPTION && subscriptions.has(DONE_SUBSCRIPTION)
+      && !staleChecked.has(id) && hasDonePageMember(id)) return;
+    checkGone(id);
   }
 
   // An agent can leave one subscription before another sends its new state.
@@ -2686,17 +2736,25 @@ function createStore(api: PaseoApi): TaskStore {
    * archived.
    */
   function checkGone(id: string, attempt = 0, failures = 0) {
-    if (goneChecks.has(id)) return;
-    const check: { timer?: ReturnType<typeof setTimeout> } = {};
+    const pending = goneChecks.get(id);
+    if (pending) {
+      // A timer will read the new state. An in-flight read already took its
+      // snapshot, so coalesce later notifications into one more lookup.
+      if (pending.timer === undefined) pending.again = true;
+      return;
+    }
+    const check: GoneCheck = {};
     goneChecks.set(id, check);
     check.timer = setTimeout(() => {
       if (goneChecks.get(id) !== check) return;
-      if (!entries.has(id)) {
+      const current = entries.get(id)?.agent;
+      if (!current || (current.status !== "closed" && !isArchived(current) && heldByLiveList(id))) {
         goneChecks.delete(id);
-        // Already taken off (a snapshot no longer had it): nothing is left to check.
+        // Already taken off or held live in a non-closed state: nothing is left to check.
         clearPageError(`gone:${id}`);
         return;
       }
+      check.timer = undefined;
       const asked = recordClock;
       void performanceLog.measure("agents.refresh.gone", () => api.agents.ref(id).refresh()).then((result) => {
         if (goneChecks.get(id) !== check) return;
@@ -2705,11 +2763,12 @@ function createStore(api: PaseoApi): TaskStore {
         // Restored, prompted or archived again meanwhile: the newer state
         // stands; still closed, it is checked again from that state.
         if (changedSince(id, asked)) {
-          if (entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
+          if (check.again || entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
           return;
         }
         if (result && !isArchived(result.agent)) {
           if (result.agent.status === "closed" && attempt + 1 < GONE_CHECK_DELAYS_MS.length) checkGone(id, attempt + 1);
+          else if (check.again) checkGone(id, attempt);
           return;
         }
         // Archived while the archived lane is on: the card moves there, held by the list that read it.
@@ -2729,7 +2788,7 @@ function createStore(api: PaseoApi): TaskStore {
         // Its record changed since (running again, archived): this read no
         // longer decides anything; still closed, check again from that state.
         if (changedSince(id, asked)) {
-          if (entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
+          if (check.again || entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
           return;
         }
         // The card stays as it was (an archive may be waiting on this read):
@@ -2743,6 +2802,9 @@ function createStore(api: PaseoApi): TaskStore {
             goneChecks.delete(id);
             checkGone(id, attempt, failures + 1);
           }, delay);
+        } else if (check.again) {
+          // Check the new notification without resetting the retry budget.
+          checkGone(id, attempt, failures);
         }
       });
     }, GONE_CHECK_DELAYS_MS[attempt]);
@@ -3557,7 +3619,7 @@ function createStore(api: PaseoApi): TaskStore {
     if (!needsTokens) turnTokenLookups.delete(agent.id);
     else if (retryLookup) lookup.failed = false;
     const needsLookup = newLookup || retryLookup;
-    const coldTurn = coldClaudeTurns.get(agent.id);
+    const coldTurn = coldTurns.get(agent.id);
     const canBackfill = coldTurn !== undefined && !coldTurn.attempted && known?.endedAt === coldTurn.endedAt &&
       turnErrors.get(agent.id)?.endedAt !== coldTurn.endedAt &&
       coldTurn.retryAfter !== (recordStamps.get(agent.id) ?? 0) &&
@@ -3596,22 +3658,22 @@ function createStore(api: PaseoApi): TaskStore {
     if (!loader) return;
     const loadBatch = (batch: string[]) => {
       const lookups = new Map(batch.map((id) => [id, turnTokenLookups.get(id)]));
-      const backfills = new Map<string, ColdClaudeTurn>();
-      const coldClaude = new Set(batch.filter((id) => {
+      const backfills = new Map<string, ColdTurn>();
+      const coldAgents = new Set(batch.filter((id) => {
         const agent = entries.get(id)?.agent;
-        if (agent?.provider !== "claude") return false;
+        if (agent?.provider !== "claude" && agent?.provider !== "antigravity") return false;
         if (!canAutoReadTimeline(agent)) return true;
-        const coldTurn = coldClaudeTurns.get(id);
+        const coldTurn = coldTurns.get(id);
         if (coldTurn && !coldTurn.attempted) {
           coldTurn.attempted = true;
           backfills.set(id, coldTurn);
         }
         return false;
       }));
-      const retryBackfill = (id: string, backfill: ColdClaudeTurn, receivedZero = false) => {
-        if (coldClaudeTurns.get(id) !== backfill) return;
-        // One retry covers the cold race without polling legitimate zero-token turns.
-        if (receivedZero && ++backfill.zeroResponses > 1) return;
+      const retryBackfill = (id: string, backfill: ColdTurn, unconfirmed = false) => {
+        if (coldTurns.get(id) !== backfill) return;
+        // The server may still see a cold session. Retry once on a later snapshot.
+        if (unconfirmed && ++backfill.unconfirmedResponses > 1) return;
         backfill.attempted = false;
         // Require another accepted snapshot, including when the daemon read the agent as cold.
         backfill.retryAfter = recordStamps.get(id) ?? 0;
@@ -3633,14 +3695,16 @@ function createStore(api: PaseoApi): TaskStore {
               lookup.failed = false;
             }
             const knownError = turnErrors.get(turn.agentId);
-            const zero = !turn.error && turn.tokens?.inputTokens === 0 && turn.tokens.outputTokens === 0;
-            const coldZero = coldClaude.has(turn.agentId) && zero;
+            // Antigravity can stop at the limit with any usage, including none.
+            const mayNeedTail = !turn.error && (agent?.provider === "antigravity" ||
+              (turn.tokens?.inputTokens === 0 && turn.tokens.outputTokens === 0));
+            const coldRead = coldAgents.has(turn.agentId) && mayNeedTail;
             const backfill = backfills.get(turn.agentId);
-            const unconfirmed = zero && backfill?.endedAt === turn.endedAt;
+            const unconfirmed = mayNeedTail && backfill?.endedAt === turn.endedAt;
             if (unconfirmed) retryBackfill(turn.agentId, backfill, true);
             const errorChanged = turn.error
               ? knownError?.message !== turn.error || knownError.endedAt !== turn.endedAt
-              : knownError !== undefined && (knownError.endedAt < turn.endedAt || !coldZero && !unconfirmed && knownError.endedAt === turn.endedAt);
+              : knownError !== undefined && (knownError.endedAt < turn.endedAt || !coldRead && !unconfirmed && knownError.endedAt === turn.endedAt);
             if (errorChanged) {
               if (turn.error) turnErrors.set(turn.agentId, { endedAt: turn.endedAt, message: turn.error });
               else turnErrors.delete(turn.agentId);
@@ -3648,9 +3712,9 @@ function createStore(api: PaseoApi): TaskStore {
             const costChanged = turn.totalCostUsd !== undefined && turnCosts.get(turn.agentId) !== turn.totalCostUsd;
             if (costChanged) turnCosts.set(turn.agentId, turn.totalCostUsd!);
             if (newer) lastTurns.set(turn.agentId, { startedAt: turn.startedAt ?? null, endedAt: turn.endedAt });
-            if (agent && coldZero && (newer || known.endedAt === turn.endedAt) && knownError?.endedAt !== turn.endedAt &&
-                coldClaudeTurns.get(turn.agentId)?.endedAt !== turn.endedAt) {
-              coldClaudeTurns.set(turn.agentId, { endedAt: turn.endedAt, attempted: false, zeroResponses: 0 });
+            if (agent && coldRead && (newer || known.endedAt === turn.endedAt) && knownError?.endedAt !== turn.endedAt &&
+                coldTurns.get(turn.agentId)?.endedAt !== turn.endedAt) {
+              coldTurns.set(turn.agentId, { endedAt: turn.endedAt, attempted: false, unconfirmedResponses: 0 });
               // The positive snapshot may have arrived while the cold lookup was pending.
               if (canAutoReadTimeline(agent)) requestLastTurnFor(agent);
             }
@@ -4896,13 +4960,22 @@ function createStore(api: PaseoApi): TaskStore {
     });
   }
 
+  function canSkipWindowRescan(): boolean {
+    return !archivedAsked
+      && currentHistoryScan !== null
+      && historyScanResult === "landed"
+      && refreshing === null
+      && (sourceMembers.get(historyScanKey)?.size ?? 0) === 0
+      && !pageErrors.has(historyScanKey);
+  }
+
   function setHistoryWindow(owner: object, window: DoneWindow | undefined) {
     const before = historyWindowSet().join(",");
     if (window === undefined) historyWindows.delete(owner);
     else historyWindows.set(owner, window);
     if (historyWindows.size > 0) retainedHistoryWindows = [...new Set(historyWindows.values())].sort();
     retainKnownHistory();
-    if (before !== historyWindowSet().join(",") && doneConsumers > 0) {
+    if (before !== historyWindowSet().join(",") && doneConsumers > 0 && !canSkipWindowRescan()) {
       const sequence = ++historyScanSequence;
       queueMicrotask(() => {
         if (sequence === historyScanSequence && historyConsumers > 0) startHistoryScan(undefined, true);
@@ -5274,7 +5347,7 @@ function createStore(api: PaseoApi): TaskStore {
     iconRequests.clear();
     lastTurns.clear();
     turnTokenLookups.clear();
-    coldClaudeTurns.clear();
+    coldTurns.clear();
     turnErrors.clear();
     turnCosts.clear();
     lastTurnAsked.clear();
@@ -6227,10 +6300,25 @@ function createStore(api: PaseoApi): TaskStore {
     refreshUnreads,
     refreshSubagentArchives,
     refreshMarks,
+    beginRemoteMarks() {
+      const run = generation;
+      const read = ++readRequest;
+      const unread = ++unreadRequest;
+      return (snapshot) => {
+        if (local || run !== generation || revokedApis.has(api) || stores.get(api) !== store) return false;
+        if (!snapshot.reads || !snapshot.unreads) return false;
+        applyAgentMarks(read, snapshot.reads, unread, snapshot.unreads, "agent");
+        return true;
+      };
+    },
     openedAgent,
     requestProjectIcon,
   };
   return store;
+}
+
+export function beginRemoteMarks(api: PaseoApi) {
+  return getStore(api).beginRemoteMarks();
 }
 
 function getStore(given: PaseoApi): TaskStore {
@@ -6263,7 +6351,7 @@ export function useTasks(paseo: PaseoApi, options: TasksOptions, beforeRelease?:
   const subscribe = useMemo(() => (listener: () => void) => {
     const release = store.subscribe(listener, { board: true, done: options.includeDone, historyScan: "board" });
     return () => {
-      beforeRelease?.(paseo);
+      if (stores.get(baseApi(paseo)) === store) beforeRelease?.(paseo);
       release();
     };
   }, [store, paseo, options.includeDone, beforeRelease]);
@@ -6389,7 +6477,7 @@ export function setTasksArchivedLane(paseo: PaseoApi, on: boolean): void {
  * nothing.
  */
 export function holdTasks(paseo: PaseoApi, reason: TasksHoldReason, ms: number | null): void {
-  getStore(paseo).hold(reason, ms);
+  if (!revokedApis.has(baseApi(paseo))) getStore(paseo).hold(reason, ms);
 }
 
 /**

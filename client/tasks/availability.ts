@@ -122,7 +122,7 @@ export async function checkTaskAvailabilityBatch(
 }
 
 /** Only an open, visible board probes its host; no timer or filesystem work per card. */
-export function useTaskAvailability(tasks: TasksHandle, visible: boolean, hostId: string) {
+export function useTaskAvailability(tasks: TasksHandle, visible: boolean, hostId: string, enabled = true) {
   const load = useRpc(tasksAvailabilityRpc);
   const latest = useRef(load);
   latest.current = load;
@@ -138,7 +138,7 @@ export function useTaskAvailability(tasks: TasksHandle, visible: boolean, hostId
   const key = JSON.stringify([...cards.values()].map((card) => [card.id, card.location.cwd, card.location.workspaceId, card.provider, card.model, card.archived]));
   const apply = useCallback((entries: Array<{ agentId: string; availability: TaskAvailability }>, success = true) => store.apply(hostId, entries, success), [store, hostId]);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !enabled) return;
     let cancelled = false;
     let generation = 0;
     let current = new Map<string, string>();
@@ -221,7 +221,7 @@ export function useTaskAvailability(tasks: TasksHandle, visible: boolean, hostId
       }
     } };
     return () => { cancelled = true; clearTimeout(timer); polling.current = null; };
-  }, [visible, apply, store, hostId]);
+  }, [enabled, visible, apply, store, hostId]);
   useEffect(() => { if (visible) polling.current?.update(key); }, [key, visible, store, hostId]);
   const check = useCallback(async (agentId: string, operation: TaskOperation) => {
     store.advance(hostId, agentId);
@@ -239,5 +239,5 @@ export function useTaskAvailability(tasks: TasksHandle, visible: boolean, hostId
     for (const agentId of agentIds) store.advance(hostId, agentId);
     return checkTaskAvailabilityBatch(latest.current, agentIds, operation, apply, () => scope.current === hostId);
   }, [apply, hostId, store]);
-  return { tasks: useMemo(() => withTaskAvailability(tasks, states, cache), [tasks, tasks.lanes, tasks.byId, states, cache]), check, checkMany };
+  return { tasks: useMemo(() => enabled ? withTaskAvailability(tasks, states, cache) : tasks, [enabled, tasks, tasks.lanes, tasks.byId, states, cache]), check, checkMany };
 }

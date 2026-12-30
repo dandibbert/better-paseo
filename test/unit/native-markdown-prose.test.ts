@@ -11,7 +11,7 @@ const input = vi.hoisted(() => ({ hover: false }));
 vi.mock("../../client/ui/use-input-capabilities", () => ({
   useInputCapabilities: () => ({ hover: input.hover, touch: !input.hover, compact: false, native: !input.hover }),
 }));
-vi.mock("react-native", async () => ({ ...await import("./helpers/rn-mock"), UIManager: { hasViewManagerConfig: () => true } }));
+vi.mock("react-native", () => import("./helpers/rn-mock"));
 vi.mock("../../client/ui/use-copy", () => ({ useCopy: () => ({ copy }) }));
 const hostMarkdownControl = vi.hoisted(() => ({
   available: false,
@@ -41,7 +41,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 // The SDK keeps its RPC callback stable while context and contract are unchanged.
 const emptyRpc = vi.hoisted(() => async () => null);
-vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : emptyRpc, usePaseo: () => null, openExternalUrl }));
+vi.mock("@getpaseo/plugin/client", () => ({ useWorkspaceLayout: () => ({ open: vi.fn() }), useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : emptyRpc, usePaseo: () => null, openExternalUrl }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
@@ -507,6 +507,38 @@ describe("iOS Markdown prose", () => {
     expect(link.props.onLongPress).toBeUndefined();
     await act(async () => renderer.unmount());
   });
+  it("copies a web link on a hold on iOS native prose and opens it on a tap", async () => {
+    const open = vi.spyOn(Linking, "openURL");
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownProse,
+      { context, style: context.styles.paragraph, tokens: inline("[docs](https://example.com)") }));
+    });
+    const props = native(renderer)[0]!.props;
+    // With the preview off the native view reports a hold and shows no menu of its own.
+    expect(props.enableLinkPreview).toBe(false);
+    await act(async () => props.onLinkLongPress({ nativeEvent: { url: "bc-prose://0" } }));
+    expect(copy).toHaveBeenCalledExactlyOnceWith("https://example.com", { feedback: "toast", label: "Copy link" });
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => props.onLinkLongPress({ nativeEvent: { url: "bc-prose://999" } }));
+    expect(copy).toHaveBeenCalledTimes(1);
+    props.onLinkPress({ nativeEvent: { url: "bc-prose://0" } });
+    expect(open).toHaveBeenCalledWith("https://example.com");
+    await act(async () => renderer.unmount());
+  });
+  it("copies a held web link beside a path on iOS native prose and leaves a held path alone", async () => {
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(PathContext.Provider,
+      { value: { roots: [], mode: "relative", cwd: "/project" } },
+      React.createElement(MarkdownProse, { context, style: context.styles.paragraph,
+        tokens: inline("`src/a.ts:42` [docs](https://example.com)") })));
+    });
+    const props = native(renderer)[0]!.props;
+    await act(async () => props.onLinkLongPress({ nativeEvent: { url: "bc-prose://1" } }));
+    expect(copy).toHaveBeenCalledExactlyOnceWith("https://example.com", { feedback: "toast", label: "Copy link" });
+    await act(async () => props.onLinkLongPress({ nativeEvent: { url: "bc-prose://path/0" } }));
+    expect(copy).toHaveBeenCalledTimes(1);
+    await act(async () => renderer.unmount());
+  });
   it("opens a text file link in the details panel on a phone instead of copying it", async () => {
     const { updateEnhancerPreferences, resetEnhancerPreferences } = await import("../../client/preferences");
     const { BlockPlacementContext } = await import("../../client/details/contracts");
@@ -768,7 +800,7 @@ describe("search decoration in Markdown", () => {
     const marks = renderer.root.findAll((node) => typeof node.type === "string" && (node.type === "mark" || node.props.style?.backgroundColor === "#FBE7A1"));
     expect(marks.length).toBeGreaterThanOrEqual(4);
     expect(native(renderer)).toHaveLength(0);
-    if (platform === "ios") expect(renderer.root.findAll((node) => String(node.type) === "RNUITextViewChild" && node.props.text === "Sche").length).toBeGreaterThan(0);
+    if (platform === "ios") expect(marks.some((node) => node.children.includes("Sche"))).toBe(true);
     await act(async () => renderer.update(React.createElement(MarkdownView, { text: source, tokens, variant: "compact" })));
     expect(renderer.root.findAll((node) => String(node.type) === "mark")).toHaveLength(0);
     await act(async () => renderer.unmount());

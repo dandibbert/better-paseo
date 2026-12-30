@@ -560,12 +560,19 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
         row("[System Error] API Error: Request blocked before it reached Anthropic's API (HTTP 403) · supported regions: https://anthropic.com/supported-countries", 1000),
         row("API Error: 529 Overloaded", 2000),
         row("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.", 2500),
+        row("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h40m29s.\n", 2600),
+        row("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h40m17s.\n", 2700),
+        row("\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h24m2s.\n", 2750),
+        row("\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h21m32s.\n", 2770),
+        row("⚠ Review the changes before merging.", 2800),
         row("Normal reply mentioning [System Error] in the middle.", 3000),
       ));
     });
     try {
       const nodes = renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === "reply-markdown");
-      expect(nodes.map((node) => node.props.tone)).toEqual(["warning", "warning", "warning", "default"]);
+      expect(nodes.map((node) => node.props.tone)).toEqual([
+        "warning", "warning", "warning", "warning", "warning", "warning", "warning", "default", "default",
+      ]);
     } finally {
       act(() => renderer.unmount());
     }

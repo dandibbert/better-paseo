@@ -102,11 +102,94 @@ afterEach(async () => {
 
 describe("Tasks server session tokens subscription", () => {
   // Sharing, change-only sends and the release are `createSessionTokenWatch`'s (session-tokens-server.test.ts).
-  it("refuses a call without a subscriber, as a host before 0.16 would make it", async () => {
-    const handlers = await registerHandlers();
-    const handler = handlers.get("tasks.session-tokens.watch") as unknown as (input: unknown, context: unknown) => void;
-    expect(() => handler({ agentId: "agent-a" }, { paseo: {} })).toThrow(/subscription/);
-    expect(() => handler({ agentId: "agent-a" }, undefined)).toThrow(/subscription/);
+  it("keeps polling the active session after the first scoped token subscriber leaves", async () => {
+    const provider = await import("../../server/tasks/provider-subagents");
+    const { registerTasksServer } = await import("../../server/tasks/register");
+    const handlers = new Map<string, Handler>();
+    let total = 12;
+    const stable = { agents: { ref: () => ({ refresh: async () => ({ agent: { total } }) }) } } as unknown as PaseoApi;
+    const shared = vi.spyOn(provider, "withWorkspaceApi").mockImplementation(async (_caller, run) => run(stable));
+    const stop = registerTasksServer({
+      registerSettings() {},
+      addHook: () => () => {},
+      handle: (contract: { name: string }, handler: Handler) => handlers.set(contract.name, handler),
+    } as never, undefined, undefined, noHost, undefined, {
+      read: async (agent: { total: number }) => ({ total: agent.total, cached: 0 }),
+    } as never);
+    const subscribe = () => {
+      const controller = new AbortController();
+      const push = vi.fn(async () => {});
+      const refresh = vi.fn(async () => {
+        if (controller.signal.aborted) throw new Error("scope closed");
+        return { agent: { total } };
+      });
+      handlers.get("tasks.session-tokens.watch")!({ agentId: "agent-a" }, {
+        account: { permissions: ["daemon.manage", "workspace.read"] },
+        paseo: { agents: { ref: () => ({ refresh }) } }, push, signal: controller.signal,
+      } as never);
+      return { controller, push, refresh };
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const first = subscribe();
+      const second = subscribe();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(second.push).toHaveBeenCalledWith({ tokens: { total: 12, cached: 0 } });
+      first.controller.abort();
+      first.refresh.mockClear();
+      total = 27;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first.refresh).not.toHaveBeenCalled();
+      expect(second.push).toHaveBeenLastCalledWith({ tokens: { total: 27, cached: 0 } });
+      second.controller.abort();
+    } finally {
+      stop();
+      shared.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks live caller access before replaying a shared token count", async () => {
+    const { registerTasksServer } = await import("../../server/tasks/register");
+    const handlers = new Map<string, Handler>();
+    const server = {
+      registerSettings() {},
+      addHook: () => () => {},
+      handle: (contract: { name: string }, handler: Handler) => handlers.set(contract.name, handler),
+    } as unknown as PluginServerContext;
+    const stop = registerTasksServer(server, undefined, undefined, noHost, undefined, {
+      read: async () => ({ total: 12, cached: 2 }),
+    } as never);
+    const handler = handlers.get("tasks.session-tokens.watch")!;
+    const controller = new AbortController();
+    const subscribe = (refresh: () => Promise<unknown>) => {
+      const push = vi.fn(async () => {});
+      handler({ agentId: "agent-a" }, { account: { permissions: ["daemon.manage", "workspace.read"] },
+        paseo: { agents: { ref: () => ({ refresh }) } }, push, signal: controller.signal } as never);
+      return push;
+    };
+    try {
+      const owner = subscribe(async () => ({ agent: { id: "agent-a" } }));
+      await vi.waitFor(() => expect(owner).toHaveBeenCalledWith({ tokens: { total: 12, cached: 2 } }));
+      const check = vi.fn(async () => null);
+      const denied = subscribe(check);
+      await Promise.resolve();
+      expect(check).toHaveBeenCalledOnce();
+      expect(denied).not.toHaveBeenCalled();
+      const flaky = vi.fn(async () => ({ agent: { id: "agent-a" } })).mockRejectedValueOnce(new Error("temporary failure"));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const retry = subscribe(flaky);
+        await vi.advanceTimersByTimeAsync(5_001);
+        expect(flaky).toHaveBeenCalledTimes(2);
+        expect(retry).toHaveBeenCalledWith({ tokens: { total: 12, cached: 2 } });
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      controller.abort();
+      stop();
+    }
   });
 
   it("sends the figure to a subscriber at once, stops when it leaves, and starts nothing for one already gone", async () => {
@@ -342,6 +425,24 @@ describe("Tasks server stopped record", () => {
 });
 
 describe("Tasks server unarchive RPC", () => {
+  it("checks management access before restoring and uses the caller's workspace", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const restore = vi.fn(async () => {});
+    const workspace = { refresh: async () => null, inspectRecovery: async () => ({ kind: "recoverable", action: "unarchive" }), restore };
+    const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: tempRoot, workspaceId: "workspace-a" } }) }) }, workspaces: { ref: () => workspace } };
+    const connect = vi.fn(async () => null);
+    const handlers = await registerHandlers({ available: () => true, connect });
+    const permissions = ["daemon.manage", "workspace.read", "workspace.write"];
+    const run = () => handlers.get("tasks.unarchive")!({ agentId: "agent-a" }, { paseo, account: { permissions } } as never);
+    await expect(run()).rejects.toThrow("workspace.manage");
+    expect(restore).not.toHaveBeenCalled();
+    permissions.push("workspace.manage");
+    execCommand.mockResolvedValueOnce({ stdout: JSON.stringify({ Archived: true }), stderr: "" }).mockResolvedValueOnce({ stdout: "{}", stderr: "" });
+    await expect(run()).resolves.toEqual({ ok: true, error: null });
+    expect(restore).toHaveBeenCalledOnce();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("restores the archived workspace before reloading its agent", async () => {
     process.env.PASEO_CLI = await executable(tempRoot);
     const order: string[] = [];
@@ -1104,4 +1205,55 @@ describe("Tasks server parent origins", () => {
       stop();
     }
   });
+});
+
+it("shares only board presentation and code with workspace readers", async () => {
+  const { registerTasksServer } = await import("../../server/tasks/register");
+  const handlers = new Map<string, Handler>();
+  const shared: string[] = [];
+  const stop = registerTasksServer({
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: { enabled: true } }) }),
+    addHook: () => () => {},
+    handle(contract: { name: string; permissions?: string[] }, handler: Handler) {
+      handlers.set(contract.name, handler);
+      if (contract.permissions?.includes("workspace.read")) shared.push(contract.name);
+    },
+  } as never);
+  try {
+    expect(shared.sort()).toEqual(["tasks.access", "tasks.access.watch", "tasks.chunk"]);
+    const { tasksChunkRpc, tasksAccessRpc } = await import("../../shared/tasks-rpc");
+    expect(tasksChunkRpc).toMatchObject({ permissions: expect.arrayContaining(["daemon.manage", "workspace.read"]) });
+    expect(tasksAccessRpc).toMatchObject({ permissions: ["workspace.read"] });
+    const access = handlers.get("tasks.access")!;
+    for (const [permissions, expected] of [
+      [["workspace.read"], "read"], [["workspace.read", "workspace.write"], "write"],
+      [["daemon.manage"], "invalid"],
+      [["daemon.manage", "workspace.read"], "read"],
+      [["daemon.manage", "workspace.read", "workspace.write"], "owner"],
+    ] as const) {
+      const result = await access({}, { account: { permissions } } as never);
+      expect(result).toMatchObject(expected === "invalid" ? { status: "invalid" } :
+        { status: "ready", access: expected, scoped: true, values: { enabled: true } });
+    }
+    expect(await access({}, {} as never)).toMatchObject({ access: "owner" });
+    const push = vi.fn(async () => {});
+    for (let index = 0; index < 2; index++) {
+      const connection = new AbortController();
+      await handlers.get("tasks.access.watch")!({}, { account: { id: "fixture" }, signal: connection.signal, push } as never);
+      connection.abort();
+    }
+    expect(push).toHaveBeenCalledTimes(2);
+    const manager = { account: { permissions: ["daemon.manage"] } };
+    for (const name of ["conversation-search", "availability", "session-tokens", "session-tokens.watch", "subagents",
+      "subagent-timeline", "sync", "reads", "unreads", "stopped", "parent-origins", "error-dismissals",
+      "subagent-marks", "subagent-archives", "labels", "project-icons"]) {
+      await expect(async () => handlers.get("tasks." + name)!({}, manager as never)).rejects.toThrow("workspace.read");
+    }
+    const restricted = { account: { permissions: ["daemon.manage", "workspace.read"] } };
+    for (const name of ["tasks.stop", "tasks.read", "tasks.rename", "tasks.unarchive", "tasks.dismiss-error"]) {
+      await expect(handlers.get(name)!({ agentIds: [], agentId: "task" }, restricted as never)).rejects.toThrow("workspace.write");
+    }
+  } finally {
+    stop();
+  }
 });

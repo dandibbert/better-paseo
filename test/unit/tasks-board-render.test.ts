@@ -70,7 +70,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
         React.createElement("SidebarRow", { label: props.label, active: props.active, onPress: props.onPress }, props.trailing),
     };
   })();
-  return { ...fromReactNative, ...fromUi };
+  return { ...fromReactNative, ...fromUi, ProviderIcon: "ProviderIcon" };
 });
 const host = vi.hoisted(() => ({
   toast: vi.fn(),
@@ -80,6 +80,7 @@ const host = vi.hoisted(() => ({
   counts: null as { running: number; needsInput: number; review: number; done: number; hidden?: import("../../client/tasks/model").TaskCard[]; questions?: import("../../client/tasks/model").TaskCard[] } | null,
   /** The filters the sidebar row last counted with. */
   countScope: null as unknown,
+  remoteRpc: null as null | ((server: string, name: string, input: unknown) => Promise<unknown>),
   canStop: false,
   updateState: { state: "idle" } as unknown,
   agentUpdates: { state: "idle", entries: [], error: null } as unknown,
@@ -125,6 +126,8 @@ const shortcuts = vi.hoisted(() => ({
   focused: true,
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
+  useHosts: () => [],
+  useWorkspaceLayout: (_id: string, select?: (layout: { tabs: never[] }) => boolean) => select ? select({ tabs: [] }) : { open: vi.fn() },
   useActionScope: (scope: string, { active }: { active: boolean }) => shortcuts.focused && active ? scope : null,
   useActionHandler: (action: string, handler: BoardActionHandler, { scope }: { scope: string | null }) => {
     // Paseo checks the installation's action ids even when the scope is inactive.
@@ -137,6 +140,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
     }, [action, handler, scope]);
   },
   usePaseo: () => paseo,
+  useHostRpc: (contract: { name: string }) => React.useMemo(() => host.remoteRpc
+    ? (server: string, input: unknown) => host.remoteRpc!(server, contract.name, input) : undefined, [contract]),
   useRpc: (contract: { name: string }) => (input: { agentIds?: string[] }) => {
     if (host.rpc) return host.rpc(contract.name, input);
     return Promise.resolve(contract.name === "tasks.availability" ? { entries: input.agentIds!.map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) } : contract.name === "settings.agent-updates" ? host.agentUpdates : contract.name === "settings.update-check" ? host.updateState : { stop: host.canStop });
@@ -526,6 +531,7 @@ beforeEach(() => {
   host.settings = { ...DEFAULT_TASKS_SETTINGS };
   host.titleSettings = null;
   host.counts = null;
+  host.remoteRpc = null;
   host.canStop = false;
   host.updateState = { state: "idle" };
   host.agentUpdates = { state: "idle", entries: [], error: null };
@@ -1429,6 +1435,13 @@ describe("Tasks search coverage and centred toolbar", () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
     await act(async () => { renderer = TestRenderer.create(screen(false)); });
     layOut(1600);
+    act(() => updateEnhancerPreferences({ autoUpdateCheck: false }));
+    expect(hostsById("board-release-notice")).toHaveLength(0);
+    act(() => updateEnhancerPreferences({ autoUpdateCheck: true }));
+    expect(hostsById("board-release-notice")).toHaveLength(1);
+    act(() => hostsById("release-later")[0]!.props.onPress());
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(hostsById("board-release-notice")).toHaveLength(0);
     expect(hostsById("desktop-more-update-dot")).toHaveLength(1);
     act(() => hostsById("desktop-toolbar-more")[0]!.props.onPress());
     expect(hostsById("desktop-settings-update-dot")).toHaveLength(1);
@@ -5124,9 +5137,14 @@ describe("Tasks board, desktop", () => {
 
   it("lets the host own H/J/K/L only in the active board, even after a rebind or unassignment", async () => {
     const noop = () => () => {};
+    // A reconnect must authorize the carried board before activating its shortcuts.
+    host.settings = null;
+    carrySettings("host-1", DEFAULT_TASKS_SETTINGS);
     const cleanup = contributeTasks({
       addScreen: noop, addSidebarHeaderItem: noop, addCommandCenterItem: noop,
-      rpc: () => new Promise(() => {}),
+      rpc: async ({ name }: { name: string }) => name === "tasks.access"
+        ? { status: "ready", access: "owner", scoped: false, values: DEFAULT_TASKS_SETTINGS }
+        : { entries: [] },
       addAction: ({ id }: { id: string }) => {
         expect(shortcuts.actions.has(id)).toBe(false);
         shortcuts.actions.add(id);
@@ -5142,13 +5160,12 @@ describe("Tasks board, desktop", () => {
       },
     } as never);
     try {
-      // A reconnect can render the carried board before the new installation registers actions.
-      host.settings = null;
-      carrySettings("host-1", DEFAULT_TASKS_SETTINGS);
       const { doc, root, board, focus, key } = renderFocusBoard();
+      expect(cards()).toHaveLength(0);
       expect(shortcuts.handlers.size).toBe(0);
       expect(key("j").preventDefault).not.toHaveBeenCalled();
-      act(() => setTasksEnabled(true));
+      await act(async () => {});
+      layOut(2000);
       const moves = () => [...shortcuts.bindings.values()].filter((binding) => binding.when?.scope === "tasks.board");
       expect(moves().map((binding) => binding.combo).sort()).toEqual(["H", "J", "K", "L"]);
       expect(shortcuts.handlers.size).toBe(4);
@@ -10867,6 +10884,8 @@ describe("Tasks Command Center item", () => {
     const noop = () => () => {};
     const client = {
       addScreen: noop,
+      addAction: noop,
+      addKeybinding: noop,
       addSidebarHeaderItem: noop,
       addSettingsScreen: noop,
       openSettings: noop,
@@ -11217,6 +11236,103 @@ describe("the host filter on the desktop bar", () => {
     expect(textOf(hostButton()[0]!)).toContain(`${BOARD_STRINGS.en.host} · 1`);
     act(() => menuOption("Reset").props.onPress());
     expect(lastBoardParams("host-1").hosts).toEqual([]);
+  });
+
+  it("routes title generation and marks to the remote installation for a shared agent id", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const workspace = makeWorkspace({ id: "test-space" });
+    const agent = makeAgent({ id: "shared-actions", workspaceId: workspace.id, status: "idle", title: "Original", lastUserMessageAt: new Date(Date.now() - 60000).toISOString(), updatedAt: new Date(Date.now() - 30000).toISOString() });
+    const fixture = { agents: [agent], workspaces: [workspace] };
+    host.liveTasks = createFakePaseo(fixture).paseo;
+    const other = createFakePaseo(fixture);
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    let unread = false;
+    let delaySync = false;
+    let releaseSync: (() => void) | undefined;
+    const invoke = vi.fn(async (server: string, name: string, input: unknown) => {
+      expect(server).toBe("studio");
+      if (name === "tasks.capabilities") return { stop: true, read: true };
+      if (name === "tasks.sync" && delaySync) {
+        delaySync = false;
+        return new Promise((resolve) => { releaseSync = () => resolve({ reads: [], unreads: [], origins: null }); });
+      }
+      if (name === "tasks.sync") return { reads: [], unreads: unread ? [{ agentId: agent.id, unreadAt: new Date().toISOString() }] : [], origins: null };
+      if (name === "tasks.unread") unread = true;
+      if (name === "tasks.read" || name === "tasks.unread-clear") unread = false;
+      if (name === "tasks.title-update") return { state: "done", title: "Updated", previousTitle: "Original" };
+      return { ok: true, error: null };
+    });
+    host.remoteRpc = invoke;
+    await act(async () => { renderer = TestRenderer.create(screen(false, { host: "studio" })); });
+    layOut(2400);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    const row = () => cards().find((node) => node.props.card.id === agent.id)!;
+    const detail = () => renderer!.root.findByType(TaskDetailCards).props;
+    await act(async () => row().props.onSelect(row().props.card));
+    expect(detail().card.host.id).toBe("studio");
+    expect(detail().markUnread).toBeTruthy();
+    act(() => detail().onMenu({ x: 100, y: 100 }));
+    const menu = hostsById("task-card-menu")[0]!;
+    expect(textOf(menu)).toContain("Automatically update title");
+    expect(textOf(menu)).toContain("Edit title");
+    act(() => menu.props.onClose?.());
+    delaySync = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(releaseSync).toBeDefined();
+    await act(async () => detail().markUnread.press(detail().card));
+    await act(async () => releaseSync!());
+    expect(invoke).toHaveBeenCalledWith("studio", "tasks.unread", { agentIds: [agent.id] });
+    expect(row().props.card.lane).toBe("review");
+    await act(async () => detail().markRead.press(detail().card));
+    expect(invoke).toHaveBeenCalledWith("studio", "tasks.read", expect.objectContaining({ agentIds: [agent.id] }));
+    expect(row().props.card.lane).toBe("done");
+    await act(async () => detail().titleUpdates.start(agent.id));
+    expect(invoke).toHaveBeenCalledWith("studio", "tasks.title-update", expect.objectContaining({ agentId: agent.id, action: "start", mode: "apply" }));
+    await act(async () => { detail().titleUpdates.finishReveal(agent.id); await detail().titleUpdates.undoTitle(agent.id); });
+    expect(invoke).toHaveBeenCalledWith("studio", "tasks.title-undo", expect.objectContaining({ agentId: agent.id, previousTitle: "Original" }));
+  });
+
+  it.each([false, true])("stops a remote turn from the card and details without a local CLI (compact: %s)", async (compact) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = compact ? "ios" : "web";
+    const workspace = makeWorkspace({ id: "remote-ws" });
+    const agent = makeAgent({ id: "shared-stop", workspaceId: workspace.id, status: "running", activeTurn: { turnId: "remote-turn", startedAt: at(2) } });
+    const fixture = { agents: [agent], workspaces: [workspace] };
+    host.liveTasks = createFakePaseo(fixture).paseo;
+    const other = createFakePaseo(fixture);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const ref = other.paseo.agents.ref;
+    vi.spyOn(other.paseo.agents, "ref").mockImplementation((id) => Object.assign(ref(id), { cancel }));
+    setHostsApiForTests({
+      useHosts: () => [{ serverId: "host-1", label: "Local", status: "online" }, { serverId: "studio", label: "Studio", status: "online" }],
+      getPaseoClient: () => other.paseo,
+    });
+    await act(async () => { renderer = TestRenderer.create(screen(compact, { host: "studio" })); });
+    layOut(compact ? 390 : 2400);
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    const row = () => cards().find((node) => node.props.card.id === agent.id)!;
+    const card = row().props.card;
+    expect(card.host.id).toBe("studio");
+    expect(card.stoppable).toBe(true);
+    await act(async () => row().props.onSelect(card));
+    const detail = () => renderer!.root.findByType(TaskDetailCards).props.stop;
+    expect(detail().phase).toBe("idle");
+    if (compact) expect(renderer!.root.findByType(DetailActionBar).props.stop).toBeTruthy();
+    if (compact) {
+      await act(async () => renderer!.root.findByType(DetailActionBar).props.stop.onPress());
+      expect(cancel).not.toHaveBeenCalled();
+      const buttons = vi.mocked(Alert.alert).mock.calls.at(-1)![2]!;
+      await act(async () => { buttons[1]!.onPress!(); });
+    } else {
+      await act(async () => row().props.onRemoteStop(card));
+      expect(cancel).not.toHaveBeenCalled();
+      expect(detail().phase).toBe("confirming");
+      expect(row().props.stopPhase).toBe("confirming");
+      await act(async () => detail().onPress());
+    }
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it.each(["web", "ios", "android"])("confirms remote host focus on %s before opening", async (os) => {

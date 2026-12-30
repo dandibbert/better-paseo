@@ -1,18 +1,14 @@
-import { useInsertionEffect, useMemo, useRef } from "react";
+import { useInsertionEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { PaseoApi } from "@getpaseo/client";
 import * as pluginClient from "@getpaseo/plugin/client";
 import type { HostScope, TaskHost, TaskHostBadge, TaskHostConnection } from "../model";
-import { markRemoteTasksApi, routeAgentsApi, useHostsCountSummary, useHostsTasks, useTaskCounts, type CountLanesSnapshot, type CountScope, type SidebarCounts, type TasksHandle, type TasksOptions } from "../data";
+import { markRemoteTasksApi, revokeRemoteTasksApi, routeAgentsApi, useHostsCountSummary, useHostsTasks, useTaskCounts, type CountLanesSnapshot, type CountScope, type SidebarCounts, type TasksHandle, type TasksOptions } from "../data";
 import { hostCalls, mergeHostCounts, mergeHosts, ownerOf, type CountHostPart, type HostPart } from "../data/all-hosts";
 import { freshRemoteApi, remoteApi } from "../data/remote-api";
 import { hostApi, setHostApi } from "../data/route-owner";
+import { useRemotePlugins } from "../actions/remote-plugin";
 import { hostBadgeOf, useHostBadges } from "./host-badges";
 
-/**
- * The all-hosts board's hosts. Paseo hands a plugin its configured hosts and
- * borrows another host's API (`useHosts`, `getPaseoClient`); an older Paseo
- * has neither, and the board stays on its own host.
- */
 export interface ConfiguredHost {
   readonly serverId: string;
   readonly label: string;
@@ -23,43 +19,21 @@ export interface ConfiguredHost {
 }
 
 interface HostsApi {
-  useHosts?: () => readonly ConfiguredHost[];
-  getPaseoClient?: (serverId: string) => PaseoApi;
+  useHosts(): readonly ConfiguredHost[];
+  getPaseoClient(serverId: string): PaseoApi;
 }
 
-/** Read each export on its own: an older Paseo, or a test's module mock, may not have it (a mock throws on a missing one). */
-function exported<T>(name: keyof HostsApi): T | undefined {
-  try {
-    const value = (pluginClient as unknown as Record<string, unknown>)[name];
-    return typeof value === "function" ? (value as T) : undefined;
-  } catch {
-    return undefined;
-  }
-}
+let hostsApi: HostsApi = pluginClient;
 
-function hostApiOfClient(): HostsApi {
-  return { useHosts: exported("useHosts"), getPaseoClient: exported("getPaseoClient") };
-}
-
-let hostsApi: HostsApi = hostApiOfClient();
-
-/** Tests stand in for the host's hosts. */
 export function setHostsApiForTests(next: HostsApi | null): void {
-  hostsApi = next ?? hostApiOfClient();
+  hostsApi = next ?? pluginClient;
   sharedSeen.clear();
+  offlineGrants.clear();
   sharedOnlineCommitSeq = 0;
 }
-const NO_HOSTS: readonly ConfiguredHost[] = [];
 
-/** Whether this Paseo lets the board read other hosts. */
-export function canShowAllHosts(): boolean {
-  return typeof hostsApi.useHosts === "function" && typeof hostsApi.getPaseoClient === "function";
-}
-
-/** The configured hosts, or none on a Paseo without them. Called on every render, so the hook count holds. */
 export function useConfiguredHosts(): readonly ConfiguredHost[] {
-  const use = hostsApi.useHosts;
-  return use ? use() : NO_HOSTS;
+  return hostsApi.useHosts();
 }
 
 // --- Borrowed APIs ------------------------------------------------------------
@@ -111,7 +85,13 @@ function recordSharedSeen(observer: object, serverId: string, api: PaseoApi, onl
 function releaseSharedSeen(observer: object): void {
   for (const [serverId, holders] of [...sharedSeen]) {
     holders.delete(observer);
-    if (holders.size === 0) sharedSeen.delete(serverId);
+    if (holders.size === 0) {
+      sharedSeen.delete(serverId);
+      // A sidebar and board can hand off during the same commit.
+      queueMicrotask(() => {
+        if (!sharedSeen.has(serverId)) rememberGrant(serverId, undefined);
+      });
+    }
   }
 }
 
@@ -122,10 +102,9 @@ function releaseSharedSeen(observer: object): void {
  * even if only one of them observed a reconnect before the host dropped again.
  */
 function borrow(serverId: string, online: boolean, seen: ReadonlyMap<string, PaseoApi>): PaseoApi | undefined {
-  const get = hostsApi.getPaseoClient;
-  if (online && get) {
+  if (online) {
     try {
-      const raw = get(serverId);
+      const raw = hostsApi.getPaseoClient(serverId);
       const was = borrowed.get(serverId);
       if (was?.raw === raw) return was.api;
       const api = remoteApi(raw);
@@ -193,15 +172,15 @@ function commitCardApis(remotes: readonly Remote[]): void {
 const hostObjects = new WeakMap<object, Map<string, TaskHost>>();
 const OWN_HOST = {};
 
-function hostObject(id: string, label: string, local: boolean, online: boolean, badge: TaskHostBadge, connection: TaskHostConnection | null | undefined, api?: PaseoApi): TaskHost {
+function hostObject(id: string, label: string, local: boolean, online: boolean, badge: TaskHostBadge, connection: TaskHostConnection | null | undefined, api?: PaseoApi, writable?: boolean): TaskHost {
   const scope = api ?? OWN_HOST;
   let known = hostObjects.get(scope);
   if (!known) hostObjects.set(scope, (known = new Map()));
   const activeConnection = online ? connection ?? undefined : undefined;
-  const key = JSON.stringify([id, label, local, online, badge.color, badge.glyph, badge.display, activeConnection?.type, activeConnection?.address]);
+  const key = JSON.stringify([id, label, local, online, badge.color, badge.glyph, badge.display, activeConnection?.type, activeConnection?.address, writable]);
   let host = known.get(key);
   if (!host) {
-    host = { id, label, local, online, badge, activeConnection };
+    host = { id, label, local, online, badge, activeConnection, writable };
     known.set(key, host);
     if (api) setHostApi(host, api);
   }
@@ -216,6 +195,7 @@ interface Remote {
 /** A host taken off the configuration: its borrowed API and its cards' facades go, so one added back under its id starts anew. */
 function forgetRemovedHosts(configured: readonly ConfiguredHost[]): void {
   const ids = new Set(configured.map((host) => host.serverId));
+  for (const id of offlineGrants.keys()) if (!ids.has(id)) rememberGrant(id, undefined);
   for (const id of [...borrowed.keys()]) if (!ids.has(id)) borrowed.delete(id);
   for (const id of [...cardApis.keys()]) if (!ids.has(id)) cardApis.delete(id);
   for (const id of [...sharedSeen.keys()]) if (!ids.has(id)) sharedSeen.delete(id);
@@ -230,6 +210,7 @@ export interface AllHostsBoard {
   tasks: TasksHandle;
   /** Every configured host merged without the host filter, computed only when `includeUnscoped` is requested. */
   unscopedTasks: TasksHandle;
+  remoteHosts: readonly Remote[];
   /** The board's API with each agent's handle on the host that runs it (`routeAgentsApi`). */
   paseo: PaseoApi;
   /** More than one host on the board: cards show their host. */
@@ -271,7 +252,135 @@ function useSameList<T>(list: readonly T[] | null, same: (a: T, b: T) => boolean
   return value;
 }
 
-const NO_REMOTES: readonly Remote[] = [];
+// The 0.23 client also exposes access.status() for connections to older daemons,
+// which explicitly report unsupported_capability. Other failures keep writes off.
+type AccountApi = PaseoApi & { access?: { status(): Promise<{ currentAccount: { permissions: string[]; id: string } }> } };
+
+// Borrowed APIs have no account-change subscription. The sidebar and all
+// boards share one check per live connection until its last observer leaves.
+interface RemoteAccess {
+  account: string;
+  writable: boolean;
+  api: PaseoApi;
+}
+interface AccessWatch {
+  current?: RemoteAccess;
+  listeners: Set<() => void>;
+  timer: ReturnType<typeof setInterval>;
+}
+const accessWatches = new WeakMap<AccountApi, AccessWatch>();
+// Only the last authorized store may remain visible offline. Never reuse
+// it on a new connection, or after a denied status on the old connection.
+const offlineGrants = new Map<string, PaseoApi>();
+
+function rememberGrant(id: string, api: PaseoApi | undefined) {
+  const previous = offlineGrants.get(id);
+  if (previous === api) return;
+  if (api) offlineGrants.set(id, api);
+  else offlineGrants.delete(id);
+  if (previous) queueMicrotask(() => revokeRemoteTasksApi(previous));
+}
+
+function observeAccess(api: AccountApi, listener: () => void) {
+  let watch = accessWatches.get(api);
+  if (!watch) {
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      let account: string | null = null;
+      let writable = false;
+      try {
+        const { currentAccount } = await api.access!.status();
+        if (currentAccount.permissions.includes("workspace.read")) account = currentAccount.id;
+        writable = currentAccount.permissions.includes("workspace.write");
+      } catch (error) {
+        if ((error as { code?: string })?.code === "unsupported_capability") {
+          account = "legacy";
+          writable = true;
+        } else if (accessWatches.get(api) === watch) console.warn("Could not read workspace access", error);
+      } finally {
+        pending = false;
+      }
+      if (!watch || accessWatches.get(api) !== watch) return;
+      const previous = watch.current;
+      if (account === null) {
+        if (!previous) return;
+        watch.current = undefined;
+      } else {
+        if (previous && previous.account === account && previous.writable === writable) return;
+        // A re-grant starts with a clean task store, never the old account's cards.
+        const data = previous && previous.account === account ? previous.api : freshRemoteApi(api);
+        markRemoteTasksApi(data);
+        watch.current = { account, writable, api: data };
+      }
+      for (const notify of watch.listeners) notify();
+    };
+    watch = { listeners: new Set(), timer: setInterval(refresh, 15_000) };
+    accessWatches.set(api, watch);
+    void refresh();
+  }
+  const current = watch;
+  current.listeners.add(listener);
+  return () => {
+    current.listeners.delete(listener);
+    if (current.listeners.size) return;
+    // React re-subscribes to the whole host list in one commit. A retained
+    // connection must keep its task store while a different host drops.
+    queueMicrotask(() => {
+      if (current.listeners.size || accessWatches.get(api) !== current) return;
+      clearInterval(current.timer);
+      accessWatches.delete(api);
+    });
+  };
+}
+
+function useRemoteAccess(targets: readonly AccountApi[]) {
+  const store = useMemo(() => {
+    let snapshot = new Map<AccountApi, RemoteAccess | undefined>();
+    return {
+      subscribe(listener: () => void) {
+        const releases = targets.map((api) => observeAccess(api, listener));
+        return () => releases.forEach((release) => release());
+      },
+      read() {
+        const current = (api: AccountApi) => accessWatches.get(api)?.current;
+        if (targets.some((api) => current(api) !== snapshot.get(api))) snapshot = new Map(targets.map((api) => [api, current(api)]));
+        return snapshot;
+      },
+    };
+  }, [targets]);
+  return useSyncExternalStore(store.subscribe, store.read, store.read);
+}
+
+function useRemotes(others: readonly ConfiguredHost[], seen: ReadonlyMap<string, PaseoApi>, badges: ReturnType<typeof useHostBadges>) {
+  const sources = others.flatMap((host) => {
+    const online = host.status === "online";
+    const api = borrow(host.serverId, online, seen);
+    if (!api) return [];
+    const cards: AccountApi = cardsApi(host.serverId, api, online);
+    return [{ host, online, api, cards }];
+  });
+  // A fresh card API on reconnect invalidates the previous account's result.
+  const targets = useSameList(sources.flatMap(({ cards, online }) => online && cards.access ? [cards] : []), Object.is)!;
+  const access = useRemoteAccess(targets);
+  useInsertionEffect(() => {
+    for (const { host, online, cards } of sources) {
+      if (!online) continue;
+      rememberGrant(host.serverId, access.get(cards)?.api);
+    }
+  });
+  const next = sources.flatMap(({ host, online, api, cards }) => {
+    const grant = access.get(cards);
+    if (cards.access && !grant && (online || offlineGrants.get(host.serverId) !== api)) return [];
+    return [{
+      host: hostObject(host.serverId, host.label || host.serverId, false, online, hostBadgeOf(badges, host.serverId, host),
+        host.activeConnection, grant?.api ?? cards, !online && cards.access ? false : grant?.writable),
+      api: grant?.api ?? api,
+    }];
+  });
+  return useRemotePlugins(useSameList(next, sameRemote)!);
+}
 
 /**
  * The board's own tasks, joined with the other hosts' the host filter picks
@@ -301,19 +410,11 @@ export function useAllHostsBoard(
   // Borrowed on every render: Paseo hands back the same API while the
   // connection holds, and a new one after it replaced the connection, which
   // the host list alone does not always show.
-  const next: Remote[] = [];
   const observer = useRef({}).current;
   const localSeen = useRef(new Map<string, PaseoApi>()).current;
   const seen = sharedSeenMap ?? localSeen;
-  const badges = useHostBadges(canShowAllHosts() && others.length > 0);
-  if (canShowAllHosts()) {
-    for (const host of others) {
-      const online = host.status === "online";
-      const api = borrow(host.serverId, online, seen);
-      if (api) next.push({ host: hostObject(host.serverId, host.label || host.serverId, false, online, hostBadgeOf(badges, host.serverId, host), host.activeConnection, cardsApi(host.serverId, api, online)), api });
-    }
-  }
-  const remotes = useSameList(next.length === 0 ? NO_REMOTES : next, sameRemote)!;
+  const badges = useHostBadges(others.length > 0);
+  const remotes = useRemotes(others, seen, badges);
   // The stores follow the APIs only: a renamed or offline host keeps its store.
   const apis = useSameList(remotes.map((remote) => remote.api), Object.is)!;
   // The hosts the filter picks join the board; the others are only counted,
@@ -361,7 +462,6 @@ export function useAllHostsBoard(
     });
   }, [observer, remotes, seen]);
   useInsertionEffect(() => {
-    if (!canShowAllHosts()) return;
     forgetRemovedHosts(configured);
     const ids = new Set(configured.map((host) => host.serverId));
     for (const id of [...seen.keys()]) if (!ids.has(id)) seen.delete(id);
@@ -396,14 +496,14 @@ export function useAllHostsBoard(
     if (!includeUnscoped || !scope) return merged;
     return allParts ? mergeHosts(allParts) : tasks;
   }, [includeUnscoped, scope, merged, allParts, tasks]);
-  return { tasks: merged, unscopedTasks, paseo: routing?.api ?? paseo, merged: merging, hosts: others, ownOnline: ownHost.online, offBoard };
+  return { tasks: merged, remoteHosts: shownRemotes, unscopedTasks, paseo: routing?.api ?? paseo, merged: merging, hosts: others, ownOnline: ownHost.online, offBoard };
 }
 
 const NO_API_LIST: readonly PaseoApi[] = [];
 
 /**
  * The sidebar's counts across every configured host, mirroring `useAllHostsBoard`:
- * - When Paseo has no other configured host (or does not expose `useHosts` / `getPaseoClient`),
+ * - When Paseo has no other configured host,
  *   falls back directly to `useTaskCounts(paseo, review, scope, true)` without extra subscriptions.
  * - When other hosts exist, subscribes to every host's active count lanes with lightweight
  *   sidebar demand (`board: false, done: false, attention: review`), merges them with the same
@@ -422,16 +522,8 @@ export function useAllHostsCounts(
   const observer = useRef({}).current;
   const localSeen = useRef(new Map<string, PaseoApi>()).current;
   const seen = sharedSeenMap ?? localSeen;
-  const badges = useHostBadges(canShowAllHosts() && others.length > 0);
-  const next: Remote[] = [];
-  if (canShowAllHosts()) {
-    for (const host of others) {
-      const online = host.status === "online";
-      const api = borrow(host.serverId, online, seen);
-      if (api) next.push({ host: hostObject(host.serverId, host.label || host.serverId, false, online, hostBadgeOf(badges, host.serverId, host), host.activeConnection, cardsApi(host.serverId, api, online)), api });
-    }
-  }
-  const remotes = useSameList(next.length === 0 ? NO_REMOTES : next, sameRemote)!;
+  const badges = useHostBadges(others.length > 0);
+  const remotes = useRemotes(others, seen, badges);
   const ownHidden = scope.filters.hosts != null && !scope.filters.hosts.own;
   const merging = remotes.length > 0 || ownHidden;
   const allApis = useSameList(merging ? [paseo, ...remotes.map((remote) => remote.api)] : NO_API_LIST, Object.is)!;
@@ -465,7 +557,6 @@ export function useAllHostsCounts(
     });
   }, [observer, remotes, seen]);
   useInsertionEffect(() => {
-    if (!canShowAllHosts()) return;
     forgetRemovedHosts(configured);
     const ids = new Set(configured.map((host) => host.serverId));
     for (const id of [...seen.keys()]) if (!ids.has(id)) seen.delete(id);

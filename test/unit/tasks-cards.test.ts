@@ -58,12 +58,15 @@ const folder = vi.hoisted(() => ({
   paseo: {},
 }));
 const workspace = vi.hoisted(() => ({ useLayout: undefined as ReturnType<typeof vi.fn> | undefined }));
-vi.mock("@getpaseo/plugin/client", async (original) => ({
-  ...await original<object>(),
-  get useWorkspaceLayout() { return workspace.useLayout; },
-  useRpc: () => folder.reveal,
-  usePaseo: () => folder.paseo,
-}));
+vi.mock("@getpaseo/plugin/client", async (original) => {
+  const { useWorkspaceLayout } = await import("./helpers/sample-layout");
+  return {
+    ...await original<object>(),
+    get useWorkspaceLayout() { return workspace.useLayout ?? useWorkspaceLayout; },
+    useRpc: () => folder.reveal,
+    usePaseo: () => folder.paseo,
+  };
+});
 
 // A test can stand in for a desktop's fine pointer, which hovers.
 const pointer = vi.hoisted(() => ({ hover: false }));
@@ -83,6 +86,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const react = await import("react");
   const rn = await import("./helpers/rn-mock");
   return {
+    ProviderIcon: "ProviderIcon",
     Icon: (props: Record<string, unknown>) => react.createElement("Icon", props),
     Modal: Object.assign(
       (props: Record<string, unknown> & { children?: React.ReactNode }) => props.open ? react.createElement("Modal", props, props.children) : null,
@@ -2603,12 +2607,18 @@ describe("TaskCardView host pill (all-hosts board)", () => {
     expect(hostByTestId(hostByTestId(tree.root, "task-card-meta"), "task-card-host")).toBeDefined();
   });
 
-  it("drops Stop and Mark read from another host's card, and keeps them on the own host's", async () => {
+  it("only offers a remote Stop callback on another host and keeps Mark read local", async () => {
     const running = { ...sample("sample-running"), stoppable: true };
     const own = await render(cardElement({ ...running, host: OWN }, { onStop: () => {} }));
     expect(own.root.findAll((node) => node.props.testID === "task-card-stop")).not.toHaveLength(0);
     const remote = await render(cardElement({ ...running, host: STUDIO }, { onStop: () => {} }));
     expect(remote.root.findAll((node) => node.props.testID === "task-card-stop")).toHaveLength(0);
+    const onRemoteStop = vi.fn();
+    const target = { ...running, host: STUDIO };
+    const writable = await render(cardElement(target, { onRemoteStop }));
+    const stop = hostByTestId(writable.root, "task-card-stop");
+    act(() => stop.find((node) => typeof node.props.onPress === "function").props.onPress());
+    expect(onRemoteStop).toHaveBeenCalledWith(target, expect.objectContaining({ withChildren: false }));
     const unread = { ...sample("sample-unread"), readable: true };
     const ownRead = await render(cardElement({ ...unread, host: OWN }, { onRead: () => {} }));
     expect(ownRead.root.findAll((node) => node.props.testID === "task-card-read")).not.toHaveLength(0);
@@ -2616,13 +2626,18 @@ describe("TaskCardView host pill (all-hosts board)", () => {
     expect(remoteRead.root.findAll((node) => node.props.testID === "task-card-read")).toHaveLength(0);
   });
 
-  it("leaves renames, titles and marks out of another host's menu", () => {
+  it("offers only supported actions on writable remote cards without plugin RPC", () => {
     const all = { copy() {}, children: 0, open() {}, rename() {}, autoTitle() {}, archive() {}, unarchive() {}, read() {}, unread() {}, stop() {} };
     const keys = (card: TaskCard) => cardMenuSections(card, cardStrings("en"), all).flatMap((section) => section.items.map((item) => item.key));
     const card = sampleCards(NOW)[0]!;
     expect(keys({ ...card, host: OWN })).toEqual(expect.arrayContaining(["rename", "auto-title", "archive", "unarchive", "read", "stop"]));
-    const remote = keys({ ...card, host: STUDIO });
-    for (const key of ["rename", "auto-title", "read", "unread", "stop"]) expect(remote).not.toContain(key);
+    const remote = keys({ ...card, host: STUDIO, stoppable: true });
+    expect(remote).toContain("stop");
+    for (const key of ["rename", "auto-title", "read", "unread"]) expect(remote).not.toContain(key);
+    for (const host of [{ ...STUDIO, online: false }, { ...STUDIO, writable: false }]) {
+      const restricted = keys({ ...card, host, stoppable: true });
+      for (const key of ["stop", "archive", "unarchive", "rename", "auto-title", "read", "unread"]) expect(restricted).not.toContain(key);
+    }
     // Archive, Unarchive and Open go through the host's own daemon.
     expect(remote).toEqual(expect.arrayContaining(["open", "archive", "unarchive"]));
   });
@@ -5454,9 +5469,6 @@ describe("TaskDetailCards", () => {
       await act(async () => desk.update(bar(base, false)));
       expect(hint()).toBeUndefined();
       expect(useLayout).not.toHaveBeenCalled();
-      workspace.useLayout = undefined;
-      await act(async () => desk.update(bar(base)));
-      expect(hint()).toBe("已打开");
     } finally {
       workspace.useLayout = undefined;
       vi.unstubAllGlobals();

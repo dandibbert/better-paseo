@@ -19,6 +19,7 @@ vi.mock("react-native", async () => {
   } } };
 });
 vi.mock("@getpaseo/plugin/client", () => ({
+  useWorkspaceLayout: () => ({ open: vi.fn() }),
   useSettings: () => ({ status: "loading" }),
   usePaseo: () => providerHost,
   useRpc: (rpc?: { name?: string }) => rpc?.name === "provider.family" ? familyRpc : translateRpc,
@@ -110,6 +111,18 @@ describe("task question dialog", () => {
     await act(async () => { store.open(current); tree = TestRenderer.create(render()); });
     return { store, fake, update: async (next: TaskCard) => { current = next; await act(async () => tree!.update(render())); } };
   }
+  it("disables an open question and refuses a pending answer after a remote write downgrade", async () => {
+    const peer = { id: "studio", label: "Studio", local: false, online: true, writable: true };
+    const current = { ...card(), host: peer };
+    const { store, fake, update } = await mount(current);
+    await act(async () => host("task-question-option-0-0").props.onPress());
+    expect(host("task-question-submit").props.disabled).toBe(false);
+    const latest = { ...current, host: { ...peer, writable: false } };
+    await update(latest);
+    expect(host("task-question-submit").props.disabled).toBe(true);
+    await expect(submitQuestion(fake.paseo, store.get()!, "en", () => latest, async () => undefined)).rejects.toThrow("read-only");
+  });
+
   it("shows a filled check for selected single choices and keeps multi choices square", async () => {
     await mount(card({ questions: [question, { ...question, header: "Multi", multiSelect: true }] }));
     expect(host("task-question-option-0-0").findAllByType("Icon" as never).map((node) => node.props.name)).toContain("Circle");
@@ -170,6 +183,33 @@ describe("task question dialog", () => {
     expect(input().props.style.at(-1).borderColor).toBe(theme.colors.border);
     await act(async () => host("task-question-tab-1").props.onPress());
     expect(host("task-question-input-1").props.style.at(-1).borderColor).toBe(theme.colors.border);
+  });
+  it("shows the host placeholder in the muted color instead of as answer text", async () => {
+    await mount(card({ questions: [{ ...question, placeholder: "Optional free-form answer to: Full question" } as typeof question] }));
+    const input = host("task-question-input-0");
+    expect(input.props.value).toBe("");
+    expect(input.props.placeholder).toBe("Optional free-form answer to: Full question");
+    expect(input.props.placeholderTextColor).toBe(theme.colors.foregroundMuted);
+  });
+  it.each(["web", "ios", "android"])("resizes the answer field by dragging its corner handle on %s", async (platform) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = platform;
+    await mount();
+    const height = () => Object.assign({}, ...host("task-question-input-0").props.style.filter(Boolean)).height as number | undefined;
+    const handle = () => host("task-question-input-0-resize");
+    expect(height()).toBeUndefined();
+    await act(async () => host("task-question-input-0").props.onLayout({ nativeEvent: { layout: { height: 60 } } }));
+    expect(handle().props.onStartShouldSetResponder()).toBe(true);
+    expect(handle().props.onResponderTerminationRequest()).toBe(false);
+    await act(async () => handle().props.onResponderGrant({ nativeEvent: { pageY: 100 } }));
+    await act(async () => handle().props.onResponderMove({ nativeEvent: { pageY: 180 } }));
+    expect(height()).toBe(140);
+    await act(async () => handle().props.onResponderMove({ nativeEvent: { pageY: -500 } }));
+    expect(height()).toBeGreaterThanOrEqual(44);
+    expect(height()).toBeLessThan(60);
+    await act(async () => handle().props.onResponderRelease());
+    await act(async () => handle().props.onAccessibilityAction({ nativeEvent: { actionName: "increment" } }));
+    expect(height()).toBeGreaterThanOrEqual(84);
+    expect(host("task-question-input-0").props.style.at(-1).borderColor).toBe(theme.colors.border);
   });
   it.each(["ios", "android"])("blurs the answer and clears its highlight when the keyboard hides on %s", async (platform) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = platform;
@@ -460,6 +500,7 @@ describe("task question dialog", () => {
     await mount(secret);
     expect(host("task-question-input-0").props.secureTextEntry).toBe(true);
     expect(host("task-question-input-0").props.multiline).toBe(false);
+    expect(tree!.root.findAllByProps({ testID: "task-question-input-0-resize" })).toHaveLength(0);
     expect(host("task-question-submit").props.disabled).toBe(false);
     const first = createFakePaseo().paseo;
     expect(questionDialogStore(first)).toBe(questionDialogStore(first));

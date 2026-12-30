@@ -21,7 +21,8 @@ vi.mock("../../client/web", async (original) => ({
     return () => { if (id) hover.delete(id); };
   },
 }));
-vi.mock("@getpaseo/plugin/client", () => ({
+vi.mock("@getpaseo/plugin/client", async () => ({
+  ...await import("./helpers/sample-layout"),
   useRpc: () => actions.reveal,
   usePaseo: () => ({}),
   useSettings: () => ({ status: "loading" }),
@@ -47,7 +48,7 @@ vi.mock("../../client/tasks/data/last-message", () => ({ useLastMessage: () => (
 vi.mock("../../client/tasks/data/last-human-message", () => ({ useLastHumanMessage: () => ({ prompt: { state: "idle" }, load() {} }), lastHumanMessageVersion: () => "" }));
 vi.mock("../../client/tasks/data/session-tokens", () => ({ useSessionTokens: () => null }));
 vi.mock("../../client/tasks/data/subagent-timeline", () => ({ useSubagentTimeline: () => ({ firstPrompt: null, lastMessage: null }) }));
-vi.mock("../../client/tasks/board/board-parts", () => ({ RollingCount: () => null, RollingTotal: () => null }));
+vi.mock("../../client/tasks/board/board-parts", () => ({ detailStop: () => null, RollingCount: () => null, RollingTotal: () => null }));
 
 import { StyleSheet } from "react-native";
 import { DetailsSidebar } from "../../client/tasks/board/details-sidebar";

@@ -43,12 +43,21 @@ function register(lastUsage: () => unknown) {
       const outcome = extra.error ? { kind, error: { message: extra.error } } : { kind };
       return ended!({ agent: { id: agentId, provider: extra.provider ?? "claude" }, turnId, outcome, timeline: extra.timeline ?? [] }, { paseo });
     },
+    handlers,
     read: (input: unknown) => handlers.get("turns.usage")!(input, { paseo }) as Promise<{ turns: unknown[] }>,
     last: (agentIds: string[]) => handlers.get("turns.last")!({ agentIds }, { paseo }) as Promise<{ turns: unknown[] }>,
   };
 }
 
 describe("turn usage ledger", () => {
+  it("does not read session records with daemon management alone", async () => {
+    const server = register(() => null);
+    for (const name of ["turns.usage", "turns.last"]) {
+      await expect(server.handlers.get(name)!({ agentId: "task", agentIds: ["task"] },
+        { account: { permissions: ["daemon.manage"] } })).rejects.toThrow("workspace.read");
+    }
+    expect(server.refresh).not.toHaveBeenCalled();
+  });
   it("records each completed turn's usage and survives a fresh ledger", async () => {
     let usage: unknown = { inputTokens: 10, outputTokens: 2, extra: "dropped" };
     const server = register(() => usage);
@@ -288,6 +297,47 @@ describe("turn errors", () => {
     expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", startedAt: 2000, endedAt: 3000 }]);
   });
 
+  const quota = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h40m17s.";
+
+  it("uses the last of consecutive Antigravity third-party limits", async () => {
+    const previous = "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h24m2s.";
+    const latest = "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h21m32s.";
+    const server = register(() => ({ inputTokens: 24, outputTokens: 8 }));
+    await server.end("acp:limit", "completed", 1000, "agent-a", {
+      provider: "antigravity", timeline: [reply("Working"), reply(previous), reply("\n" + latest + "\n")],
+    });
+    expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", endedAt: 1000, error: latest }]);
+  });
+
+  it("records the final Antigravity quota reply even after billable work and clears it on success", async () => {
+    const server = register(() => ({ inputTokens: 12, outputTokens: 8 }));
+    const provider = "antigravity";
+    await server.end("acp:first", "completed", 1000, "agent-a", { provider, timeline: [reply("Working"), reply("\n" + quota + "\n")] });
+    expect((await server.read({ agentId: "agent-a" })).turns.at(-1)).toMatchObject({ error: quota });
+    const completed = { kind: "completed" } as const;
+    expect(turnError("codex", completed, [reply(quota)])).toBeUndefined();
+    expect(turnError(provider, completed, [reply("⚠ Check the log.")])).toBeUndefined();
+    expect(turnError(provider, completed, [reply(quota), reply("Done")])).toBeUndefined();
+    server.refetch.mockResolvedValueOnce({ entries: [{ turnId: "acp:second", item: reply(quota) }], error: null });
+    await server.end("acp:second", "completed", 2000, "agent-a", { provider });
+    expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", endedAt: 2000, error: quota }]);
+    await server.end("acp:third", "completed", 3000, "agent-a", { provider, timeline: [reply("Done")] });
+    expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", endedAt: 3000 }]);
+  });
+
+  it.each([undefined, { inputTokens: 12, outputTokens: 8 }])("recovers an old Antigravity quota reply with usage %j", async (usage) => {
+    const server = register(() => usage);
+    await server.end("acp:first", "completed", 1000, "agent-a", { provider: "antigravity", timeline: [reply("Working")] });
+    const agent = { provider: "antigravity", status: "idle" };
+    server.refresh.mockResolvedValueOnce({ agent }).mockResolvedValue({ agent: { ...agent, capabilities: { supportsStreaming: true } } });
+    server.refetch.mockResolvedValueOnce({ entries: [{ turnId: "acp:first", item: reply(quota) }], error: null });
+    await server.last(["agent-a"]);
+    expect(server.refetch).not.toHaveBeenCalled();
+    expect((await server.last(["agent-a"])).turns).toEqual([{ agentId: "agent-a", endedAt: 1000, error: quota }]);
+    server.refetch.mockResolvedValueOnce({ entries: [{ turnId: "acp:other", item: reply(quota) }], error: null });
+    expect((await server.last(["agent-a"])).turns[0]).not.toHaveProperty("error");
+  });
+
   it("recovers an already recorded zero-token Claude limit on card read", async () => {
     const server = register(() => ({ inputTokens: 0, outputTokens: 0 }));
     await server.end("turn-1", "completed", 1000);
@@ -304,6 +354,35 @@ describe("turn errors", () => {
     release();
     await ending;
     expect((await asked).turns).toEqual([{ agentId: "agent-a", endedAt: 1000, error: limit }]);
+  });
+
+  it("reads a projectless zero-usage error through the opted-in client after the caller check", async () => {
+    const server = register(() => ({ inputTokens: 0, outputTokens: 0 }));
+    await server.end("turn-1", "completed", 1000);
+    const provider = await import("../../server/tasks/provider-subagents");
+    const refresh = vi.fn(async () => null);
+    const caller = { agents: { ref: () => ({ refresh }) } };
+    const capable = { agents: { ref: () => ({
+      refresh: async () => ({ project: null, agent: { id: "agent-a", provider: "claude", status: "idle", capabilities: { supportsStreaming: true } } }),
+      timeline: { refetch: async () => ({ entries: [{ turnId: "turn-1", item: reply(limit) }], error: null }) },
+    }) } };
+    const api = vi.spyOn(provider, "workspaceApi").mockResolvedValue(capable as never);
+    try {
+      const read = () => server.handlers.get("turns.last")!({ agentIds: ["agent-a"] },
+        { account: { permissions: ["workspace.read", "daemon.manage"] }, paseo: caller });
+      expect(await read()).toEqual({ turns: [{ agentId: "agent-a", endedAt: 1000, error: limit }] });
+      api.mockRejectedValueOnce(new Error("workspace connection closed"));
+      expect(await read()).toEqual({ turns: [{ agentId: "agent-a", endedAt: 1000, tokens: { inputTokens: 0, outputTokens: 0 } }] });
+      refresh.mockRejectedValueOnce(new Error("outside session scope"));
+      await expect(read()).rejects.toThrow("outside session scope");
+      expect(api).toHaveBeenCalledTimes(2);
+      api.mockRejectedValueOnce(new Error("workspace connection closed"));
+      const usage = await server.handlers.get("turns.usage")!({ agentId: "agent-a" },
+        { account: { permissions: ["workspace.read", "daemon.manage"] }, paseo: caller });
+      expect(usage).toMatchObject({ turns: [{ turnId: "turn-1", endedAt: 1000 }] });
+    } finally {
+      api.mockRestore();
+    }
   });
 
   it("returns recorded times, tokens, cost and errors without reading a cold Claude tail", async () => {

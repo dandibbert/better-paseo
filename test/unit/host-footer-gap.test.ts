@@ -5,7 +5,7 @@ import "./helpers/quiet-renderer";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
 
-import { MAX_CORRECTION, hostFooterGap, useHostFooterGapCorrection } from "../../client/components/host-footer-gap";
+import { MAX_CORRECTION, hostFooterGap, isImmediatelyBeforeHostFooter, useHostFooterGapCorrection, useIsImmediatelyBeforeHostFooter } from "../../client/components/host-footer-gap";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -13,15 +13,16 @@ import { MAX_CORRECTION, hostFooterGap, useHostFooterGapCorrection } from "../..
 interface Fake { id: string; top: number; height: number; row?: Fake; testId?: string; isRow?: boolean }
 function page(elements: Fake[]) {
   const index = (element: Fake) => elements.indexOf(element);
+  const cache = new Map<Fake, unknown>();
   const wrap = (element: Fake): unknown => ({
     getAttribute: (key: string) => key === "data-testid" ? element.testId : null,
     getBoundingClientRect: () => ({ top: element.top, bottom: element.top + element.height, height: element.height }),
-    closest: (selector: string) => selector === "[data-history-row-id]" && element.row ? wrap(element.row) : null,
+    closest: (selector: string) => selector === "[data-history-row-id]" && element.row ? cache.get(element.row) ?? null : null,
     compareDocumentPosition: (other: { __fake: Fake }) => index(other.__fake) > index(element) ? 4 : 2,
     contains: (other: { __fake: Fake }) => other.__fake.row === element,
     __fake: element,
   });
-  const cache = new Map(elements.map((element) => [element, wrap(element)]));
+  for (const element of elements) cache.set(element, wrap(element));
   const doc = {
     querySelectorAll: (selector: string) => elements.filter((element) =>
       selector === "[data-history-row-id]" ? element.isRow : selector.split(", ").some((one) => one === `[data-testid="${element.testId}"]`))
@@ -81,6 +82,19 @@ describe("hostFooterGap", () => {
     const off = page([row, hidden, host]);
     expect(hostFooterGap(off.node(hidden), off.doc)).toBeNull();
   });
+
+  it("detects when a visible row sits immediately before plugin-chat-footer-items or turn-footer (#159)", () => {
+    const row: Fake = { id: "row", top: 0, height: 40, isRow: true };
+    const card: Fake = { id: "card", top: 0, height: 40, row };
+    const items: Fake = { id: "items", top: 44, height: 24, testId: "plugin-chat-footer-items" };
+    const host: Fake = { id: "host", top: 72, height: 32, testId: "turn-footer" };
+    const direct = page([row, card, items, host]);
+    expect(isImmediatelyBeforeHostFooter(direct.node(card), direct.doc)).toBe(true);
+    const nextRow: Fake = { id: "next", top: 56, height: 40, isRow: true };
+    const withBetween = page([row, card, nextRow, items, host]);
+    expect(isImmediatelyBeforeHostFooter(withBetween.node(card), withBetween.doc)).toBe(false);
+    expect(isImmediatelyBeforeHostFooter(null, direct.doc)).toBe(false);
+  });
 });
 
 describe("useHostFooterGapCorrection", () => {
@@ -129,5 +143,90 @@ describe("useHostFooterGapCorrection", () => {
     function Probe() { value = useHostFooterGapCorrection({ current: null }, true, 4).correction; return null; }
     act(() => { TestRenderer.create(React.createElement(Probe)); });
     expect(value).toBe(0);
+  });
+
+  it("re-checks on subsequent frames when the host footer mounts after the last tool row (I2)", () => {
+    globals.__rnMockOS = "web";
+    const frames: Array<() => void> = [];
+    globals.requestAnimationFrame = (callback: () => void) => frames.push(callback);
+    globals.cancelAnimationFrame = () => {};
+    const row: Fake = { id: "row", top: 0, height: 40, isRow: true };
+    const card: Fake = { id: "card", top: 0, height: 40, row };
+    const host: Fake = { id: "host", top: 44, height: 32, testId: "turn-footer" };
+    // Frame 1: footer not mounted yet.
+    const before = page([row, card]);
+    globals.document = before.doc;
+    const ref = { current: before.node(card) };
+    let immediate = false;
+    function Probe() { immediate = useIsImmediatelyBeforeHostFooter(ref, true); return null; }
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    act(() => { renderer = TestRenderer.create(React.createElement(Probe)); });
+    expect(immediate).toBe(false);
+    act(() => { frames.splice(0).forEach((frame) => frame()); });
+    expect(immediate).toBe(false);
+    expect(frames.length).toBe(1);
+    // Frame 2: host footer mounts below the card with no stream row between.
+    const after = page([row, card, host]);
+    globals.document = after.doc;
+    ref.current = after.node(card);
+    act(() => { frames.splice(0).forEach((frame) => frame()); });
+    expect(immediate).toBe(true);
+    expect(frames.length).toBe(0);
+    act(() => renderer.unmount());
+  });
+
+  it("shares ONE DOM scan across 64 tool rows in the same container and handles footer-only wrapper rows (I3, M5)", () => {
+    globals.__rnMockOS = "web";
+    const frames: Array<() => void> = [];
+    globals.requestAnimationFrame = (callback: () => void) => frames.push(callback);
+    globals.cancelAnimationFrame = () => {};
+    const items: Fake[] = [];
+    const cards: Fake[] = [];
+    for (let i = 0; i < 64; i++) {
+      const r: Fake = { id: `row-${i}`, top: i * 48, height: 40, isRow: true };
+      const c: Fake = { id: `card-${i}`, top: i * 48, height: 40, row: r };
+      items.push(r, c);
+      cards.push(c);
+    }
+    // M5: footer with 20px marginTop hosted inside a hidden merged-run member's row container (wrapper=52px, footer=32px).
+    const wrapperRow: Fake = { id: "wrapper", top: 64 * 48, height: 52, isRow: true };
+    const host: Fake = { id: "host", top: 64 * 48 + 20, height: 32, row: wrapperRow, testId: "turn-footer" };
+    items.push(wrapperRow, host);
+    const built = page(items);
+    let queryCount = 0;
+    const countedDoc = {
+      querySelectorAll(selector: string) {
+        queryCount++;
+        return (built.doc as unknown as { querySelectorAll(s: string): unknown }).querySelectorAll(selector);
+      },
+    };
+    globals.document = countedDoc;
+    const states = new Array<boolean>(64).fill(false);
+    function Row({ index }: { index: number }) {
+      const ref = React.useRef(built.node(cards[index]!));
+      states[index] = useIsImmediatelyBeforeHostFooter(ref, true);
+      return null;
+    }
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(React.Fragment, null,
+        ...cards.map((_, index) => React.createElement(Row, { key: index, index }))));
+    });
+    expect(frames.length).toBe(1);
+    act(() => { frames.splice(0).forEach((frame) => frame()); });
+    // Shared scan: exactly 2 querySelectorAll calls (footers + rows) for all 64 rows, not 128!
+    expect(queryCount).toBe(2);
+    expect(states[0]).toBe(false);
+    expect(states[63]).toBe(true);
+    act(() => renderer.unmount());
+
+    // Counterexample for M5: when the row containing the footer ALSO has real content above it (60px > 22px),
+    // the previous card must NOT be treated as immediately before the footer.
+    const prevRow: Fake = { id: "prev", top: 0, height: 40, isRow: true };
+    const prevCard: Fake = { id: "prev-card", top: 0, height: 40, row: prevRow };
+    const contentRow: Fake = { id: "content", top: 56, height: 92, isRow: true };
+    const footerInContent: Fake = { id: "footer-in-content", top: 116, height: 32, row: contentRow, testId: "turn-footer" };
+    const withRealContent = page([prevRow, prevCard, contentRow, footerInContent]);
+    expect(isImmediatelyBeforeHostFooter(withRealContent.node(prevCard), withRealContent.doc)).toBe(false);
   });
 });

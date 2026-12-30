@@ -1,5 +1,25 @@
-import { defineRpc, type PluginSubscriptionContract } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { tasksSettingsSchema } from "./tasks-settings";
+
+// 0.23 checks these on the daemon. Older SDKs predate contract permissions.
+const boardRead = { permissions: ["workspace.read"] as const };
+const boardCode = { permissions: ["workspace.read", "daemon.manage"] as const };
+export const tasksAccessWatch = {
+  ...boardRead,
+  name: "tasks.access.watch",
+  input: z.object({}),
+  event: z.object({}),
+};
+export const tasksAccessRpc = defineRpc({
+  ...boardRead,
+  name: "tasks.access",
+  input: z.object({}),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("invalid") }),
+    z.object({ status: z.literal("ready"), access: z.enum(["owner", "write", "read"]), scoped: z.boolean(), values: tasksSettingsSchema }),
+  ]),
+});
 
 const errorDismissalSchema = z.object({ agentId: z.string(), error: z.string(), dismissedAt: z.number() });
 export const tasksErrorDismissalsRpc = defineRpc({
@@ -316,19 +336,11 @@ export const tasksSessionTokensRpc = defineRpc({
 const sessionTokensWatchInput = z.object({ agentId: z.string().min(1) });
 const sessionTokensWatchEvent = z.object({ tokens: sessionTokensSchema.nullable() });
 
-/**
- * The same figure pushed while a client holds it (Paseo 0.16+ on both ends):
- * the server sends the current figure, then each change. A client whose host
- * refuses it polls `tasks.session-tokens` instead.
- *
- * A literal rather than `defineSubscription`: the host supplies
- * `@getpaseo/plugin`, and one before 0.16 has no such export to call.
- */
-export const tasksSessionTokensWatch: PluginSubscriptionContract<typeof sessionTokensWatchInput, typeof sessionTokensWatchEvent> = {
+export const tasksSessionTokensWatch = defineSubscription({
   name: "tasks.session-tokens.watch",
   input: sessionTokensWatchInput,
   event: sessionTokensWatchEvent,
-};
+});
 
 /**
  * The Tasks chunk an install built (`scripts/build-client.mjs`): the code the
@@ -337,6 +349,8 @@ export const tasksSessionTokensWatch: PluginSubscriptionContract<typeof sessionT
  * is null when this server holds another (or none: a checkout has none).
  */
 export const tasksChunkRpc = defineRpc({
+  // The settings screen also lives in this code-only chunk.
+  ...boardCode,
   name: "tasks.chunk",
   input: z.object({ id: z.string().min(1) }),
   output: z.object({ code: z.string().nullable() }),

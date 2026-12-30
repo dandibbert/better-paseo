@@ -9,6 +9,7 @@ vi.mock("react-native", () => import("./helpers/rn-mock"));
 const translate = vi.hoisted(() => ({ rpc: (() => Promise.resolve(null)) as (...args: unknown[]) => Promise<unknown> }));
 const agentCwd = vi.hoisted(() => ({ cwd: undefined as string | undefined }));
 vi.mock("@getpaseo/plugin/client", () => ({
+  useWorkspaceLayout: () => ({ open: vi.fn() }),
   useAgent: (_id: string, pick: (agent: { cwd?: string; workspaceId?: string }) => unknown) => agentCwd.cwd ? pick({ cwd: agentCwd.cwd }) : undefined,
   useWorkspace: () => undefined,
   useRpc: () => translate.rpc, usePaseo: () => null, useSettings: () => ({ data: undefined, status: "loading" }) }));
@@ -534,6 +535,11 @@ describe("turn work card", () => {
       const pill = () => renderer.root.find((node) => (node.type as unknown) === "Pressable" && node.props.testID === "work-failed-pill");
       expect(pill().props.accessibilityLabel).toBe("查看 2 次失败调用");
       expect(pill().findByType("Icon" as unknown as React.ComponentType<{ name: string }>).props.name).toBe("X");
+      const pillStyle = StyleSheet.flatten(pill().props.style);
+      expect(pillStyle.borderRadius).toBe(999);
+      expect(pillStyle.backgroundColor).toBeUndefined();
+      expect(pillStyle.borderWidth).toBeUndefined();
+      expect(pillStyle.borderColor).toBeUndefined();
       expect(texts()).toContain("2");
       expect(texts()).not.toContain("2 次失败");
 

@@ -13,6 +13,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     Modal: rn.View, TextInput: rn.TextInput, useToast: () => ({ error() {} }) };
 });
 vi.mock("@getpaseo/plugin/client", () => ({
+  useWorkspaceLayout: () => ({ open: vi.fn() }),
   useSettings: () => ({ data: undefined }), useRpc: () => async () => null, usePaseo: () => null,
   openExternalUrl: vi.fn(async () => {}),
 }));
@@ -92,8 +93,9 @@ describe("prose web links", () => {
       expect(openUrl).not.toHaveBeenCalled();
       links(renderer)[1]!.props.onPress();
       openLink(url);
+      openLink(url, () => false);
       openLink("javascript:void(0)", openBrowserBeside);
-      expect(openUrl.mock.calls).toEqual([["mailto:name@example.com"], [url]]);
+      expect(openUrl.mock.calls).toEqual([["mailto:name@example.com"], [url], [url]]);
       expect(openBrowserBeside).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();

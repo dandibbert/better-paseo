@@ -42,10 +42,59 @@ describe("Add to chat target", () => {
     expect(nearestComposer(selection as unknown as Element)).toBe(ownComposer);
   });
 
+  it.each(["data-bcnocomposer", "data-bccomposer", "data-testid"])(
+    "never searches outside a %s boundary when its composer is missing", (attribute) => {
+      const selection = new FakeElement();
+      const pane = Object.assign(new FakeElement().add(selection), {
+        hasAttribute: (name: string) => name === attribute,
+      });
+      Object.assign(selection, {
+        closest: (selector: string) => selector.includes(attribute === "data-testid" ? 'data-testid^="workspace-pane-"' : attribute) ? pane : null,
+      });
+      new FakeElement().add(pane, new FakeElement().add(new FakeTextArea(true)));
+      expect(nearestComposer(selection as unknown as Element)).toBeNull();
+    },
+  );
+
   it("finds nothing when every composer is hidden", () => {
     const selection = new FakeElement();
     new FakeElement().add(selection, new FakeElement(false, false).add(new FakeTextArea(true)));
     expect(nearestComposer(selection as unknown as Element)).toBeNull();
     expect(nearestComposer(null)).toBeNull();
+  });
+});
+
+describe("rich prompt editor", () => {
+  class Editor extends FakeElement {
+    isContentEditable = true;
+    hasAttribute(name: string) { return name === "data-prompt-editor"; }
+    ownerDocument = { getSelection: () => null };
+    innerText = "Keep this draft";
+    focus = vi.fn();
+    dispatchEvent = vi.fn(() => false);
+  }
+
+  it("pastes plain text into the current editor, preserving its draft and the neighboring pane", async () => {
+    const { insertIntoComposer } = await import("../../client/components/selection-actions");
+    const selection = new FakeElement();
+    const editor = new Editor(true);
+    const other = new Editor(true);
+    new FakeElement().add(other, new FakeElement().add(selection, editor));
+    const setData = vi.fn();
+    vi.stubGlobal("HTMLElement", Editor);
+    vi.stubGlobal("DataTransfer", class { setData = setData; });
+    vi.stubGlobal("ClipboardEvent", class { constructor(public type: string, public init: ClipboardEventInit) {} });
+    try {
+      expect(insertIntoComposer("Quote", selection as unknown as Element)).toBe(true);
+      expect(setData).toHaveBeenCalledWith("text/plain", "\n\nQuote\n");
+      expect(editor.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "paste" }));
+      expect(other.focus).not.toHaveBeenCalled();
+      editor.isContentEditable = false;
+      expect(insertIntoComposer("Denied", selection as unknown as Element)).toBe(false);
+      expect(editor.dispatchEvent).toHaveBeenCalledTimes(1);
+      expect(other.dispatchEvent).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -1,5 +1,5 @@
+import { canWriteBoard, ownsBoard } from "../board/access";
 import { performanceLog } from "../../debug/metrics";
-import { HostProviderIcon } from "../../components/host-icons";
 import { useHomeDirectory } from "../../state/home-directory";
 import React, { memo, useMemo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "react-native";
@@ -12,10 +12,12 @@ import { hoverFill } from "../hover-fill";
 import { liftedButtonOutline, liftStyle, scaleStyle, surfaceLift, type SurfaceLift } from "./surface-lift";
 import { useCopy } from "../../ui/use-copy";
 import { toolbarLabel } from "../../i18n/toolbar-strings";
+import { remotePlural, remoteText } from "../../i18n/overlay";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { duration, PREVIEW_REVEAL } from "../../ui/tokens/motion";
 import { CARD_RADIUS } from "../../ui/tokens/card";
 import type { PermissionButton, StopPhase } from "../actions";
+import { cardActions } from "../actions/card-actions";
 import { activeStopChildren } from "../actions/stop-targets";
 import { useTasksLanguage, type TasksLanguage } from "../i18n";
 import { archivable, archiveOnHost, hostKeyOf, opensInPaseo, openOnHost, pressOnHost, revealOnHost, taskKey, openParent, parentOpensInPaseo, remoteCard, remoteUnarchiveBlocked, turnRunning, type StatusKind, type TaskCard, type TaskChild, type TaskHost } from "../model";
@@ -95,9 +97,12 @@ export interface CardCallbacks {
    * menu's Stop, which asks in a dialog instead of arming the button.
    */
   onStop?(card: TaskCard, options?: { withChildren?: boolean; dialog?: boolean }): void;
+  onRemoteStop?: CardCallbacks["onStop"];
   onCancelStop?(agentId: string): void;
   /** Mark read, if the card is readable and the server reaches the daemon. */
   onRead?(card: TaskCard): void;
+  onRemoteRead?(card: TaskCard): void;
+  onRemoteUnread?(card: TaskCard): void;
   /** Mark unread, for a done card: it moves to review. */
   onUnread?(card: TaskCard): void;
   /** Archive a local provider subagent card (plugin-side mark). */
@@ -422,7 +427,7 @@ export function cardLayout(card: TaskCard, fields: CardSettings, compact: boolea
   const projectAvatar = project && fields.projectIcon;
   return {
     modelPill: compact || fields.provider || fields.model,
-    brand: (card.providerMark !== null || !!HostProviderIcon) && (compact || fields.provider),
+    brand: compact || fields.provider,
     model: !!card.modelLabel && (compact || fields.model),
     thinking: !!card.thinkingLabel && (compact || fields.thinking),
     project,
@@ -703,9 +708,8 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   const opened = given.card.subagent
     ? { ...given, onStop: undefined, onArchive: undefined, onUnarchive: undefined, onPermission: undefined, titleUpdates: undefined }
     : opensInPaseo(given.card) ? given : { ...given, onOpen: undefined };
-  // Another host's task: Stop, the marks and titles go through this plugin's server, which only knows its own host.
   const props = remoteCard(given.card)
-    ? { ...opened, onStop: undefined, onCancelStop: undefined, onRead: undefined, onUnread: undefined, onSubagentArchive: undefined, onSubagentUnarchive: undefined, titleUpdates: undefined }
+    ? { ...opened, ...cardActions(given.card, opened), onSubagentArchive: undefined, onSubagentUnarchive: undefined }
     : opened;
   const { card, fields, compact, theme } = props;
   const scale = useTasksFontScale();
@@ -818,7 +822,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
     wasHovered.current = hovered;
     if (hovered || menuOpen) return;
     const current = latest.current;
-    if (current.stopPhase === "confirming") current.onCancelStop?.(current.card.id);
+    if (current.stopPhase === "confirming") current.onCancelStop?.(taskKey(current.card));
   }, [hovered, menuOpen]);
 
   // A failed card stands out in danger red; the highlight and the sidebar's card still win.
@@ -870,11 +874,11 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   // A question answered only inline keeps its Open on hover, as before.
   const showOpen = canOpen && (questionAnswerRow || (requestSection && !questionSection) || TOUCH || hovered || showStop || showRead);
   // An archived task has Unarchive where Open tab was: Paseo opens it only once it is back.
-  const canUnarchive = card.archived === "agent" && (card.subagent ? !!props.onSubagentUnarchive : !!props.onUnarchive);
+  const canUnarchive = canWriteBoard(card.host) && card.archived === "agent" && (card.subagent ? !!props.onSubagentUnarchive : !!props.onUnarchive);
   const unarchivePending = props.unarchivePending === true;
   const showUnarchive = canUnarchive && !compact && (TOUCH || hovered || unarchivePending);
   // A task in review or done can be archived from its card, before Open tab.
-  const canArchive = archivable(card) && (card.subagent ? !!props.onSubagentArchive : !!props.onArchive);
+  const canArchive = canWriteBoard(card.host) && archivable(card) && (card.subagent ? !!props.onSubagentArchive : !!props.onArchive);
   const archivePending = props.archivePending === true;
   const showArchive = canArchive && !compact && (TOUCH || hovered || archivePending || archiveMenuOpen);
   const showControl = showStop || showRead || showUnread || showOpen || showUnarchive || showArchive;
@@ -1379,9 +1383,13 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   }
   if (fields.plan && props.todo && props.todo.total > 0) {
     const label = props.todo.source === "plan"
-      ? language === "zh" ? `${props.todo.total} 项计划` : `${props.todo.total} plan ${props.todo.total === 1 ? "step" : "steps"}`
-      : language === "zh" ? `${props.todo.completed}/${props.todo.total} 项任务` : `${props.todo.completed}/${props.todo.total} tasks`;
-    const todoHint = `${props.todo.source === "plan" ? language === "zh" ? "来自计划 · " : "From plan · " : ""}${strings.todoHint(label, todoExpanded)}`;
+      ? language === "zh"
+        ? `${props.todo.total} 项计划`
+        : remotePlural(language, "taskCard.planSteps", props.todo.total, `${props.todo.total} plan ${props.todo.total === 1 ? "step" : "steps"}`)
+      : language === "zh"
+        ? `${props.todo.completed}/${props.todo.total} 项任务`
+        : remoteText(language, "taskCard.todoProgress", `${props.todo.completed}/${props.todo.total} tasks`, { completed: props.todo.completed, total: props.todo.total });
+    const todoHint = `${props.todo.source === "plan" ? (language === "zh" ? "来自计划 · " : remoteText(language, "taskCard.fromPlanPrefix", "From plan · ")) : ""}${strings.todoHint(label, todoExpanded)}`;
     pills.push(<PillButton key="todo" {...pill} icon="ListTodo" label={label} tabular testID="pill-todo" accessibilityLabel={label} accessibilityHint={todoHint} hitSlop={compact ? { top: 10, bottom: 10 } : undefined} hint={hint("todo", () => todoHint)} expanded={todoExpanded} onPress={() => {
       const next = !todoExpanded;
       if (!reducedMotion && props.animated !== false) prepareSubtaskToggle(next);
@@ -1665,7 +1673,7 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
         {failureAction ? <Text testID="task-card-error-action" style={[text(m.blockSize, m.blockLine, muted), { marginTop: 4 }]}>{failureAction}</Text> : null}
       </View>
       {/* Dismissals are this plugin's server's, which knows its own host's agents only. */}
-      {!card.stoppedManually && !card.subagent && !remoteCard(card) ? (
+      {ownsBoard() && !card.stoppedManually && !card.subagent && !remoteCard(card) ? (
         // The cross sits with the error text. The phone keeps a 44 target through hit slop.
         <ErrorDismissButton label={strings.dismissTaskError} size={taskControlHeight(compact ? 36 : 24, scale)} hitSlop={compact ? 4 : 8} iconSize={m.icon} color={failureColor} background={background} tokens={tokens} onPress={(event) => {
           event.stopPropagation();

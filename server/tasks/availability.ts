@@ -1,3 +1,4 @@
+import { callerAgent } from "./access";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { clearTimeout as clearNodeTimeout, setTimeout as setNodeTimeout } from "node:timers";
@@ -104,9 +105,13 @@ async function inspectArchivedWorkspaces(ids: string[], connect: () => Promise<R
 export function createTaskAvailability(settings: PluginSettings<typeof titleGenerationSettingsSchema>, canRename: () => boolean, canUnarchive: () => Promise<boolean>, connect: () => Promise<RecoveryDaemon | null>) {
   type Round = { deadline: number; expires: number; read: Promise<Map<string, PaseoAgentRefetchResult> | null>; timer?: NodeJS.Timeout; users: number; failed: boolean };
   const hosts = new WeakMap<PaseoApi, Map<string, Round>>();
-  const agentsForRound = async (paseo: PaseoApi, roundId: string) => {
-    let rounds = hosts.get(paseo);
+  // In 0.23 each call gets a disposable API. The authenticated origin
+  // identifies batches from the same session without keeping its API alive.
+  const sessions = new Map<string, Round>();
+  const agentsForRound = async (paseo: PaseoApi, roundId: string, session?: string) => {
+    let rounds = session ? sessions : hosts.get(paseo);
     if (!rounds) hosts.set(paseo, rounds = new Map());
+    if (session) roundId = JSON.stringify([session, roundId]);
     const now = Date.now();
     for (const [id, round] of rounds) if (round.expires <= now) { if (round.timer) clearNodeTimeout(round.timer); rounds.delete(id); }
     const arm = (round: Round) => {
@@ -161,24 +166,31 @@ export function createTaskAvailability(settings: PluginSettings<typeof titleGene
     };
     return { agents: await active.read, release };
   };
-  return async (paseo: PaseoApi, agentIds: string[], roundId?: string) => {
-    const [config, providers, unarchive] = await Promise.all([settings.read(), paseo.providers.snapshot(), canUnarchive()]);
+  return async (paseo: PaseoApi, agentIds: string[], roundId?: string, permissions?: readonly string[], session?: string) => {
+    const canReadProviders = !permissions || permissions.includes("daemon.read") || permissions.includes("hub.execute");
+    const [config, providers, unarchive] = await Promise.all([settings.read(), canReadProviders ? paseo.providers.snapshot() : { entries: [] }, canUnarchive()]);
     const catalogs = new Map<string, Promise<Pick<PaseoProviderModelsResult, "error" | "models">>>();
     const entries = [];
     // Resolve every agent's workspace id before reading workspace pages. Missing
     // list entries are read by id, including agents archived during paging.
-    const listed = roundId ? await agentsForRound(paseo, roundId) : null;
+    const listed = roundId ? await agentsForRound(paseo, roundId, session) : null;
     const placements = [];
+    let workspaceReader = paseo;
     try {
       for (const agentId of [...new Set(agentIds)]) {
-        const source = listed?.agents?.get(agentId) ?? await paseo.agents.ref(agentId).refresh();
+        let source = listed?.agents?.get(agentId) ?? null;
+        if (!source && permissions) {
+          const result = await callerAgent(paseo, agentId);
+          source = result.source;
+          if (result.api !== paseo) workspaceReader = result.api;
+        } else if (!source) source = await paseo.agents.ref(agentId).refresh();
         placements.push({ agentId, source, placement: await taskPlacementState(source) });
       }
     } finally {
       listed?.release();
     }
     const workspaceIds = new Set(placements.flatMap(({ placement }) => placement.workspaceId ? [placement.workspaceId] : []));
-    const workspaces = await listTaskWorkspaces(paseo, workspaceIds);
+    const workspaces = await listTaskWorkspaces(workspaceReader, workspaceIds);
     const recoveries = await inspectArchivedWorkspaces([...workspaceIds].filter((id) => !workspaces.has(id)), connect);
     // Cards share provider catalogs within this batch.
     for (const { agentId, source, placement: { workspaceId, ...placed } } of placements) {
@@ -218,6 +230,8 @@ export function createTaskAvailability(settings: PluginSettings<typeof titleGene
           } else if (config.values.customModel && entry.modes && !helperRestrictionsFor(provider, entry.modes).supported) {
             // Without listed modes the generator reads them itself and reports the same code.
             blocked.autoTitle = { code: "provider_unrestricted", detail: provider };
+          } else if (permissions && !permissions.includes("daemon.read")) {
+            blocked.autoTitle = { code: "unsupported", detail: null };
           } else if (!model) {
             blocked.autoTitle = { code: "model_unavailable", detail: null };
           } else {

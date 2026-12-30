@@ -18,7 +18,7 @@ vi.hoisted(() => {
 
 vi.mock("react-native", async () => import("./helpers/rn-mock"));
 // The details' Info tab reveals folders over RPC; the request block never calls it.
-vi.mock("@getpaseo/plugin/client", async (original) => ({ ...await original<object>(), useWorkspaceLayout: undefined, useRpc: () => async () => ({ revealed: null, error: null }) }));
+vi.mock("@getpaseo/plugin/client", async (original) => ({ ...await original<object>(), ...await import("./helpers/sample-layout"), useRpc: () => async () => ({ revealed: null, error: null }) }));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const react = await import("react");
   const rn = await import("./helpers/rn-mock");
@@ -57,13 +57,15 @@ import { TasksTypographyScale } from "../../client/tasks/typography";
 import { cardStrings } from "../../client/tasks/cards/strings";
 import { estimateTextWidth, hostChildren, measureHostTree, settleHostLayout, wrapLines, type Frame } from "./helpers/yoga-host-layout";
 import { resetActionWidths } from "../../client/tasks/cards/action-row";
+import { AgentChat } from "@getpaseo/plugin/client/ui";
+import { setBoardAccess } from "../../client/tasks/board/access";
 import { DetailChat } from "../../client/tasks/cards/detail-chat";
 import { DetailActionBar, TaskDetailCards } from "../../client/tasks/cards/detail-cards";
 import { SidebarOverview } from "../../client/tasks/board/sidebar-overview";
 import { BOARD_STRINGS } from "../../client/tasks/board/strings";
 
 describe("sidebar overview", () => {
-  it.each(["zh", "en"] as const)("hides the labels in each row together when narrow or enlarged and restores them on resize (%s)", async (language) => {
+  it.each(["zh", "en", "ja", "ko"] as const)("hides the labels in each row together when narrow or enlarged and restores them on resize (%s)", async (language) => {
     const onOpen = vi.fn();
     const counts = { needs_input: 0, running: 3, review: 1, done: 12, archived: 68 };
     await act(async () => {
@@ -188,6 +190,21 @@ function sample(id: string): TaskCard {
 }
 
 type Language = "zh" | "en";
+
+it.each([true, false])("disables the embedded composer on a read-only board (phone %s)", async (phone) => {
+  setBoardAccess("read");
+  try {
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(DetailChat, {
+        theme: THEME, tokens: taskTokens(THEME), card: sample("sample-running"), hostId: "host-1",
+        phone, zh: false, onBack() {},
+      }));
+    });
+    expect(renderer!.root.findByType(AgentChat).props.composer).toBe(false);
+  } finally {
+    setBoardAccess("owner");
+  }
+});
 
 it.each(["zh", "en"] as const)("keeps the conversation label left of its icon at narrow widths (%s)", async (language) => {
   await act(async () => {

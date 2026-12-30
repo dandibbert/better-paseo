@@ -60,16 +60,18 @@ describe("market update check", () => {
 
   it("selects the most recent notes snapshot at or before the market build", async () => {
     const connect = vi.fn(async () => ({ listPlugins: async () => plugins, close: async () => {} }) as never);
+    const text = { zh: "图文", en: "Details" };
+    const details = { subtitle: text, summary: text, sections: [{ title: text, body: text, images: [{ file: "example.png", width: 100, height: 50, alt: text }] }] };
     const fetchVersion = (async (url: string | URL | Request) => String(url).includes("plugins.paseo.sh") ? market() : String(url).endsWith("versions.json")
       ? new Response(JSON.stringify({ releases: [{ hash: latest, version: "1.2.0", build: 202611032055 }] }))
       : new Response(JSON.stringify({ versionNotes: [
         { version: "1.2.0", build: 202611032000, zh: ["旧说明"], en: ["Old"] },
-        { version: "1.2.0", build: 202611032055, zh: ["旧说明", "新说明"], en: ["Old", "New"] },
+        { version: "1.2.0", build: 202611032055, zh: ["旧说明", "新说明"], en: ["Old", "New"], details },
         { version: "1.2.0", build: 202611040115, zh: ["后续"], en: ["Later"] },
       ] }))) as typeof fetch;
     const check = createUpdateCheck({ fetchVersion, connect });
     check("check");
-    expect(await finish(check)).toMatchObject({ notes: { status: "available", releases: [{ version: "1.2.0", zh: ["旧说明", "新说明"], en: ["Old", "New"] }] } });
+    expect(await finish(check)).toMatchObject({ notes: { status: "available", releases: [{ version: "1.2.0", zh: ["旧说明", "新说明"], en: ["Old", "New"], details }] } });
   });
 
   it("passes the published Markdown through and keeps plain snapshots plain", async () => {
@@ -296,6 +298,7 @@ it("restores a saved check after restart only for the same installed revision", 
     await finish(first);
     await vi.waitFor(async () => expect(JSON.parse(await readFile(path, "utf8")).state.state).toBe("done"));
     const second = createUpdateCheck({ fetchVersion, connect }, path);
+    connect.mockResolvedValueOnce(null as never);
     await second.restore();
     expect(second("status")).toMatchObject({ state: "done", current, latest });
     expect(second.lastCheckedAt()).toBe(first.lastCheckedAt());
@@ -327,4 +330,27 @@ it.each([
 ] as const)("compares release %s build %i with %s build %i", async (currentVersion, currentBuild, marketVersion, marketBuild, expected) => {
   const { isNewerVersion } = await import("../../shared/update-check");
   expect(isNewerVersion(currentVersion, marketVersion, currentBuild, marketBuild)).toBe(expected);
+});
+
+it("waits for the daemon endpoint during startup and bounds retries when it stays offline", async () => {
+  vi.useFakeTimers();
+  try {
+    const fetchVersion = vi.fn(async () => market());
+    const connect = vi.fn(async () => null as never);
+    connect.mockResolvedValueOnce(null as never).mockResolvedValueOnce({
+      listPlugins: async () => plugins, close: async () => {},
+    } as never);
+    const check = createUpdateCheck({ fetchVersion: fetchVersion as typeof fetch, connect });
+    check("check");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(check("status")).toMatchObject({ state: "done", current });
+    expect(connect).toHaveBeenCalledTimes(2);
+    connect.mockClear();
+    check("check");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(check("status")).toEqual({ state: "failed" });
+    expect(connect).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+  }
 });

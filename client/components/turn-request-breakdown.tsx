@@ -32,7 +32,7 @@ function roleLabel(request: TurnRequestRecord, language: ReturnType<typeof useEn
   return null;
 }
 
-function formatTimingLine(request: TurnRequestRecord, lang: "zh" | "en"): string {
+function formatTimingLine(request: TurnRequestRecord, lang: string): string {
   const parts: string[] = [];
   if (valid(request.ttftMs)) {
     parts.push(`${lang === "zh" ? "首字" : "TTFT"} ${formatMs(request.ttftMs)}`);
@@ -49,7 +49,7 @@ function formatTimingLine(request: TurnRequestRecord, lang: "zh" | "en"): string
   return parts.join(" · ");
 }
 
-function formatTokensLine(request: TurnRequestRecord, lang: "zh" | "en"): string {
+function formatTokensLine(request: TurnRequestRecord, lang: string): string {
   const parts: string[] = [];
   const input = valid(request.inputTokens) ? request.inputTokens : null;
   const cached = valid(request.cachedInputTokens) ? request.cachedInputTokens : null;

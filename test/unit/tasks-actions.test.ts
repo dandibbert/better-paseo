@@ -1,4 +1,5 @@
 import React from "react";
+import { setBoardAccess } from "../../client/tasks/board/access";
 import TestRenderer, { act, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./helpers/quiet-renderer";
@@ -23,7 +24,8 @@ import {
   type UnarchiveControl,
   type UnreadControl,
 } from "../../client/tasks/actions";
-import { readKey } from "../../client/tasks/model";
+import { setHostApi } from "../../client/tasks/data/route-owner";
+import { readKey, taskKey } from "../../client/tasks/model";
 import type { TaskCard, TaskPermission, TaskPermissionAction } from "../../client/tasks/model";
 import { stopTargets } from "../../client/tasks/actions/stop-targets";
 import { createFakePaseo, makeAgent } from "./helpers/fake-paseo";
@@ -322,6 +324,29 @@ describe("Tasks stop control", () => {
       renderer,
     };
   }
+
+  it("isolates remote confirmation and errors from a same-id local task", async () => {
+    const mounted = await mount();
+    const local = taskCard("shared");
+    const host = { id: "other", label: "Other", local: false, online: true };
+    const remote = { ...local, host, lane: "running" as const };
+    const cancel = vi.fn().mockRejectedValue(new Error("Remote disconnected"));
+    setHostApi(host, { agents: { ref: () => ({ cancel }) } } as unknown as import("@getpaseo/client").PaseoApi);
+    cards.set(remote.id, remote);
+    act(() => mounted.control().press(remote));
+    expect(mounted.control().phase(taskKey(remote))).toBe("confirming");
+    expect(mounted.control().phase(local.id)).toBe("idle");
+    cards.set(local.id, local);
+    act(() => mounted.control().press(remote));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(mocks.stop).not.toHaveBeenCalled();
+    cards.set(remote.id, remote);
+    await act(async () => { mounted.control().press(remote); mounted.control().press(remote); });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mocks.toastError).toHaveBeenCalledWith(expect.stringContaining("Remote disconnected"));
+    expect(mounted.control().stoppedManually.size).toBe(0);
+    expect(mocks.stop).not.toHaveBeenCalled();
+  });
 
   it("keeps availability false until the one capability request returns true", async () => {
     const response = deferred<{ stop: boolean }>();
@@ -766,6 +791,16 @@ describe("Tasks stop control", () => {
     expect(seen[0]).toEqual({ stop: true, read: true, restored: 1 });
     expect(mocks.capabilities).toHaveBeenCalledTimes(2);
     act(() => again.unmount());
+
+    setBoardAccess("read");
+    try {
+      seen.length = 0;
+      const restricted = await mountBoth();
+      act(() => restricted.unmount());
+      expect(seen[0]).toEqual({ stop: false, read: false, restored: 0 });
+    } finally {
+      setBoardAccess("owner");
+    }
 
     mocks.paseo = {};
     seen.length = 0;

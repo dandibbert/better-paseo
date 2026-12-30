@@ -4,7 +4,6 @@ import type { PluginClientContext, PluginTimelineTransformerContribution } from 
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import { contributeSettingsScreen } from "./client/settings-screen";
-import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
 import { removeEmbeddedFonts, setEmbeddedFontLoader } from "./client/components/embed-fonts";
 import { installChatFind } from "./client/components/chat-find";
 import { installPointerFocusRing } from "./client/components/focus-ring";
@@ -29,6 +28,8 @@ import { externalHistoryRows } from "./client/external-history";
 import { embeddedFontsRpc } from "./shared/font-rpc";
 import { markBitmapsRpc } from "./shared/mark-rpc";
 import { setMarkLoader } from "./client/components/marks";
+import { setHostI18n } from "./client/i18n/host-language";
+import { setLocaleRpcClient } from "./client/i18n/loader";
 import { contributeTasks } from "./client/tasks/contribute";
 import { NativeTurnFooterItem, type NativeTurnFooterItemProps } from "./client/components/native-turn-footer";
 import { setNativeTurnFooterActive } from "./client/state/native-turn-footer";
@@ -56,6 +57,8 @@ function toJsonValue(value: unknown): JsonValue {
 export default function contribute(hostContext: PluginClientContext) {
   const { client, stop: stopLog } = startPerformanceLog(hostContext);
   loadMark("contribute.start");
+  setHostI18n(client.i18n);
+  setLocaleRpcClient((contract, input) => client.rpc(contract as never, input as never));
   // The daemon's preferences, asked for before anything else: iOS and Android
   // have no local copy, and a row's settings hook would ask only once rows
   // mount. A record that differs from the defaults reaches the transformers
@@ -102,9 +105,6 @@ export default function contribute(hostContext: PluginClientContext) {
   // Configuration lives in the host Settings area: one page, with the chat
   // options and the Tasks board's as its two halves.
   const removeSettings = contributeSettingsScreen(client);
-  // Older hosts do not offer an installed-plugin update indicator.
-  const indicatorHost = client as PluginClientContext & { addUpdateIndicator?: (component: typeof PluginUpdateIndicator) => () => void };
-  const removeUpdateIndicator = indicatorHost.addUpdateIndicator?.(PluginUpdateIndicator);
   // Paseo 0.20.3+ exposes runtime composer lookup on the client context;
   // older hosts omit it and simply hide the shell `!` prefill button.
   const composersHost = client as PluginClientContext & { composers?: RuntimeComposersGetter };
@@ -369,17 +369,18 @@ export default function contribute(hostContext: PluginClientContext) {
 
   return () => {
     stopLog();
+    setHostI18n(null);
+    setLocaleRpcClient(null);
     stopLoadTrace();
     stopPreferenceRead();
     stopPreferenceWatch();
-    removePdfFilePanel?.();
-    removeHtmlFilePanel?.();
-    removeMarkdownFilePanel?.();
-    removeTextFilePanel?.();
-    removeImageFilePanel?.();
+    removePdfFilePanel();
+    removeHtmlFilePanel();
+    removeMarkdownFilePanel();
+    removeTextFilePanel();
+    removeImageFilePanel();
     removeTasks();
     removeSettings();
-    removeUpdateIndicator?.();
     removeTurnFooterItem();
     removePerfCommand();
     removeTimelineLevelControl();

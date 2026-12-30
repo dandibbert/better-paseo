@@ -1,11 +1,14 @@
 import React, { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, Text, View } from "react-native";
-import { useRpc } from "../debug/use-rpc";
+import { useHostRpc, useRpc } from "../debug/use-rpc";
 import * as pluginClient from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { DocumentFrame, HtmlFrame, useToast } from "@getpaseo/plugin/client/ui";
 import { isHtmlPath } from "../../shared/file-rpc";
 import { useRevealPath } from "../use-reveal-path";
-import { TEXT_PREVIEW_MIB, isMarkdownPath, isPdfPath, isSvgPath, pdfFileRpc, previewsAsText, textFileRpc, workspacePanelOnly, type TextFileErrorKind } from "../../shared/text-file-rpc";
+import { isImagePath, type ImageFile } from "../image-file";
+import { imageRpc } from "../../shared/image-rpc";
+import { ImagePreview } from "../components/image-preview";
+import { TEXT_PREVIEW_MIB, isMarkdownPath, isPdfPath, isSvgPath, isVideoPath, pdfFileRpc, previewsAsText, textFileRpc, workspacePanelOnly, type TextFileErrorKind } from "../../shared/text-file-rpc";
 import { copyOpenerFallback, fileOpenError } from "../i18n/file-open-error";
 import { BlockPlacementContext, DetailsShellContext, type BlockEntry, type Detent, type DetailsShellValue, type DetailsZoom } from "./contracts";
 import { SIDEBAR_SURFACE_SELECTOR, type StageRect } from "./layout-model";
@@ -21,7 +24,7 @@ import { registerBlock } from "./block-registry";
 import { beginDetailsOpen, detailsApi } from "./details-store";
 import { getTextFile, loadTextFile, useTextFile, type TextFileReply } from "./text-file-store";
 import { loadPdfFile, usePdfFile } from "./pdf-file-store";
-import { hostDocumentFrame, hostHtmlFrame, isPdfFilePanelRegistered, resolveUseFileUrl, usePdfBlobUrl, wrapSvgHtml } from "./host-frames";
+import { usePdfBlobUrl, wrapSvgHtml } from "./host-frames";
 import type { RenderContext } from "../components/markdown/render/context";
 import { fileLocation, resolveLocalLink } from "../components/markdown/render/local-path";
 import { markdownHeadingLine, missingHeading } from "./markdown-heading";
@@ -85,7 +88,8 @@ interface PreviewTarget extends FileLocation {
   reveal: ((path: string) => void) | undefined;
 }
 
-type SidebarFile = FileLocation & Pick<PreviewTarget, "path" | "context" | "reveal"> & { bundle: boolean; remoteHostId?: string };
+type SidebarImageRead = () => Promise<ImageFile>;
+type SidebarFile = FileLocation & Pick<PreviewTarget, "path" | "context" | "reveal"> & { bundle: boolean; remoteHostId?: string; image?: SidebarImageRead };
 type SidebarOpen = (
   file: SidebarFile, load?: ReturnType<typeof loadTextFile>, onMissing?: () => void, onUnreadable?: () => void,
 ) => void;
@@ -111,6 +115,8 @@ interface TaskSidebarFileRequest extends FileLocation {
   tokens: FilePreviewContext["tokens"];
   /** Reads on the host that drew the link (its plugin runtime owns that RPC). */
   read: RemoteTextRead;
+  /** Explicit image clicks retain the source runtime’s host-bound reader. */
+  image?: SidebarImageRead;
   onMissing?: () => void;
   onUnreadable?: () => void;
 }
@@ -199,6 +205,10 @@ export function SidebarFilePanel({ taskId = null, children }: { taskId?: string 
       if (Platform.OS === "web") {
         const node = markerRef.current as unknown as { getClientRects?: () => { length: number } } | null;
         if (node?.getClientRects && node.getClientRects().length === 0) return false;
+      }
+      if (request.image) {
+        open({ path: request.path, context: { tokens: request.tokens, onRevealPath: undefined }, reveal: undefined, bundle: false, remoteHostId: hostId, image: request.image });
+        return true;
       }
       reader = (_serverId, input) => request.read(input);
       registry.readers.set(hostId, reader);
@@ -340,7 +350,9 @@ function SidebarFileShell({ file, close, detent }: { file: SidebarFile; close():
         <DetailsBodyScrolledContext.Provider value={bodyScrolled}>
           <TextZoomContext.Provider value={textZoom}>
             <NoComposerContext.Provider value>
-              <FilePreview {...file} onSidebarBack={web ? close : undefined} />
+              {file.image
+                ? <SidebarImagePreview path={file.path} read={file.image} context={file.context} />
+                : <FilePreview {...file} onSidebarBack={web ? close : undefined} />}
             </NoComposerContext.Provider>
           </TextZoomContext.Provider>
         </DetailsBodyScrolledContext.Provider>
@@ -348,6 +360,28 @@ function SidebarFileShell({ file, close, detent }: { file: SidebarFile; close():
     </PreviewChromeContext.Provider>
     </PathContext.Provider>
   </DetailsShellContext.Provider>;
+}
+
+/** Mounted only after a click; the captured RPC reads on the link's host. */
+function SidebarImagePreview({ path, read, context }: { path: string; read: SidebarImageRead; context: FilePreviewContext }) {
+  const [file, setFile] = useState<ImageFile | null>(null);
+  useEffect(() => {
+    let active = true;
+    setFile(null);
+    void read().catch((error: unknown): ImageFile => ({
+      dataUri: null, width: null, height: null, bytes: null,
+      error: error instanceof Error ? error.message : String(error),
+    })).then((reply) => { if (active) setFile(reply); });
+    return () => { active = false; };
+  }, [read]);
+  return <>
+    <HoverPreviewHeader tokens={context.tokens} icon="Image">
+      <ToolbarCopyButton text={path} icon="Link" label="Copy path" tokens={context.tokens} />
+    </HoverPreviewHeader>
+    <HoverPreviewBody filePreview>
+      <ImagePreview path={path} file={file} tokens={context.tokens} />
+    </HoverPreviewBody>
+  </>;
 }
 
 /**
@@ -421,7 +455,7 @@ function openFilePreview({ agentId, at, path, anchor, lineStart, title, context,
 }
 
 /**
- * Opens a file in the panel; false when it cannot preview as text/PDF. A failed
+ * Opens a file in the panel; false when no text/PDF/image preview is available. A failed
  * read calls `onMissing` for a missing file and `onUnreadable` for any other
  * failure. Without a matching action the timeline shows a toast and the
  * sidebar shows the read error in its own preview.
@@ -432,17 +466,6 @@ export type FilePreviewOpen = (
   onUnreadable?: () => void,
   options?: { surviveUnmount?: boolean; anchor?: string },
 ) => boolean;
-
-// The build SDK predates Paseo 0.19. Without a selector the handle subscribes to no layout changes.
-type FileLayout = {
-  open(
-    target: { panelId: "paseo/file"; params: { path: string; lineStart?: number; lineEnd?: number } },
-    options?: { placement?: { type: "beside" | "explorer" | "focused" }; intent?: "reveal" | "new" | "background" },
-  ): void;
-};
-export const useFileLayout = "useWorkspaceLayout" in pluginClient && typeof pluginClient.useWorkspaceLayout === "function"
-  ? pluginClient.useWorkspaceLayout as (workspaceId: string) => FileLayout
-  : () => null;
 
 // Older hosts only provide installation-scoped RPCs.
 type HostTextRpc = (contract: typeof textFileRpc) => (serverId: string, input: { cwd: string; path: string }) => Promise<TextFileReply>;
@@ -466,16 +489,20 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
   const fallbackHome = useHomeDirectory((sidebar !== null || (placement !== null && blockDetails)) && paths.home === undefined);
   const home = paths.home ?? fallbackHome;
   const read = useRpc(textFileRpc);
+  const readImage = useRpc(imageRpc);
+  const readHostImage = useHostRpc(imageRpc);
   const readHost = useHostTextRpc(textFileRpc);
   const readPdf = useRpc(pdfFileRpc);
   const toast = useToast();
   const pending = useRef<{ claim: () => boolean; surviveUnmount: boolean } | null>(null);
   const timelineAgentId = !sidebar && blockDetails ? placement?.agentId : undefined;
   const workspace = !inPanel && !paths.foreign && timelineAgentId !== undefined && timelineAgentId === paths.agentId ? paths.workspace : undefined;
-  const layout = useFileLayout(workspace?.id ?? "");
+  const layout = pluginClient.useWorkspaceLayout(workspace?.id ?? "");
   // Touch-only devices (phones / touch tablets) have no split panes: `beside` opens
   // in the main pane and replaces the chat, so keep details previews on touch-only
-  // devices unless the link asks for explicit line navigation.
+  // devices unless the link asks for explicit line navigation. Workspace videos have
+  // no details preview, and Paseo opens `paseo/file` as a sheet over the chat on a
+  // compact layout, so let them use the workspace panel there too.
   const touchOnly = capabilities.touch && !capabilities.hover;
   // Cancel pending opens when switching to a different agent or workspace (even if surviveUnmount was set).
   const prevScope = useRef<{ agentId: string | undefined; workspaceId: string | undefined }>({
@@ -505,15 +532,19 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
     const { remoteHostId, cwd = "" } = paths;
     const remoteRead = readHost ?? (remoteHostId ? taskSidebarRegistry().readers.get(remoteHostId) : undefined);
     if (!sidebar || !remoteHostId || !remoteRead) return null;
-    const htmlAllowed = hostHtmlFrame() !== null;
     if (knownPath !== undefined) {
-      const file = previewTarget(knownPath, cwd, false);
-      if (!file || (isHtmlPath(file.path) && !htmlAllowed)) return null;
+      const file = previewTarget(knownPath, cwd, false, Boolean(readHostImage) && isImagePath(knownPath));
+      if (!file) return null;
     }
     return (target, onMissing, onUnreadable, options) => {
-      const file = previewTarget(target, cwd, false);
-      if (!file || (isHtmlPath(file.path) && !htmlAllowed)) return false;
+      const file = previewTarget(target, cwd, false, Boolean(readHostImage) && isImagePath(target));
+      if (!file) return false;
       const path = resolveLocalLink(file.path, cwd);
+      if (file.panelOnly && isImagePath(path) && readHostImage) {
+        sidebar({ path, context, remoteHostId, reveal: undefined, bundle: false,
+          image: () => readHostImage(remoteHostId, { cwd: folderOf(path), path }) });
+        return true;
+      }
       const load = loadTextFile(path, (next) => remoteRead(remoteHostId, { cwd, path: next }), remoteHostId);
       sidebar({ path, anchor: options?.anchor, lineStart: file.lines?.lineStart, context, remoteHostId, reveal: undefined, bundle: false }, load, onMissing, onUnreadable);
       return true;
@@ -524,25 +555,42 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
   // Only pass an explicit workspace directory (never fall back to a bare cwd root,
   // which could be a multi-repo parent folder like ~/workspace).
   const searchWorkspaceDirectory = paths.workspace?.directory;
-  const canDocumentPdf = hostDocumentFrame() !== null && Platform.OS === "web";
-  // Only route workspace PDFs into `paseo/file` when the host supports DocumentFrame + useFileUrl
-  // (or our PDF file panel actually registered) and we're not on Android (where native DocumentFrame rejects PDFs).
-  const hostCanRenderPdfPanel = isPdfFilePanelRegistered() || (hostDocumentFrame() !== null && resolveUseFileUrl() !== null);
-  const canLayoutPdf = Boolean(layout && workspace && !touchOnly && Platform.OS !== "android" && hostCanRenderPdfPanel);
-  const allowWorkspacePanel = Boolean(layout && workspace?.directory && !touchOnly);
-  if (knownPath !== undefined && !(sidebar && /\.xcresult[\\/]?$/i.test(knownPath)) && !previewTarget(knownPath, cwd, canDocumentPdf || canLayoutPdf, allowWorkspacePanel)) return null;
+  const canDocumentPdf = Platform.OS === "web";
+  const canLayoutPdf = Boolean(workspace && !touchOnly && Platform.OS !== "android");
+  const allowWorkspacePanel = Boolean(workspace?.directory && !touchOnly);
+  const allowTouchVideoPanel = Boolean(workspace?.directory && touchOnly);
+  if (knownPath !== undefined && !(sidebar && /\.xcresult[\\/]?$/i.test(knownPath)) && !previewTarget(knownPath, cwd, canDocumentPdf || canLayoutPdf,
+    allowWorkspacePanel || Boolean(sidebar || (bridgeHost && bridgeAgent)) && isImagePath(knownPath), allowTouchVideoPanel)) return null;
   return (target, onMissing, onUnreadable, options) => {
     if (sidebar && /\.xcresult[\\/]?$/i.test(target)) {
       const path = resolveLocalLink(target.replace(/[\\/]$/, ""), cwd);
       sidebar({ path: home && path.startsWith("~/") ? home + path.slice(1) : path, context, reveal, bundle: true });
       return true;
     }
-    const fileTarget = previewTarget(target, cwd, canDocumentPdf || canLayoutPdf, allowWorkspacePanel);
+    const fileTarget = previewTarget(target, cwd, canDocumentPdf || canLayoutPdf,
+      allowWorkspacePanel || Boolean(sidebar || (bridgeHost && bridgeAgent)) && isImagePath(target), allowTouchVideoPanel);
     if (!fileTarget) return false;
     const { path: targetPath, lines, pdf } = fileTarget;
     const anchor = options?.anchor;
     const location = { anchor, lineStart: lines?.lineStart };
     const absolutePath = home && targetPath.startsWith("~/") ? home + targetPath.slice(1) : targetPath;
+    if (fileTarget.panelOnly && isImagePath(absolutePath) && (sidebar || (bridgeHost && bridgeAgent))) {
+      const path = resolveLocalLink(absolutePath, cwd);
+      // Only the clicked image gets a read rooted at its own directory. Automatic
+      // Markdown images keep the agent's cwd and the existing confinement rules.
+      const image = () => readImage({ cwd: folderOf(path), path });
+      if (bridgeHost && bridgeAgent && openTaskSidebarFile({
+        hostId: bridgeHost, agentId: bridgeAgent, path, cwd, tokens: context.tokens,
+        read, image,
+      })) return true;
+      if (sidebar) {
+        sidebar({ path, context, reveal, bundle: false, image });
+        return true;
+      }
+      // Sidebar is closed and the workspace panel is unavailable (e.g. touch-only chat):
+      // do not fall through to file.text, which rejects images with an unsupported toast.
+      if (!allowWorkspacePanel) return false;
+    }
     if (bridgeHost && bridgeAgent && !pdf && previewsAsText(absolutePath) && openTaskSidebarFile({
       ...location, hostId: bridgeHost, agentId: bridgeAgent, path: absolutePath, cwd, tokens: context.tokens,
       read: (input) => read({ ...input, ...(searchWorkspaceDirectory && { workspaceDirectory: searchWorkspaceDirectory }) }),
@@ -559,13 +607,13 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
       );
       return true;
     }
-    if (!placement) return false;
+    if (!placement || !blockDetails) return false;
     const { agentId, at } = placement;
     const claim = beginDetailsOpen(agentId);
     const entry = { claim, surviveUnmount: options?.surviveUnmount === true };
     pending.current = entry;
     const clearPending = () => { if (pending.current === entry) pending.current = null; };
-    const canOpenInWorkspace = Boolean(layout && workspace && (!touchOnly || lines));
+    const canOpenInWorkspace = Boolean(workspace && (!touchOnly || lines || (fileTarget.panelOnly && isVideoPath(fileTarget.path))));
     const workspaceDirectory = workspace?.directory ?? searchWorkspaceDirectory;
     const showError = (errorKind: TextFileErrorKind | null, error: string, resolvedPath?: string | null) => {
       const action = readErrorAction(errorKind, onMissing, onUnreadable);
@@ -578,7 +626,7 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
       toast.error(errorKind === "missing" || errorKind === "ambiguous" ? message + separator + shortenHome(resolvedPath ?? absolutePath, home) : message);
     };
     const openInWorkspace = (shownPath: string, openLines?: { lineStart: number; lineEnd?: number }) => {
-      if (!layout || !workspace) return false;
+      if (!workspace) return false;
       try {
         layout.open(
           { panelId: "paseo/file", params: { path: shownPath, ...(openLines ?? {}) } },
@@ -590,6 +638,17 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
         return true;
       }
     };
+    // An explicit image press outside the workspace belongs directly to the
+    // client file panel (file.text refuses outside-workspace images). Paths
+    // inside the workspace still use `skipContentInWorkspace: true` so unique
+    // workspace filename resolution (e.g. `preview.png` -> `assets/preview.png`)
+    // keeps working without reading image bytes as text.
+    if (canOpenInWorkspace && fileTarget.panelOnly && isImagePath(absolutePath) &&
+        (!workspace?.directory || !isUnderDirectory(absolutePath, workspace.directory))) {
+      clearPending();
+      if (claim()) openInWorkspace(absolutePath);
+      return true;
+    }
     if (pdf) {
       if (canLayoutPdf && workspace?.directory) {
         void readPdf({
@@ -636,7 +695,12 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
         clearPending();
         if (!claim()) return;
         if (fileTarget.panelOnly && !reply.inWorkspace && (reply.errorKind === "unsupported" || reply.errorKind === "not_file")) {
+          // Paseo's file panel opens absolute and home-relative paths outside the
+          // workspace too, so videos there still reach the video panel instead of
+          // the host opener or touch copy fallback.
+          if ((isVideoPath(fileTarget.path) || isImagePath(fileTarget.path)) && reply.errorKind !== "not_file" && openInWorkspace(reply.path || absolutePath, lines)) return;
           if (onUnreadable) return onUnreadable();
+          if (touchOnly) return onMissing?.();
           if (reveal) return reveal(absolutePath, onMissing);
         }
         if (anchor && reply.inWorkspace && reply.errorKind === "too_large") {
@@ -675,12 +739,13 @@ export function useFilePreview(context: FilePreviewContext, knownPath?: string):
   };
 }
 
-function previewTarget(target: string, cwd: string, allowPdf: boolean, allowWorkspacePanel = false) {
+function previewTarget(target: string, cwd: string, allowPdf: boolean, allowWorkspacePanel = false, allowTouchVideoPanel = false) {
   const location = fileLocation(target);
   const { path } = location;
   const pdf = allowPdf && isPdfPath(path);
   const panelOnly = !pdf && !previewsAsText(path);
-  if (panelOnly && !(allowWorkspacePanel && workspacePanelOnly(path))) return null;
+  const allowPanel = (allowWorkspacePanel || (allowTouchVideoPanel && isVideoPath(path))) && workspacePanelOnly(path);
+  if (panelOnly && !allowPanel) return null;
   // Without the agent's directory the daemon would resolve a relative path from its own.
   if (!cwd && !/^(?:~(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/])/.test(path)) return null;
   return { ...location, pdf, panelOnly };
@@ -688,7 +753,19 @@ function previewTarget(target: string, cwd: string, allowPdf: boolean, allowWork
 
 export function folderOf(path: string): string {
   const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return cut > 0 ? path.slice(0, cut) : cut === 0 ? "/" : "";
+  if (cut === 2 && /^[A-Za-z]:[\\/]/.test(path)) return path.slice(0, 3);
+  return cut > 0 ? path.slice(0, cut) : cut === 0 ? path.slice(0, 1) : "";
+}
+
+function isUnderDirectory(path: string, directory: string): boolean {
+  let normPath = path.replace(/\\/g, "/");
+  let normDir = directory.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normDir) return false;
+  if (/^[A-Za-z]:\//.test(normPath) && /^[A-Za-z]:(?:\/|$)/.test(normDir)) {
+    normPath = normPath.toLowerCase();
+    normDir = normDir.toLowerCase();
+  }
+  return normPath === normDir || normPath.startsWith(`${normDir}/`);
 }
 
 // Key events inside the sandbox do not bubble to the board. Only the sidebar
@@ -748,9 +825,8 @@ const FilePreview = memo(function FilePreview({ anchor, lineStart, agentId, at =
       .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)));
   }, [folder, revealPath, shownPath, toast]);
   const markdown = isMarkdownPath(shownPath);
-  const HtmlFrame = hostHtmlFrame();
-  const html = HtmlFrame !== null && isHtmlPath(shownPath);
-  const svg = HtmlFrame !== null && isSvgPath(shownPath);
+  const html = isHtmlPath(shownPath);
+  const svg = isSvgPath(shownPath);
   const renderable = markdown || html || svg;
   const [raw, setRaw] = useState(false);
   const text = file?.text ?? null;
@@ -775,7 +851,7 @@ const FilePreview = memo(function FilePreview({ anchor, lineStart, agentId, at =
       <MarkdownView lineStart={heading ?? lineStart} onLocation={(y) => scroll.current?.(y)}
         text={text} tokens={tokens} variant="document" onRevealPath={reveal} />
     </>;
-  } else if (htmlShown && HtmlFrame) {
+  } else if (htmlShown) {
     const htmlSource = svg ? wrapSvgHtml(text, tokens.isDark) : text;
     body = (
       <View testID="file-html-preview" style={{ flex: 1, minHeight: shell ? 0 : 360 }}>
@@ -851,10 +927,9 @@ const PdfFilePreview = memo(function PdfFilePreview({ agentId, path, context, re
       })
       .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)));
   }, [folder, revealPath, shownPath, toast]);
-  const DocumentFrame = hostDocumentFrame();
   const blobUrl = usePdfBlobUrl(file?.status === "ready" ? file.base64 : null);
   let body: React.ReactNode;
-  if (file?.status === "ready" && DocumentFrame && blobUrl) {
+  if (file?.status === "ready" && blobUrl) {
     body = (
       <View testID="file-pdf-preview" style={{ flex: 1, minHeight: 480 }}>
         <DocumentFrame url={blobUrl} testID="file-pdf-frame" />

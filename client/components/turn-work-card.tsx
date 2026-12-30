@@ -65,8 +65,9 @@ import type { WorkVerb } from "../tools/standard-fold";
 import { getWorkFilter, setWorkFilter, useWorkFilter, type CallKind, type WorkFilter } from "../state/work-filter-store";
 import { selectionColorProps } from "./text-selection";
 import { codeSurface } from "./host-font-escape";
+import { createLocaleRecord, remotePlural } from "../i18n/overlay";
 
-const STRINGS: Record<SettingsLanguage, {
+type TurnWorkStrings = {
   work: string; read: string; edited: string; ran: string; files: (count: number) => string;
   someFiles: string; view: string; more: (count: number) => string; fewer: string; edits: (count: number) => string;
   steps: (count: number) => string; calls: (count: number) => string;
@@ -75,36 +76,47 @@ const STRINGS: Record<SettingsLanguage, {
   kinds: Record<WorkFilter, string>;
   /** The status line's verb for a call still running, and for the newest finished one. */
   doing: Record<WorkVerb, string>; done: Record<WorkVerb, string>;
-}> = {
-  en: {
-    work: "Work", read: "Read files", edited: "Edited files", ran: "Ran commands",
-    files: (count) => `Edited ${count} ${count === 1 ? "file" : "files"}`, someFiles: "Edited files",
-    view: "View changes", more: (count) => `Show ${count} more ${count === 1 ? "file" : "files"}`, fewer: "Show fewer files",
-    edits: (count) => `Edited ${count} ${count === 1 ? "time" : "times"}`,
-    steps: (count) => `${count} ${count === 1 ? "step" : "steps"}`, thinking: "Thinking",
-    calls: (count) => `${count} ${count === 1 ? "tool call" : "tool calls"}`,
-    failed: (count) => `${count} failed`,
-    viewFailed: (count) => `View ${count} failed ${count === 1 ? "call" : "calls"}`,
-    kinds: { all: "All", file: "File I/O", command: "Command", search: "Search", fetch: "Web", mcp: "MCP",
-      agent: "Agent", catalog: "Providers & models", question: "Questions", other: "Other", failed: "Failed" },
-    doing: { command: "Running command", read: "Reading", edit: "Editing", write: "Writing" },
-    done: { command: "Ran command", read: "Read", edit: "Edited", write: "Wrote" },
-  },
-  zh: {
-    work: "工作过程", read: "读取了文件", edited: "编辑了文件", ran: "运行了命令",
-    files: (count) => `已编辑 ${count} 个文件`, someFiles: "已编辑的文件",
-    view: "查看变更", more: (count) => `再显示 ${count} 个文件`, fewer: "收起文件",
-    edits: (count) => `编辑了 ${count} 次`,
-    steps: (count) => `${count} 步`, thinking: "正在思考",
-    calls: (count) => `${count} 次工具调用`,
-    failed: (count) => `${count} 次失败`,
-    viewFailed: (count) => `查看 ${count} 次失败调用`,
-    kinds: { all: "全部", file: "文件读写", command: "命令", search: "搜索", fetch: "网页读取", mcp: "MCP",
-      agent: "Agent 操作", catalog: "提供商与模型", question: "提问", other: "其他", failed: "失败" },
-    doing: { command: "正在运行命令", read: "正在读取", edit: "正在编辑", write: "正在写入" },
-    done: { command: "运行了命令", read: "读取了", edit: "编辑了", write: "写入了" },
-  },
 };
+
+const EN_WORK: TurnWorkStrings = {
+  work: "Work", read: "Read files", edited: "Edited files", ran: "Ran commands",
+  files: (count) => `Edited ${count} ${count === 1 ? "file" : "files"}`, someFiles: "Edited files",
+  view: "View changes", more: (count) => `Show ${count} more ${count === 1 ? "file" : "files"}`, fewer: "Show fewer files",
+  edits: (count) => `Edited ${count} ${count === 1 ? "time" : "times"}`,
+  steps: (count) => `${count} ${count === 1 ? "step" : "steps"}`, thinking: "Thinking",
+  calls: (count) => `${count} ${count === 1 ? "tool call" : "tool calls"}`,
+  failed: (count) => `${count} failed`,
+  viewFailed: (count) => `View ${count} failed ${count === 1 ? "call" : "calls"}`,
+  kinds: { all: "All", file: "File I/O", command: "Command", search: "Search", fetch: "Web", mcp: "MCP",
+    agent: "Agent", catalog: "Providers & models", question: "Questions", other: "Other", failed: "Failed" },
+  doing: { command: "Running command", read: "Reading", edit: "Editing", write: "Writing" },
+  done: { command: "Ran command", read: "Read", edit: "Edited", write: "Wrote" },
+};
+
+const ZH_WORK: TurnWorkStrings = {
+  work: "工作过程", read: "读取了文件", edited: "编辑了文件", ran: "运行了命令",
+  files: (count) => `已编辑 ${count} 个文件`, someFiles: "已编辑的文件",
+  view: "查看变更", more: (count) => `再显示 ${count} 个文件`, fewer: "收起文件",
+  edits: (count) => `编辑了 ${count} 次`,
+  steps: (count) => `${count} 步`, thinking: "正在思考",
+  calls: (count) => `${count} 次工具调用`,
+  failed: (count) => `${count} 次失败`,
+  viewFailed: (count) => `查看 ${count} 次失败调用`,
+  kinds: { all: "全部", file: "文件读写", command: "命令", search: "搜索", fetch: "网页读取", mcp: "MCP",
+    agent: "Agent 操作", catalog: "提供商与模型", question: "提问", other: "其他", failed: "失败" },
+  doing: { command: "正在运行命令", read: "正在读取", edit: "正在编辑", write: "正在写入" },
+  done: { command: "运行了命令", read: "读取了", edit: "编辑了", write: "写入了" },
+};
+
+const STRINGS: Readonly<Record<SettingsLanguage, TurnWorkStrings>> = createLocaleRecord("turnWork", EN_WORK, ZH_WORK, (locale) => ({
+  files: (count) => remotePlural(locale, "turnWork.files", count, EN_WORK.files(count)),
+  more: (count) => remotePlural(locale, "turnWork.more", count, EN_WORK.more(count)),
+  edits: (count) => remotePlural(locale, "turnWork.edits", count, EN_WORK.edits(count)),
+  steps: (count) => remotePlural(locale, "turnWork.steps", count, EN_WORK.steps(count)),
+  calls: (count) => remotePlural(locale, "turnWork.calls", count, EN_WORK.calls(count)),
+  failed: (count) => remotePlural(locale, "turnWork.failed", count, EN_WORK.failed(count)),
+  viewFailed: (count) => remotePlural(locale, "turnWork.viewFailed", count, EN_WORK.viewFailed(count)),
+}));
 
 const CALL_KINDS: readonly CallKind[] = ["failed", "file", "command", "search", "fetch", "agent", "catalog", "question", "mcp", "other"];
 
@@ -379,7 +391,7 @@ const FailedCallsPill = memo(function FailedCallsPill({ count, tooltipLabel, acc
         onPress={(event) => { event.stopPropagation(); setTipOpen(false); onPress(); }}
         {...(Platform.OS === "web" ? null : hoverProps)}
         style={({ pressed }) => [styles.failedPill,
-          (hovered || pressed) && { backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, pressed ? (tokens.isDark ? 0.24 : 0.18) : (tokens.isDark ? 0.2 : 0.14)) }]}>
+          (hovered || pressed) && { backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, pressed ? (tokens.isDark ? 0.2 : 0.16) : (tokens.isDark ? 0.14 : 0.1)) }]}>
         <RowIcon name="X" size={FAILED_PILL_ICON} color={ink} />
         <Text selectable={false} numberOfLines={1} style={styles.failedPillLabel}>{count}</Text>
       </Pressable>
@@ -1076,12 +1088,8 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     filterSideInset: { paddingHorizontal: WORK_SIDE_INSET },
     failedPillAnchor: { position: "relative", flexShrink: 0 },
     failedPillRaised: { zIndex: 2 },
-    // The border comes out of the padding.
     failedPill: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 3,
-      minHeight: 20, paddingLeft: 6, paddingRight: 7, paddingVertical: 1, borderRadius: 999,
-      borderWidth: StyleSheet.hairlineWidth,
-      backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, tokens.isDark ? 0.14 : 0.1),
-      borderColor: mixBorder(tokens.border, tokens.danger, tokens.isDark ? 0.34 : 0.26) },
+      minHeight: 20, paddingHorizontal: 5, marginRight: -5, paddingVertical: 1, borderRadius: 999 },
     failedPillLabel: { color: failedBadgeInk(tokens),
       fontFamily: tokens.fontUi, fontWeight: "500", fontSize: block.meta.size, lineHeight: block.meta.lineHeight + 2,
       fontVariant: ["tabular-nums"], ...unselectable },
@@ -1089,6 +1097,7 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     failedPillTipAbove: { bottom: "100%", marginBottom: space.xs },
     failedPillTipBelow: { top: "100%", marginTop: space.xs },
     failedPillTipText: { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: UI_SCALE.base, lineHeight: KIND_TIP_LINE, ...unselectable },
+    // The border comes out of the padding.
     chip: { justifyContent: "center", paddingVertical: space.xs - StyleSheet.hairlineWidth,
       paddingHorizontal: space.sm + 2 - StyleSheet.hairlineWidth, borderRadius: 999,
       borderWidth: StyleSheet.hairlineWidth, borderColor: mixBorder(tokens.border, tokens.foreground, tokens.isDark ? 0.08 : 0.05) },

@@ -234,8 +234,12 @@ describe("session tokens pushed by the server", () => {
     setSessionTokensWatcher(fake.watcher);
     const release = retainSessionTokens("stop-a");
     expect(fake.live()).toHaveLength(1);
+    fake.open[0]!.send({ total: 23, cached: 4 });
+    expect(readSessionTokens("stop-a")?.total).toBe(23);
     setSessionTokensLoader(null);
     setSessionTokensWatcher(null);
+    fake.open[0]!.send({ total: 42, cached: 4 });
+    expect(readSessionTokens("stop-a")).toBeNull();
     expect(fake.live()).toEqual([]);
     release();
   });
@@ -305,10 +309,6 @@ describe("session tokens watcher over the host's subscribe", () => {
     expect(second.current).toEqual({ total: 33, cached: 3 });
     first.unmount();
     second.unmount();
-  });
-
-  it("is null on a host without subscriptions", () => {
-    expect(sessionTokensWatcher({})).toBeNull();
   });
 
   it("hands on each event's tokens and releases the handle", async () => {

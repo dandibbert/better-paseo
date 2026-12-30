@@ -1,3 +1,4 @@
+import { boardRole, collaboratorSettings, ownsBoard, setBoardAccess } from "./access";
 import { useEffect, useSyncExternalStore } from "react";
 import { useSettings } from "@getpaseo/plugin/client";
 import { DEFAULT_TASKS_SETTINGS, TASKS_SETTINGS, type TasksSettings } from "../../../shared/tasks-settings";
@@ -19,7 +20,7 @@ export function tasksEnabled(): boolean | null {
   return enabled;
 }
 
-export function setTasksEnabled(next: boolean): void {
+export function setTasksEnabled(next: boolean | null): void {
   if (next === enabled) return;
   enabled = next;
   notify();
@@ -38,8 +39,15 @@ function notify(): void {
 export type StartupRead = "none" | "pending" | "done" | "failed";
 let startupRead: StartupRead = "none";
 
-export function setTasksStartupRead(next: StartupRead): void {
-  if (next === startupRead) return;
+let retryAccess: (() => void) | null = null;
+
+export function tasksAccessRetry() {
+  return retryAccess;
+}
+
+export function setTasksStartupRead(next: StartupRead, retry: (() => void) | null = null): void {
+  retryAccess = retry;
+  if (next === startupRead && next !== "done") return;
   startupRead = next;
   notify();
 }
@@ -48,7 +56,7 @@ export function tasksStartupRead(): StartupRead {
   return startupRead;
 }
 
-const snapshot = () => `${enabled}:${startupRead}`;
+const snapshot = () => `${enabled}:${startupRead}:${boardRole()}`;
 
 /** What the store knows, for a component: re-renders when either changes. */
 export function useTasksEnabledStore(): { enabled: boolean | null; startupRead: StartupRead } {
@@ -69,8 +77,9 @@ export function subscribeTasksEnabled(listener: () => void): () => void {
  * evaluates the bundle again); null when there are none.
  */
 export function useTasksSettings(hostId: string): TasksSettings | null {
+  useSyncExternalStore(subscribeTasksEnabled, collaboratorSettings, collaboratorSettings);
   const state = useSettings(TASKS_SETTINGS);
-  const values = state.status === "ready" ? state.values : null;
+  const values = collaboratorSettings() ?? (state.status === "ready" ? state.values : null);
   const on = values?.enabled ?? null;
   useEffect(() => {
     if (on !== null) setTasksEnabled(on);
@@ -79,7 +88,9 @@ export function useTasksSettings(hostId: string): TasksSettings | null {
     if (values) carrySettings(hostId, values);
   }, [hostId, values]);
   // A record the schema rejects keeps the board off rather than guessing.
-  if (state.status === "invalid") return { ...DEFAULT_TASKS_SETTINGS, enabled: false };
+  if (!collaboratorSettings() && state.status === "invalid") return { ...DEFAULT_TASKS_SETTINGS, enabled: false };
+  // On a failed access check, a previous connection cannot authorize this one.
+  if (startupRead === "failed" && values?.enabled !== false) return null;
   return values ?? carriedSettings(hostId);
 }
 
@@ -94,7 +105,7 @@ export function setTasksSettingsOpener(open: (() => void) | null): void {
 }
 
 export function tasksSettingsOpener(): (() => void) | null {
-  return settingsOpener;
+  return ownsBoard() ? settingsOpener : null;
 }
 
 /** Opens the board; set by `contribute.tsx`, since settings props carry no navigation. */
@@ -110,8 +121,10 @@ export function tasksBoardOpener(): (() => void) | null {
 
 /** Tests only. */
 export function resetTasksEnabled(): void {
+  setBoardAccess("owner");
   enabled = null;
   startupRead = "none";
+  retryAccess = null;
   settingsOpener = null;
   boardOpener = null;
   listeners.clear();

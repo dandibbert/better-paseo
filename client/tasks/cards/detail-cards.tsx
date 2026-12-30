@@ -1,17 +1,17 @@
 import { DetailChat } from "./detail-chat";
-import { HostProviderIcon } from "../../components/host-icons";
 import { useHomeDirectory } from "../../state/home-directory";
 import React, { useCallback, useMemo, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { createDetailChrome, useDetailChrome, type DetailChrome, type DetailChromeState } from "./detail-chrome";
 import { Animated, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions, type GestureResponderEvent, type LayoutChangeEvent, type TextStyle, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import * as pluginClient from "@getpaseo/plugin/client";
+import { useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { useCodexProvider } from "../../state/provider-family";
 import { Icon, ScrollView as SheetScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { sessionSpendRpc } from "../../../shared/session-spend-rpc";
 import { useRpc } from "../../debug/use-rpc";
 import { useRevealPath } from "../../use-reveal-path";
 import { copyOpenerFallback, fileOpenError } from "../../i18n/file-open-error";
+import { remotePlural, remoteText } from "../../i18n/overlay";
 import { PathContext } from "../../ui/path-text";
 import { pathRootsFor } from "../../paths/format-path";
 import { openLink } from "../../components/open-link";
@@ -526,7 +526,7 @@ function TaskDetailContent(given: TaskDetailCardsProps) {
         chrome.set({ tabTop: y, tabHeight: height });
       } : undefined}>
           {(["info", "messages"] as const).map((id) => (
-            <DetailTab key={id} id={id} selected={tab === id} tokens={tokens} touch={props.touch === true} label={id === "info" ? (props.language === "zh" ? "基本信息" : "Info") : (props.language === "zh" ? "消息" : "Messages")} onPress={() => {
+            <DetailTab key={id} id={id} selected={tab === id} tokens={tokens} touch={props.touch === true} label={id === "info" ? (props.language === "zh" ? "基本信息" : remoteText(props.language, "detailCards.tabInfo", "Info")) : (props.language === "zh" ? "消息" : remoteText(props.language, "detailCards.tabMessages", "Messages"))} onPress={() => {
               if (id === tab) return;
               openingMessages.current = false;
               initialRestore.current.pending = false;
@@ -750,11 +750,11 @@ function PendingQuestions({ padH, card, tokens, language, theme, compact, submit
   const questions = card.lane === "needs_input" ? card.permission?.questions : undefined;
   if (!questions?.length) return null;
   if (submit && source) return <View testID="detail-pending-questions" style={{ paddingTop: 12 }}>
-    <Text style={{ paddingHorizontal: padH, fontSize: F.sm, fontWeight: "600", color: tokens.foreground }}>{language === "zh" ? "待回答问题" : "Questions awaiting an answer"}</Text>
+    <Text style={{ paddingHorizontal: padH, fontSize: F.sm, fontWeight: "600", color: tokens.foreground }}>{language === "zh" ? "待回答问题" : remoteText(language, "detailCards.awaitingQuestions", "Questions awaiting an answer")}</Text>
     <TaskInlineQuestions card={card} source={source} submit={submit} theme={theme} language={language} compact={compact} context={context} />
   </View>;
   return <View testID="detail-pending-questions" style={{ paddingHorizontal: padH, paddingVertical: 12, gap: 12 }}>
-    <Text style={{ fontSize: F.sm, fontWeight: "600", color: tokens.foreground }}>{language === "zh" ? "待回答问题" : "Questions awaiting an answer"}</Text>
+    <Text style={{ fontSize: F.sm, fontWeight: "600", color: tokens.foreground }}>{language === "zh" ? "待回答问题" : remoteText(language, "detailCards.awaitingQuestions", "Questions awaiting an answer")}</Text>
     {questions.map((question, index) => <View key={index} testID="detail-pending-question" style={{ gap: 16, padding: 12, borderWidth: 1, borderColor: tokens.border, borderRadius: 8, backgroundColor: tokens.surface1 }}>
       <Text style={{ fontSize: F.base, color: tokens.foreground }}>{question.question}</Text>
       {question.options.map((option, optionIndex) => <View key={optionIndex} testID="detail-pending-option" style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
@@ -845,7 +845,7 @@ function DetailStatusRow(props: Inner & { fixed?: boolean }) {
       <StatusSub {...props} small={F.sm} />
       <View style={{ flex: 1 }} />
       <View testID="detail-header-controls" style={{ flexDirection: "row", alignItems: "center", gap: TASK_TOOLBAR_METRICS.touch.gap, marginRight: toCorner }}>
-        {props.onMenu ? <View ref={menuRef} collapsable={false}><RoundIcon icon="MoreVertical" label={props.language === "zh" ? "卡片菜单" : "Card menu"} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} testID="detail-menu" onPress={() => menuRef.current?.measureInWindow((x, y, width, height) => props.onMenu?.({ x: x + width, y: y + height }))} /></View> : null}
+        {props.onMenu ? <View ref={menuRef} collapsable={false}><RoundIcon icon="MoreVertical" label={props.language === "zh" ? "卡片菜单" : remoteText(props.language, "detailCards.cardMenu", "Card menu")} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} testID="detail-menu" onPress={() => menuRef.current?.measureInWindow((x, y, width, height) => props.onMenu?.({ x: x + width, y: y + height }))} /></View> : null}
         {props.sheetToggle ? <RoundIcon icon={props.sheetToggle.full ? "Minimize2" : "Maximize2"} label={props.sheetToggle.label} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} testID="detail-sheet-toggle" onPress={props.sheetToggle.onPress} /> : null}
         {close ? <RoundIcon icon="X" label={props.strings.close} size={taskControlHeight(controls.button, scale)} iconSize={touch ? controls.icon : taskControlHeight(controls.icon, scale)} tokens={tokens} onPress={close} testID="detail-close" /> : null}
       </View>
@@ -1071,7 +1071,7 @@ function DetailHeader(props: Inner & { hideStatus?: boolean }) {
           compact={props.compact}
           height={chipHeight}
           font={chipFont}
-          lead={(card.providerMark !== null || !!HostProviderIcon) ? <BrandMark provider={card.provider} hostId={card.host?.id} size={iconSize} tokens={tokens} /> : null}
+          lead={<BrandMark provider={card.provider} hostId={card.host?.id} size={iconSize} tokens={tokens} />}
           // A provider subagent's model comes from its facts line; a line that names neither model nor effort stands in whole.
           text={card.modelLabel ?? (card.thinkingLabel ? null : card.subagent?.subtitle) ?? card.providerLabel}
           tip={pair(cardText.hint.model, card.modelLabel ? `${card.providerLabel} ${card.modelLabel}` : card.providerLabel)}
@@ -1424,7 +1424,7 @@ function SectionContent(props: SectionProps & { translation?: InlineTranslationS
   const words = cardStrings(props.language).details;
   const reducedMotion = useReducedMotion();
   const { copied, copy } = useCopy();
-  const title = { prompt: words.prompt, human: words.human, message: words.message, properties: words.properties, plan: props.language === "zh" ? "计划步骤" : "Plan steps", subtasks: words.subtasks, usage: words.usage, activity: words.activity }[section];
+  const title = { prompt: words.prompt, human: words.human, message: words.message, properties: words.properties, plan: props.language === "zh" ? "计划步骤" : remoteText(props.language, "detailCards.planSteps", "Plan steps"), subtasks: words.subtasks, usage: words.usage, activity: words.activity }[section];
   // A narrow card abbreviates the subtasks heading; its rows keep their shared metadata.
   const [narrow, setNarrow] = useState(false);
   const onLayout =
@@ -1445,7 +1445,7 @@ function SectionContent(props: SectionProps & { translation?: InlineTranslationS
     human: messageTime,
     message: messageTime,
     properties: "",
-    plan: props.todo ? (props.todo.source === "plan" ? (props.language === "zh" ? `${props.todo.total} 项计划` : `${props.todo.total} plan ${props.todo.total === 1 ? "step" : "steps"}`) : (props.language === "zh" ? `${props.todo.completed}/${props.todo.total} 项任务` : `${props.todo.completed}/${props.todo.total} tasks`)) : "",
+    plan: props.todo ? (props.todo.source === "plan" ? (props.language === "zh" ? `${props.todo.total} 项计划` : remotePlural(props.language, "taskCard.planSteps", props.todo.total, `${props.todo.total} plan ${props.todo.total === 1 ? "step" : "steps"}`)) : (props.language === "zh" ? `${props.todo.completed}/${props.todo.total} 项任务` : remoteText(props.language, "taskCard.todoProgress", `${props.todo.completed}/${props.todo.total} tasks`, { completed: props.todo.completed, total: props.todo.total }))) : "",
     subtasks: heading && heading.parts.length > 0 ? <SubtaskSummaryText parts={heading.parts} tokens={tokens} /> : "",
     usage: usageSummary(card, props.language),
     activity: created !== null ? words.createdAgo(formatRelative(created, props.language)) : "",
@@ -2227,7 +2227,7 @@ function TimelineTextBody(props: Inner & {
 }
 
 function ReplyLoading(props: { tokens: TaskTokens; language: TasksLanguage; waiting?: boolean; id?: string }) {
-  const label = props.language === "zh" ? (props.waiting ? "等待输出" : "正在回复") : (props.waiting ? "Waiting for reply" : "Replying");
+  const label = props.language === "zh" ? (props.waiting ? "等待输出" : "正在回复") : (props.waiting ? remoteText(props.language, "detailCards.waitingForReply", "Waiting for reply") : remoteText(props.language, "detailCards.replying", "Replying"));
   return (
     <View testID={props.id ?? "detail-message-working"} accessibilityRole="progressbar" accessibilityLabel={label} style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingLeft: props.waiting ? 6 : 0, paddingTop: 8 }}>
       <SyncedLoader color={props.tokens.foreground} gridTestID="detail-message-working-grid" />
@@ -2405,16 +2405,14 @@ type TabStatusProps = { card: TaskCard; children(open: boolean): React.ReactElem
 
 function TabStatus({ card, children }: TabStatusProps) {
   const workspaceId = card.location.workspaceId;
-  if (!workspaceId || remoteCard(card) || !("useWorkspaceLayout" in pluginClient)) return children(card.openTab);
-  const useLayout = pluginClient.useWorkspaceLayout;
-  if (!useLayout) return children(card.openTab);
-  return <LocalTabStatus workspaceId={workspaceId} agentId={card.id} useLayout={useLayout}>{children}</LocalTabStatus>;
+  if (!workspaceId || remoteCard(card)) return children(card.openTab);
+  return <LocalTabStatus workspaceId={workspaceId} agentId={card.id}>{children}</LocalTabStatus>;
 }
 
-function LocalTabStatus({ workspaceId, agentId, useLayout, children }: Pick<TabStatusProps, "children"> & {
-  workspaceId: string; agentId: string; useLayout: typeof pluginClient.useWorkspaceLayout;
+function LocalTabStatus({ workspaceId, agentId, children }: Pick<TabStatusProps, "children"> & {
+  workspaceId: string; agentId: string;
 }) {
-  const open = useLayout(workspaceId, (state) => state.tabs.some((tab) =>
+  const open = useWorkspaceLayout(workspaceId, (state) => state.tabs.some((tab) =>
     tab.panelId === "paseo/agent" && tab.params.agentId === agentId));
   return children(open);
 }
@@ -2574,7 +2572,7 @@ export function DetailActionBar(props: {
     ? { card, text: cardText.details.tabOpen } : undefined;
   // Deny first, allow last: the main button sits under the thumb.
   const ordered = [...respond].sort((a, b) => (a.action.behavior === "allow" ? 1 : 0) - (b.action.behavior === "allow" ? 1 : 0));
-  const chatLabel = props.language === "zh" ? "查看完整对话" : "View full conversation";
+  const chatLabel = props.language === "zh" ? "查看完整对话" : remoteText(props.language, "detailCards.viewFullConversation", "View full conversation");
   const chat = props.chat?.host ? (
     <BarButton tokens={tokens} sidebar={props.sidebar} smallTablet={props.smallTablet}
       look="neutral" icon="MessageSquare" label={chatLabel} tip={chatLabel} keepLabel grow={!props.controlsOnly}

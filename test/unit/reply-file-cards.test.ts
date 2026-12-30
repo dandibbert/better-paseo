@@ -21,8 +21,8 @@ vi.mock("../../client/ui/use-input-capabilities", async (importOriginal) => {
 });
 vi.mock("../../client/image-file", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../client/image-file")>();
-  return { ...actual, useImageFile: (path: string | undefined) => path?.endsWith("/out/preview.png")
-    ? { dataUri: "data:image/png;base64,YQ==" }
+  return { ...actual, useImageFile: (path: string | undefined) => path?.endsWith("/out/preview.png") || path?.endsWith("/out/other.png")
+    ? { dataUri: "data:image/png;base64,YQ==", width: 800, height: 600, bytes: 1024, error: null }
     : null };
 });
 // The finished reply reads its turn footer from the agent's timeline: an empty one.
@@ -35,6 +35,7 @@ const host = vi.hoisted(() => ({
 }));
 const agent = { cwd: "/repo", workspaceId: "", provider: "codex", status: "idle" };
 vi.mock("@getpaseo/plugin/client", () => ({
+  useWorkspaceLayout: () => ({ open: vi.fn() }),
   useAgent: (_id: string, select: (value: typeof agent) => unknown) => select(agent),
   usePaseo: () => host,
   useRpc: (rpc: { name?: string }) => async (input: unknown) => {
@@ -45,12 +46,13 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useWorkspace: () => null,
   useSettings: () => ({ data: undefined, status: "loading" }),
 }));
+const copyText = vi.hoisted(() => vi.fn(() => Promise.resolve(true)));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return {
     Icon: (props: Record<string, unknown>) => React.createElement("Icon", props),
     TextInput: rn.TextInput, ScrollView: rn.ScrollView, FlatList: rn.ScrollView, Modal: rn.View,
-    copyText: () => Promise.resolve(true),
+    copyText,
     useToast: () => ({ show() {}, error() {} }),
   };
 });
@@ -169,4 +171,41 @@ describe.each([
       await act(async () => renderer.unmount());
     }
   });
+});
+
+it("opens the full-screen image viewer on tap for a loaded Codex thumbnail on phone without copying (#158)", async () => {
+  copyText.mockClear();
+  (globalThis as { __rnMockOS?: string }).__rnMockOS = "ios";
+  (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad = false;
+  updateEnhancerPreferences({ language: "en", assistantMarkdown: true });
+  let renderer!: ReturnType<typeof TestRenderer.create>;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer, {
+      agentId: "reply-files-phone-image-tap", theme, host: { id: "local", label: "Local" }, layout: { platform: "ios", compact: true },
+      timestamp: new Date(1000), item: { type: "plugin", kind: "omp-assistant", version: 1,
+        data: { text: `:codex-file-citation{path="/repo/out/preview.png" purpose="output"}`, phase: "complete" } },
+    } as unknown as PluginTimelineItemProps<never>));
+  });
+  try {
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const row = hostById(renderer.root, "codex-file-output")[0]!;
+    expect(hostById(row, "codex-file-thumbnail")).toHaveLength(1);
+    act(() => row.props.onPress());
+    expect(hostById(renderer.root, "image-viewer-layer")).toHaveLength(1);
+    expect(copyText).not.toHaveBeenCalled();
+    await act(async () => row.props.onLongPress());
+    expect(copyText).toHaveBeenCalledExactlyOnceWith("/repo/out/preview.png");
+    // Replacing the file at the same slot (A -> B -> A) clears viewer state even when both images are loaded (M4).
+    const renderCitation = (filePath: string) => React.createElement(LiveAssistantRenderer, {
+      agentId: "reply-files-phone-image-tap", theme, host: { id: "local", label: "Local" }, layout: { platform: "ios", compact: true },
+      timestamp: new Date(1000), item: { type: "plugin", kind: "omp-assistant", version: 1,
+        data: { text: `:codex-file-citation{path="${filePath}" purpose="output"}`, phase: "complete" } },
+    } as unknown as PluginTimelineItemProps<never>);
+    await act(async () => { renderer.update(renderCitation("/repo/out/other.png")); });
+    expect(hostById(renderer.root, "image-viewer-layer")).toHaveLength(0);
+    await act(async () => { renderer.update(renderCitation("/repo/out/preview.png")); });
+    expect(hostById(renderer.root, "image-viewer-layer")).toHaveLength(0);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
 });

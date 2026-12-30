@@ -18,6 +18,8 @@ import { useTodoSummary } from "../data/todo-summary";
 import { searchTimelineEligible } from "../data/search-first-prompts";
 import { SpinnerRing } from "../cards/status-icon";
 import { tipProps } from "../cards/card-hints";
+import { cardActions } from "../actions/card-actions";
+import { reachesStop } from "../actions/stop-targets";
 import { hostKeyOf, readKey, remoteCard, searchMessageKey, taskKey, type LaneId, type TaskCard } from "../model";
 import { GLYPH_LINE, HAIRLINE, MOTION } from "./board-style";
 import { filterSummary, readFilterOptions } from "./filter-options";
@@ -28,17 +30,18 @@ import { useCardMotion } from "./lane-motion";
 import { useFlash } from "./breathing";
 import { useNewCardOutline } from "./new-cards";
 import { withAlpha } from "../../components/theme-tokens";
+import type { SupportedLocale } from "../../../shared/i18n";
 import { CARD_RADIUS } from "../../ui/tokens/card";
 import { cardApi } from "../data/route-owner";
 
 const nativeDriver = Platform.OS !== "web";
 
-/** A lane name read top to bottom: Chinese stacks its characters upright, Latin text turns 90°. */
-export function VerticalLabel({ text, color, language }: { text: string; color: string; language: "en" | "zh" }) {
+/** A lane name read top to bottom: CJK stacks its characters upright, Latin text turns 90°. */
+export function VerticalLabel({ text, color, language }: { text: string; color: string; language: SupportedLocale }) {
   const scale = useTasksFontScale();
   const [length, setLength] = useState(0);
   const style = { fontSize: F.base, fontWeight: "500" as const, color, lineHeight: HOST_LINE.base };
-  if (language === "zh") {
+  if (language === "zh" || language === "ja" || language === "ko") {
     return (
       <View style={{ alignItems: "center" }}>
         {Array.from(text).map((char, index) => (
@@ -385,6 +388,12 @@ export function HoverPressable(
   );
 }
 
+export function detailStop(board: BoardController, card: TaskCard) {
+  const press = cardActions(card, board.callbacks).onStop;
+  if (!press || !reachesStop(card)) return null;
+  return { phase: board.stop.phase(taskKey(card)), onPress: () => press(card, { withChildren: !card.stoppable }) };
+}
+
 /** A lane's colour: the hue of its status icon. */
 export function laneHue(theme: PluginTheme, lane: LaneId): string {
   const status = taskTokens(theme).status;
@@ -463,9 +472,9 @@ export function CardCell(props: CardCellProps) {
       setSubtasksExpanded={board.setSubtasksExpanded}
       permissionButtons={board.buttonsFor(card)}
       // Stop and the marks belong to the board's own host.
-      stopPhase={remoteCard(card) ? "idle" : board.stop.phase(card.id)}
-      readPending={card.readable === true && !remoteCard(card) && (board.read.pending(readKey(card)) || (card.subagent ? board.subagentArchive.pending(readKey(card)) : false))}
-      unreadPending={!remoteCard(card) && ((board.unread?.pending(readKey(card)) ?? false) || (card.subagent ? board.subagentArchive.pending(readKey(card)) : false))}
+      stopPhase={board.stop.phase(taskKey(card))}
+      readPending={card.readable === true && (board.read.pending(readKey(card)) || (card.subagent ? board.subagentArchive.pending(readKey(card)) : false))}
+      unreadPending={((board.unread?.pending(readKey(card)) ?? false) || (card.subagent ? board.subagentArchive.pending(readKey(card)) : false))}
       unarchiveAvailable={card.subagent ? !remoteCard(card) : board.unarchive.availableOn(card.host)}
       unarchivePending={card.subagent ? (!remoteCard(card) && board.subagentArchive.pending(readKey(card))) : board.unarchive.pending(card.id, card.host)}
       archivePending={card.subagent ? (!remoteCard(card) && (board.subagentArchive.pending(readKey(card)) || board.read.pending(readKey(card)) || (board.unread?.pending(readKey(card)) ?? false))) : board.archive.pending(card.id, card.host)}

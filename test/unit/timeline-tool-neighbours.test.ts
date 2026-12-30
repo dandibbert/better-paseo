@@ -640,3 +640,73 @@ it("uses structured Codex answers instead of inferring labels from comma-separat
     await act(async () => unmount());
   }
 });
+
+it("clears anythingBelow when a newer-timestamped parallel tool row sits physically above the last tool row (#159)", async () => {
+  const { snapshots, unmount } = await mountTools("parallel-timestamp-inversion", [
+    // Earlier row physically (top: 100), but got a later timestamp (at: 300) from a tool update.
+    { key: "upper", callId: "call-upper", at: 300, box: { left: 0, top: 100, width: 500, height: 40 } },
+    // Physically last row (top: 200), but pinned an earlier arrival timestamp (at: 200).
+    { key: "lower", callId: "call-lower", at: 200, box: { left: 0, top: 200, width: 500, height: 40 } },
+  ]);
+  try {
+    expect(snapshots.get("lower")?.anythingBelow).toBe(false);
+  } finally {
+    await act(async () => unmount());
+  }
+});
+
+it("still clears anythingBelow when both inverted rows are settled and a historical row prepends later, while keeping true for an unmounted newer settled row (I1)", async () => {
+  const { snapshots, update, unmount } = await mountTools("settled-timestamp-inversion", [
+    { key: "upper", callId: "call-upper", settled: true, at: 300, box: { left: 0, top: 100, width: 500, height: 40 } },
+    { key: "lower", callId: "call-lower", settled: true, at: 200, box: { left: 0, top: 200, width: 500, height: 40 } },
+  ]);
+  try {
+    expect(snapshots.get("lower")?.anythingBelow).toBe(false);
+    // Mounting an older historical row later moves maxSequence away from `lower`,
+    // yet `lower` is still physically last and must keep anythingBelow = false.
+    await act(async () => update([
+      { key: "history", callId: "call-history", settled: true, at: 100, box: { left: 0, top: 0, width: 500, height: 40 } },
+      { key: "upper", callId: "call-upper", settled: true, at: 300, box: { left: 0, top: 100, width: 500, height: 40 } },
+      { key: "lower", callId: "call-lower", settled: true, at: 200, box: { left: 0, top: 200, width: 500, height: 40 } },
+    ]));
+    expect(snapshots.get("lower")?.anythingBelow).toBe(false);
+    expect(snapshots.get("history")?.anythingBelow).toBe(true);
+    // When the newer settled row unmounts (virtualized scroll), newestSettled still preserves anythingBelow.
+    await act(async () => update([
+      { key: "lower", callId: "call-lower", settled: true, at: 200, box: { left: 0, top: 200, width: 500, height: 40 } },
+    ]));
+    expect(snapshots.get("lower")?.anythingBelow).toBe(true);
+  } finally {
+    await act(async () => unmount());
+  }
+});
+
+it("clears anythingBelow even when settled inverted rows mount in reverse order (lower before upper, no DOM) (I1)", async () => {
+  const { snapshots, unmount } = await mountTools("settled-reverse-mount-inversion", [
+    // Mounts first (seq 1) with older timestamp (200) at physical bottom (top 200).
+    { key: "lower", callId: "call-lower", settled: true, at: 200, box: { left: 0, top: 200, width: 500, height: 40 } },
+    // Mounts second (seq 2) with newer timestamp (300) physically above (top 100).
+    { key: "upper", callId: "call-upper", settled: true, at: 300, box: { left: 0, top: 100, width: 500, height: 40 } },
+  ]);
+  try {
+    expect(snapshots.get("lower")?.anythingBelow).toBe(false);
+  } finally {
+    await act(async () => unmount());
+  }
+});
+
+it("stays linear when rebuilding 128 measured tool rows (I3)", async () => {
+  const items = Array.from({ length: 128 }, (_, index) => ({
+    key: `perf-${index}`, callId: `perf-${index}`, at: 100 + index,
+    box: { left: 0, top: index * 48, width: 500, height: 40 },
+  }));
+  const t0 = performance.now();
+  const { snapshots, unmount } = await mountTools("measured-128-linear", items);
+  try {
+    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(snapshots.get("perf-0")?.anythingBelow).toBe(true);
+    expect(snapshots.get("perf-127")?.anythingBelow).toBe(false);
+  } finally {
+    await act(async () => unmount());
+  }
+});

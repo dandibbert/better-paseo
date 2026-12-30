@@ -21,7 +21,7 @@ import { previewSampleCards, previewTodoItems } from "../sample-cards";
 export const PREVIEW_LANES_MAX_HEIGHT = 440;
 
 const noop = () => {};
-const SETTING_PREVIEW_TITLES: Record<TasksLanguage, Record<string, string>> = {
+const SETTING_PREVIEW_TITLES: Record<"en" | "zh", Record<string, string>> = {
   en: {
     "sample-input": "Run the staging database migration after confirming the rollback plan with every service owner, checking all affected deployment targets, and recording recovery steps for the release",
     "sample-question": "Choose a consistent date format for CSV exports across locales, then confirm it reads clearly in spreadsheets and matches each region's expected display preferences",
@@ -44,8 +44,10 @@ const SETTING_PREVIEW_TITLES: Record<TasksLanguage, Record<string, string>> = {
 export function previewLanes(now: number, language: TasksLanguage): Record<LaneId, TaskCard[]> {
   const stopped = BOARD_STRINGS[language].stoppedManually;
   const lanes = { needs_input: [], running: [], review: [], done: [], archived: [] } as Record<LaneId, TaskCard[]>;
-  for (const card of previewSampleCards(now, language)) {
-    const title = SETTING_PREVIEW_TITLES[language][card.id];
+  // The samples come in English and Chinese; other languages show the English ones.
+  const sampleLanguage = language === "zh" ? "zh" : "en";
+  for (const card of previewSampleCards(now, sampleLanguage)) {
+    const title = SETTING_PREVIEW_TITLES[sampleLanguage][card.id];
     const sample = title ? { ...card, title } : card;
     lanes[card.lane].push(sample.stoppedManually ? { ...sample, error: stopped } : sample);
   }

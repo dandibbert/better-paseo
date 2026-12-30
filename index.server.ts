@@ -17,6 +17,8 @@ import { openSystemTerminal } from "./server/open-terminal";
 import { PREFERENCES_SETTINGS, type FileOpenApp } from "./shared/preferences-settings";
 import { homeDirectoryRpc, isHtmlPath, installedEditorsRpc, MISSING_PREFIX, revealPathRpc, type FileOpenErrorKind } from "./shared/file-rpc";
 import { embeddedFontsRpc } from "./shared/font-rpc";
+import { localePackRpc } from "./shared/locale-rpc";
+import { LOCALE_PACKS } from "./server/locale-packs";
 import { highlightRpc } from "./shared/highlight-rpc";
 import { replyAttachment } from "./server/image-attachments";
 import { readUploadImage } from "./server/upload-images";
@@ -162,26 +164,27 @@ async function resolveSelector(
   const whole = expandHome(trimmed);
   if (!whole) return { error: "No path" };
   if (isNetworkOrDevicePath(whole)) return { error: "Not a local path" };
-  const wholeTarget = isAbsolute(whole) ? whole : resolve(cwd, whole);
+  const baseCwd = cwd ? expandHome(cwd) : cwd;
+  const wholeTarget = isAbsolute(whole) ? whole : resolve(baseCwd, whole);
   if (await exists(wholeTarget)) return { path: wholeTarget };
   const stripped = expandHome(stripSelector(trimmed));
   if (!stripped) return { error: "No path" };
   if (isNetworkOrDevicePath(stripped)) return { error: "Not a local path" };
-  const strippedTarget = isAbsolute(stripped) ? stripped : resolve(cwd, stripped);
+  const strippedTarget = isAbsolute(stripped) ? stripped : resolve(baseCwd, stripped);
   if (strippedTarget !== wholeTarget && await exists(strippedTarget)) return { path: strippedTarget };
   if (options?.allowWorkspaceSearch && options.workspaceRoot) {
-    const first = await findInWorkspace(wholeTarget, cwd, homedir(), options.workspaceRoot);
+    const first = await findInWorkspace(wholeTarget, baseCwd, homedir(), options.workspaceRoot);
     if (first.kind === "found") return { path: first.path };
     if (first.kind === "ambiguous") return { error: "Multiple matching files in workspace", errorKind: "ambiguous" };
     if (strippedTarget !== wholeTarget) {
-      const second = await findInWorkspace(strippedTarget, cwd, homedir(), options.workspaceRoot);
+      const second = await findInWorkspace(strippedTarget, baseCwd, homedir(), options.workspaceRoot);
       if (second.kind === "found") return { path: second.path };
       if (second.kind === "ambiguous") return { error: "Multiple matching files in workspace", errorKind: "ambiguous" };
     }
   }
   if (options?.allowBeside) {
-    const beside = await findBesideCwd(wholeTarget, cwd, homedir(), options.getProjectRoots)
-      ?? (strippedTarget !== wholeTarget ? await findBesideCwd(strippedTarget, cwd, homedir(), options.getProjectRoots) : null);
+    const beside = await findBesideCwd(wholeTarget, baseCwd, homedir(), options.getProjectRoots)
+      ?? (strippedTarget !== wholeTarget ? await findBesideCwd(strippedTarget, baseCwd, homedir(), options.getProjectRoots) : null);
     if (beside) return { path: beside };
   }
   // A moved ImageView file can no longer prove that a space belonged to its name.
@@ -239,7 +242,7 @@ async function resolveMaterializedProviderImage(target: string): Promise<string 
 async function resolveInsideWorkspace(target: string, cwd: string): Promise<string | null> {
   if (!cwd) return null;
   try {
-    const [realCwd, realTarget] = await Promise.all([realpath(cwd), realpath(target)]);
+    const [realCwd, realTarget] = await Promise.all([realpath(expandHome(cwd)), realpath(target)]);
     return isWithinDir(realCwd, realTarget) ? realTarget : null;
   } catch {
     return null;
@@ -556,6 +559,22 @@ export default function contribute(hostContext: PluginServerContext) {
 
   // The embedded faces, asked for only by a web reader who picks Inter.
   server.handle(embeddedFontsRpc, async () => ({ faces: [...EMBEDDED_FONTS] }));
+
+  // Compiled JSON locale packs for non-builtin languages (fetched on demand).
+  server.handle(localePackRpc, async ({ locale, expectedVersion, expectedHash }) => {
+    const pack = LOCALE_PACKS[locale];
+    if (!pack) {
+      return { ok: false as const, error: "unsupported_locale" as const, message: `Locale "${locale}" is not bundled on this server.` };
+    }
+    if (pack.version !== expectedVersion || pack.hash !== expectedHash) {
+      return {
+        ok: false as const,
+        error: "version_mismatch" as const,
+        message: `Locale "${locale}" version/hash mismatch (server ${pack.version}:${pack.hash.slice(0, 8)}).`,
+      };
+    }
+    return { ok: true as const, locale: pack.locale, version: pack.version, hash: pack.hash, messages: pack.messages };
+  });
 
   // Brand marks by id, asked for by the rows that draw them.
   server.handle(markBitmapsRpc, async ({ ids }) => {

@@ -89,3 +89,42 @@ describe("question context", () => {
     expect(detailsShowNote({ state: "loading" }, { state: "ready", timestamp: "t2" })).toBe(false);
   });
 });
+
+it.each([[false, user("Ask")], [true, user("Ask")], [false, tool("Read", "prior")], [true, tool("Read", "prior")]] as const)("stops at a complete context before a history error (split: %s, boundary: %j)", async (split, boundary) => {
+  const refetch = vi.fn().mockRejectedValue(new Error("older history unavailable"));
+  const first = [boundary, say("Plan")];
+  const anchor = tool(codex.name, codex.callId);
+  refetch.mockResolvedValueOnce({ entries: split ? [anchor] : [...first, anchor], hasOlder: true, startCursor: { seq: 3 } });
+  if (split) refetch.mockResolvedValueOnce({ entries: first, hasOlder: true, startCursor: { seq: 1 } });
+  const store = createQuestionContextStore({ agents: { ref: () => ({ timeline: { refetch } }) } } as never);
+  store.request("a", { ...codex, requestId: "q" });
+  await vi.waitFor(() => expect(store.read("a", "q")).toEqual({ state: "ready", text: "Plan" }));
+  expect(refetch).toHaveBeenCalledTimes(split ? 2 : 1);
+});
+
+it("never borrows another async question's note when the target is outside the paged window", async () => {
+  const refetch = vi.fn().mockResolvedValueOnce({
+    entries: [say("Summary")], hasOlder: true, startCursor: { seq: 61 },
+  }).mockResolvedValueOnce({
+    entries: [...Array(56).fill(say("Earlier")), user("Other"), say("Unrelated plan"), tool(codex.name, "call_b")],
+    hasOlder: true, startCursor: { seq: 2 },
+  });
+  const store = createQuestionContextStore({ agents: { ref: () => ({ timeline: { refetch } }) } } as never);
+  store.request("a", { ...codex, requestId: "q" });
+  await vi.waitFor(() => expect(store.read("a", "q")).toEqual({ state: "none" }));
+  expect(refetch).toHaveBeenCalledTimes(2);
+});
+
+it("joins the text before a question across short pages and rejects a changed epoch", async () => {
+  for (const epoch of ["e", "changed"]) {
+    const refetch = vi.fn().mockResolvedValueOnce({
+      epoch: "e", entries: [say("Second"), tool(codex.name, codex.callId)], hasOlder: true,
+      startCursor: { epoch: "e", seq: 3 },
+    }).mockResolvedValueOnce({ epoch, entries: [user("Ask"), say("First")] });
+    const store = createQuestionContextStore({ agents: { ref: () => ({ timeline: { refetch } }) } } as never);
+    store.request("a", { ...codex, requestId: "q" });
+    await vi.waitFor(() => expect(store.read("a", "q")).toMatchObject(
+      epoch === "e" ? { state: "ready", text: "First\n\nSecond" } : { state: "error" },
+    ));
+  }
+});
